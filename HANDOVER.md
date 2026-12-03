@@ -24,10 +24,11 @@ is public. All rights to UNDERTALE belong to Toby Fox; GPL-3.0 covers only the e
 - Release **v6.24** (GitHub Releases): Windows and Linux installers (PyInstaller one-file, FFmpeg bundled),
   the package zip and SHA256SUMS.txt.
 
-## What is NOT in this repo (yet)
-- **The engine's C source.** It lives only on the user's PC. GPL-3.0 means it should be published; uploading
-  it is an open to-do. Without it, a web session cannot build or change the engine: it can only work on the
-  converter, the installer, the docs and the release.
+- `engine/`: the engine's C source (`src/`, which builds 6.24), the low-res fonts (`fonts/`), work notes
+  (NOTES_623.md, NOTES_624.md) and `engine/README.md` (build instructions). `make sdl` works anywhere with
+  gcc and SDL2. The DOS build needs DJGPP, which a web session must install itself.
+
+## What is NOT in this repo
 - The DJGPP cross-compiler (gcc 12.2) and CWSDPMI, the low-res font sources (`fonts/*.txt`, `mkfont.py`),
   the test scripts (`hc.sh`: 591 battles and rooms compared with the previous version; `lchk.sh`: Flowey
   fight state; `souls.sh` / `rig.sh`: PCem 386DX-40 benchmarks) and the development notes
@@ -73,8 +74,7 @@ allocated at first use).
 - Keep the user's email and personal details out of anything public.
 
 ## Open ideas / to-do
-1. Publish the engine C source (GPL) to this repo: `src/` (without build outputs), `fonts/` and the
-   Makefile, with any absolute local paths removed.
+1. (Done 2026-12-03: engine source in `engine/`.)
 2. A "cleaner" engine: about a dozen game scripts were rewritten in C (natives*.c) while reading the
    decompiled code, and the HUD font was made by shrinking the game's font. Both could be replaced with
    independent versions. A full clean-room rewrite of the game logic would be a huge job.

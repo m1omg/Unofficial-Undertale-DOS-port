@@ -1,0 +1,9 @@
+src/build/
+src/ut_sdl*
+*.o
+__pycache__/
+*.DAT
+*.dat
+data.win
+game.unx
+*.ogg
