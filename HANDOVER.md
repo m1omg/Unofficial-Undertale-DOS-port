@@ -75,7 +75,8 @@ allocated at first use).
 
 ## Open ideas / to-do
 1. (Done 2026-12-03: engine source in `engine/`.)
-2. A "cleaner" engine: about a dozen game scripts were rewritten in C (natives*.c) while reading the
+2. **Clean-room rebuild: follow CLEANROOM.md** (roles, the inventory of 67 rewritten scripts, specs, tests, speed
+   comparison against 6.24). Background: a "cleaner" engine: about a dozen game scripts were rewritten in C (natives*.c) while reading the
    decompiled code, and the HUD font was made by shrinking the game's font. Both could be replaced with
    independent versions. A full clean-room rewrite of the game logic would be a huge job.
 3. 386 speed: the gloves segment (2.7 fps) and per-bullet scripts in battles.
