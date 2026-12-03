@@ -1,0 +1,54 @@
+UNDERTALE DOS 6.24 - bring your own game data
+=============================================
+
+Run the installer for your system
+---------------------------------
+
+  Linux x86-64: UNDERTALE-DOS-Installer-Linux
+    If needed, run chmod +x UNDERTALE-DOS-Installer-Linux first.
+  Windows x86-64: UNDERTALE-DOS-Installer-Windows.exe
+
+Choose your own UNDERTALE installation and a destination for the DOS
+game. The archive and music files must be together. On Linux, choose the
+install folder or its assets subfolder. On Windows, choose the folder
+with data.win and the music files. Linux Steam 1.08 is the verified input.
+
+Select Install and wait for all five DAT files to report IDENTICAL.
+Allow about 500 MB of free space plus room for the installed game when
+updating an existing copy. The installer asks before replacing files.
+Existing saves and settings are kept.
+
+In DOSBox, run mount c "path to your installed DOS folder", then C:
+and PLAY.BAT. On a real DOS PC, copy the installed folder to that PC and
+run PLAY.BAT from the copied folder. See README.TXT for DOS requirements,
+controls and settings.
+
+For a terminal install on Linux:
+  ./UNDERTALE-DOS-Installer-Linux --cli --game "/path/to/Undertale" --dest "/path/to/DOS game"
+
+For a terminal install from Windows Command Prompt:
+  start "" /wait "UNDERTALE-DOS-Installer-Windows.exe" --cli --game "C:\Games\Undertale" --dest "C:\Games\UNDERTALE-DOS"
+
+Or use the text converter
+------------------------
+
+Install Python 3.11+ and FFmpeg 7.x. Put ffmpeg on PATH and run
+ffmpeg -version to check it. The bundled installer builds use FFmpeg
+7.0.2 on Linux and 7.1.1 on Windows. Install the Python packages with
+the interpreter you will use for the converter.
+
+  Linux    python3 -m pip install numpy pillow zlib-ng
+  Windows  py -3 -m pip install numpy pillow zlib-ng
+
+Open a terminal in make-data and run the command for your system.
+Replace the example game path with your own.
+
+  Linux
+  python3 make_dos_data.py --game "/path/to/Undertale/assets" --out "../undertale-dos-data"
+
+  Windows
+  py -3 make_dos_data.py --game "C:\Games\Undertale" --out "..\undertale-dos-data"
+
+Use a set that reports IDENTICAL for verified DOS 6.24 play. Copy all
+five DAT files and CREDITS.TXT (if generated) into the folder containing
+UNDERTAL.EXE. Run PLAY.BAT as described above.

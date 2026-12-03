@@ -1,0 +1,25 @@
+Bundled third-party software
+===========================
+
+License texts are under licenses/linux and licenses/windows.
+
+Linux x86-64
+  CPython 3.12.16, python-build-standalone build (PSF license)
+  NumPy 2.5.5 (BSD 3-Clause and bundled components)
+  Pillow 13.0.0 (MIT-CMU)
+  zlib-ng Python package 1.1.0 (PSF and zlib-ng notices)
+  FFmpeg and FFprobe 7.0.2, John Van Sickle static build (GPLv3)
+  Build information and source location: https://johnvansickle.com/ffmpeg/
+  FFmpeg upstream release source: https://ffmpeg.org/releases/ffmpeg-7.0.2.tar.xz
+
+Windows x86-64
+  CPython 3.12.10 (PSF license)
+  NumPy 1.26.4 (BSD 3-Clause and bundled components)
+  Pillow 13.0.0 (MIT-CMU)
+  zlib-ng Python package 1.1.0 (PSF and zlib-ng notices)
+  FFmpeg 7.1.1, Gyan essentials build (GPLv3)
+  Build information and source location: https://www.gyan.dev/ffmpeg/builds/
+  FFmpeg source revision: https://github.com/FFmpeg/FFmpeg/commit/db69d06eee
+
+The FFmpeg build readmes identify the distributors and build components.
+The installers use Tcl/Tk and the PyInstaller 6.22.3 bootloader.

@@ -1,0 +1,6 @@
+Text converter
+==============
+
+Run make_dos_data.py with Python 3.11 or newer and FFmpeg 7.x on PATH.
+Install NumPy, Pillow and zlib-ng using that Python's pip. See the
+text-converter section of ../HOW-TO-PLAY.TXT for commands and DOS setup.
