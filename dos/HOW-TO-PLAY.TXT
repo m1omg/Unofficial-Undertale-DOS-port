@@ -1,5 +1,10 @@
-UNDERTALE DOS 6.24 - bring your own game data
+UNDERTALE DOS 6.25 - bring your own game data
 =============================================
+
+6.25 uses the same data files as 6.24. The installers are still 6.24's
+(from the v6.24 release): install with one of them, then copy this
+package's UNDERTAL.EXE, UTNOFPU.EXE, SAVECONV.EXE and README.TXT into the
+installed folder, over the 6.24 ones. Saves and settings are kept.
 
 Run the installer for your system
 ---------------------------------
@@ -49,6 +54,6 @@ Replace the example game path with your own.
   Windows
   py -3 make_dos_data.py --game "C:\Games\Undertale" --out "..\undertale-dos-data"
 
-Use a set that reports IDENTICAL for verified DOS 6.24 play. Copy all
+Use a set that reports IDENTICAL (the same files as for 6.24). Copy all
 five DAT files and CREDITS.TXT (if generated) into the folder containing
 UNDERTAL.EXE. Run PLAY.BAT as described above.

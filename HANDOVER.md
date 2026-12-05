@@ -1,6 +1,7 @@
 # Handover: Unofficial UNDERTALE DOS port (for Claude Code on the web)
 
-Written 2026-12-03 at the end of a local Claude Code session. Read all of this before changing anything.
+Written 2026-12-03 at the end of a local Claude Code session; updated 2026-12-05 for 6.25 (the clean-room engine).
+Read all of this before changing anything.
 
 ## What this project is
 An MS-DOS runtime for UNDERTALE for 386/486-era PCs (VGA, optional Sound Blaster). UNDERTALE is a
@@ -13,29 +14,32 @@ data.win/game.unx, no music, no CREDITS.TXT, no decompiled scripts, no screensho
 is public. All rights to UNDERTALE belong to Toby Fox; GPL-3.0 covers only the engine.
 
 ## What is in this repo now
-- `dos/`: the 6.24 package. UNDERTAL.EXE (needs a 387/486DX), UTNOFPU.EXE (software FPU, for 386 without a
+- `dos/`: the 6.25 package. UNDERTAL.EXE (needs a 387/486DX), UTNOFPU.EXE (software FPU, for 386 without a
   387), SAVECONV.EXE, PLAY.BAT, SETUP.BAT, README.TXT (the user manual and full change log), HOW-TO-PLAY.TXT,
   THIRD-PARTY.TXT, licenses/.
 - `dos/make-data/`: the converter (make_dos_data.py front end, build_dos.py, codegen.py, export_*.py,
-  gmdata.py, disasm.py, opcodes.py, mus11.py), the GUI/CLI installer `ut_dos_installer.py`, and the
-  PyInstaller build/test scripts (`build_installer.sh`, `test_installer.sh`). The build scripts expect a
-  local layout (`venv-linux-624`, `pbs-python`, `deps/ffmpeg-*`, a Wine prefix); they do not work in the
-  cloud as-is.
-- Release **v6.24** (GitHub Releases): Windows and Linux installers (PyInstaller one-file, FFmpeg bundled),
-  the package zip and SHA256SUMS.txt.
+  gmdata.py, disasm.py, opcodes.py, mus11.py). The GUI/CLI installer `ut_dos_installer.py` and its PyInstaller
+  build/test scripts (`build_installer.sh`, `test_installer.sh`) are NOT in the repo: only on the user's PC.
+- Release **v6.25** (GitHub Releases): the package zip and SHA256SUMS.txt. No new installers (their source is
+  on the user's PC): the v6.24 installers make the same data; the 6.25 programs are copied over theirs.
+- Release **v6.24**: Windows and Linux installers (PyInstaller one-file, FFmpeg bundled), the package zip.
 
-- `engine/`: the engine's C source (`src/`, which builds 6.24), the low-res fonts (`fonts/`), work notes
-  (NOTES_623.md, NOTES_624.md) and `engine/README.md` (build instructions). `make sdl` works anywhere with
-  gcc and SDL2. The DOS build needs DJGPP, which a web session must install itself.
+- `engine/`: the engine's C source (`src/`, which builds 6.25: the clean-room engine, see NOTES_625.md), the
+  low-res fonts (`fonts/`), work notes (NOTES_623.md, NOTES_624.md: 6.24's old engine, NOTES_625.md) and
+  `engine/README.md` (build instructions). `make sdl` works anywhere with gcc and SDL2. The DOS build needs
+  DJGPP gcc 12.2 (andrewwutw/build-djgpp v3.4, djgpp-linux64-gcc1220) and CWSDPMI 7b: a web session installs
+  them itself (about 80 MB; with them 6.24's DOS programs came out byte-identical to the release).
 
 ## What is NOT in this repo
-- The DJGPP cross-compiler (gcc 12.2) and CWSDPMI, the low-res font sources (`fonts/*.txt`, `mkfont.py`),
-  the test scripts (`hc.sh`: 591 battles and rooms compared with the previous version; `lchk.sh`: Flowey
-  fight state; `souls.sh` / `rig.sh`: PCem 386DX-40 benchmarks) and the development notes
-  (NOTES_623.md, NOTES_624.md). All of these are on the user's PC only.
-- No game data, so nothing that runs the game can be tested in the cloud.
+- The DJGPP cross-compiler and CWSDPMI (download them, above) and the installer sources.
+- The test scripts: `hc.sh` (every battle and room compared with another build), `lchk.sh` (the Flowey fight's
+  state), `measure.sh` (speed in instruction counts) and their inputs are in the private repo
+  undertale-dos-port-fullbin (`tests/`, `cleanroom/tests-additions/`), with the game data (`game/`).
+  `souls.sh` / `rig.sh` (PCem 386DX-40 benchmarks) and the development notes of 6.22-6.24 are on the user's
+  PC only.
+- No game data.
 
-## Verified data (Linux Steam UNDERTALE 1.08 input; 6.22, 6.23 and 6.24 use the same data)
+## Verified data (Linux Steam UNDERTALE 1.08 input; 6.22 to 6.25 use the same data)
 | File | SHA-256 |
 |---|---|
 | GAME.DAT | 9bb9a536dc50ac8e7ba855074e33ef01711ea16304ed6c9fc4a5837548503f10 |
@@ -58,13 +62,26 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
-## 6.24 in short (details in dos/README.TXT)
+## 6.25 in short (details in dos/README.TXT)
+The game-specific speed-ups were rewritten from scratch (clean room, CLEANROOM.md): the same game as 6.24
+(every battle and room, the Flowey fight in every mode, frame by frame; the battle HUD letters at 320x240 were
+drawn anew), faster in all 57 test windows (instruction counts; not yet timed on the rig), and a new Flowey
+fight level "386" (Lite cut further: floweyfast=386, -386flowey). The records of the process (specs, checks,
+measurements) are in the private repo's `cleanroom/`.
+
+## 6.24 in short
 New proportional speech-bubble font for the 320x240 battle screens. On a 386, faster soul segments of the
 last Flowey fight in Plain mode (gloves still 2.7 fps: the slowest part left) and faster battle bullets
 (draw_self_border in C). F1 menu cycling fixes. About 30 KB more free memory on 8 MB PCs (big tables are
 allocated at first use).
 
 ## The user's standing wishes
+- **Everything updated and deployed by default.** When a change passes its tests, commit it to `main` and push,
+  in both repos, without waiting to be asked: the public repo gets everything that has no game data (engine
+  source, the DOS programs, docs, a GitHub release with the package zip for each new version); the private
+  fullbin repo gets the full build (the ready-to-play `game/` folder with the data, the same docs and source,
+  a private release with the full zip). Keep these docs (HANDOVER.md, README.md, dos/README.TXT) up to date
+  with every change.
 - Lossy speed-ups only in optional modes (Plain Flowey fight, Scenery: Reduced). The default must play
   exactly like the original. The "Low" mode was rejected.
 - The whole game should run on a 386 (8 MB, no 387 with UTNOFPU). A 486 is already smooth.
@@ -75,9 +92,9 @@ allocated at first use).
 
 ## Open ideas / to-do
 1. (Done 2026-12-03: engine source in `engine/`.)
-2. **Clean-room rebuild: follow CLEANROOM.md** (roles, the inventory of 67 rewritten scripts, specs, tests, speed
-   comparison against 6.24). Background: a "cleaner" engine: about a dozen game scripts were rewritten in C (natives*.c) while reading the
-   decompiled code, and the HUD font was made by shrinking the game's font. Both could be replaced with
-   independent versions. A full clean-room rewrite of the game logic would be a huge job.
-3. 386 speed: the gloves segment (2.7 fps) and per-bullet scripts in battles.
-4. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.
+2. (Done 2026-12-05: the clean-room rebuild, CLEANROOM.md - 6.25.)
+3. Time 6.25 against 6.24 on the PCem rig (386DX-40 with and without a 387; the user felt 6.24's Lite Flowey
+   fight slower than a build a few days older: not found in the cloud) and in DOSBox with the 486 profiles.
+4. Rebuild the installers with the 6.25 programs (on the user's PC: their sources are there).
+5. 386 speed: the gloves segment and per-bullet scripts in battles.
+6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.

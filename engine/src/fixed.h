@@ -15,6 +15,17 @@
 #define UT_FIXED_PATHS 0
 #endif
 #endif
+/* UT_INT_DBLOPS: double comparisons, conversions and floors done as integer code on the bits.  Worth it where each is
+ * a library call (the no-FPU program, and ut_sdl_pm, its Linux reference, which the tests run them in); not in the
+ * Linux test build, where each is an SSE instruction and the integer code is longer (the battles' blits: +1.5 %).
+ * The results are the same either way. */
+#ifndef UT_INT_DBLOPS
+#if UT_FIXED_PATHS && (defined(UT_NOFPU) || defined(UT_PORTABLE))
+#define UT_INT_DBLOPS 1
+#else
+#define UT_INT_DBLOPS 0
+#endif
+#endif
 #include <stdint.h>
 #include <string.h>
 static inline uint64_t dbits(double v) { uint64_t b; memcpy(&b, &v, 8); return b; }

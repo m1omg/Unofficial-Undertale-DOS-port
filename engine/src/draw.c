@@ -2275,7 +2275,7 @@ void game_draw(void) {
 static void game_draw_body(void) {
     int lowres = 0, v, native_lo;
     {
-        /* (natives2.c / vm.c: a still writer's motion read as 0 lasts for its own Draw event only - put back here too) */
+        /* (natives.c / vm.c: a still writer's motion read as 0 lasts for its own Draw event only - put back here too) */
         extern Instance *g_wr_still_inst;
         extern void vm_still_motion(int on);
         if (g_wr_still_inst) { g_wr_still_inst = NULL; vm_still_motion(0); }
@@ -2400,7 +2400,7 @@ static void game_draw_body(void) {
     g_view_current = 0;
     gfx_flush();
     {
-        /* (the last still writer's motion back to the plain reads: natives2.c) */
+        /* (the last still writer's motion back to the plain reads: natives.c) */
         extern Instance *g_wr_still_inst;
         extern void vm_still_motion(int on);
         if (g_wr_still_inst) { g_wr_still_inst = NULL; vm_still_motion(0); }

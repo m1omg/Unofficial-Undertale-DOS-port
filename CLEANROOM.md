@@ -227,3 +227,12 @@ BYOD installers stay as they are: only the DOS programs change.
   0.003 / 0.015. On a modern PC only the Flowey fight shows a clear gain; the 386 gains are in NOTES_623/624.md.
 - Not checked: perf.sh's valgrind mode (valgrind is not installed on the user's PC), and lchk phase 1 with
   flowey/sav0 (the original phase-1 save was lost).
+
+## State on 2026-12-05: done (6.25)
+Steps 1-4 were done in a cloud session (session A: specs; session B: a separate agent that never saw the old
+code, under RULES.md). Every spec is implemented; the engine matches 6.24 in every test (see
+engine/NOTES_625.md) and is at least as fast in all 57 test windows. Step 5: the clean engine replaced `engine/`
+here and was released as 6.25. Deviations from the plan above: B ran in the same cloud container as A with
+rules only (the GitHub app's access was not narrowed), and the specs went to B before the user read them.
+Not done yet: the PCem rig timing (step 4, point 2) and new installers. The records (specs, checks,
+measurements, the clean repo's history) are in the private repo's `cleanroom/`.

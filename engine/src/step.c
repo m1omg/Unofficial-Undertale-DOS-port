@@ -17,12 +17,8 @@ void step_init(void) { }
  * (g_live_ev); a list can change while events run, so the next object is looked up again after
  * every one. */
 
-extern int g_flite_park;                               /* natives.c: Lite, the eye shot's object (parked ones left alone) */
-int flite_parked_stays(Instance *in);                  /* natives.c: a parked eye shot whose outside event does nothing */
-#define FLITE_PARKED(in) (__builtin_expect(!(in)->visible, 0) && (in)->obj == g_flite_park)
-
 /* snapshot of instances of exactly object o (not descendants) */
-static int snap_obj(int o, Instance ***out, int base, int skip_parked) {
+static int snap_obj(int o, Instance ***out, int base) {
     Instance *in;
     int n = 0;
     Object *ob = &G.obj[o];
@@ -30,13 +26,8 @@ static int snap_obj(int o, Instance ***out, int base, int skip_parked) {
         tmpcap = (base + ob->count + 1) * 2;
         tmpbuf = (Instance **)xrealloc(tmpbuf, sizeof(Instance *) * tmpcap);
     }
-    if (skip_parked) {
-        for (in = ob->first; in; in = in->onext)
-            if (in->visible && !in->marked && in->active) tmpbuf[base + n++] = in;
-    } else {
-        for (in = ob->first; in; in = in->onext)
-            if (!in->marked && in->active) tmpbuf[base + n++] = in;
-    }
+    for (in = ob->first; in; in = in->onext)
+        if (!in->marked && in->active) tmpbuf[base + n++] = in;
     *out = tmpbuf + base;
     return n;
 }
@@ -50,9 +41,7 @@ static void run_slot(int slot, const LiveList *live) {
         pos = live_after(live, o, pos);
         if (pos >= live->n) break;
         o = live->obj[pos];
-        /* The parked shots' Step does nothing. Filter when taking the
-         * snapshot, before deciding how much space to allocate and copy. */
-        n = snap_obj(o, &l, 0, slot == EV_STEP && o == g_flite_park);
+        n = snap_obj(o, &l, 0);
         if (!n) continue;
         /* copy since nested events may reuse the buffer */
         {
@@ -82,7 +71,7 @@ static void run_keys(int kind) {
         if (pos >= live->n) break;
         o = live->obj[pos];
         ob = &G.obj[o];
-        n = snap_obj(o, &l, 0, 0);
+        n = snap_obj(o, &l, 0);
         if (!n) continue;
         lst = n <= 64 ? local : (Instance **)xmalloc(sizeof(Instance *) * n);
         memcpy(lst, l, sizeof(Instance *) * n);
@@ -104,14 +93,12 @@ static void run_keys(int kind) {
     }
 }
 
-extern int g_text_fast;      /* natives2.c writer_more */
-static inline __attribute__((always_inline)) void do_alarms(const int lite) {
+extern int g_text_fast;      /* natives.c writer_more */
+static inline __attribute__((always_inline)) void do_alarms(void) {
     Instance *in, *last = g_inst_last;
     for (in = g_inst_first; in; in = in->next) {
         int i;
-        /* Lite has many parked shots with no pending alarms. Check the
-         * mask first, and still service any alarm set on a parked shot. */
-        if ((!lite || in->alarm_mask) && !in->marked && in->active && (lite || in->alarm_mask)) {
+        if (in->alarm_mask && !in->marked && in->active) {
             for (i = 0; i < 12; i++) {
                 int n, fire;
                 if (!(in->alarm_mask & (1 << i))) continue;
@@ -148,11 +135,12 @@ static inline __attribute__((always_inline)) void do_alarms(const int lite) {
 void path_update(Instance *in);
 
 
-static void do_motion(void) {
+/* park: the Lite / Plain Flowey fight leaves its parked eye shots where they are (natives.c, spec 070) */
+static inline __attribute__((always_inline)) void do_motion_(const int park) {
     Instance *in;
     for (in = g_inst_first; in; in = in->next) {
         if (in->marked || !in->active) continue;
-        if (FLITE_PARKED(in)) continue;
+        if (park && inst_parked(in)) continue;
         /* nothing to do (walls, markers: most of a room's instances): no path and friction, gravity, hspeed, vspeed all
          * +-0 - the tests below on their bits at once (dbl_nonzero: -0 is 0), without their branches (rig profile: the
          * pass was 2.1% of a Snowdin frame for its ~330 instances) */
@@ -191,10 +179,18 @@ static void do_motion(void) {
         if (dbl_nonzero(&in->vspeed)) in->y += in->vspeed;
     }
 }
+static void do_motion(void) {
+    if (g_park_obj >= 0) do_motion_(1);
+    else do_motion_(0);
+}
 
 int inst_room_side(Instance *in, int w, int h);       /* collide.c */
+/* natives.c: the parked eye shots (gm.h inst_parked_out), and the events that change nothing */
+int noop_class(const Handler *h);
+int noop_now(Instance *in, int cls);
+int noop_all(int cls);
+extern int g_noop_inv;
 extern int g_geo_int;                                  /* gfx.c: the 387 is slow next to the CPU (a 386 / 486) */
-int native_noop(int ci, Instance *in);                 /* natives.c: this event would change nothing for in */
 extern int g_ffast_on;
 int inst_far_apart(Instance *a, Instance *b);
 int inst_bbox_valid(const Instance *in);
@@ -217,9 +213,10 @@ static inline __attribute__((always_inline)) void do_outside_(const int fight) {
         for (j = 0; j < G.nroom; j++) if (!strcmp(G.room[j].name->s, "room_battle")) { battle_room = j; break; }
     }
     reach_bat = !g_reach_rejects && R.index == battle_room;
+    g_noop_inv = -1;
     for (;;) {
         Instance **l, *local[64], **lst;
-        int n, rr;
+        int n, rr, ncls, park;
         Handler *h;
         pos = live_after(live, o, pos);
         if (pos >= live->n) break;
@@ -229,8 +226,11 @@ static inline __attribute__((always_inline)) void do_outside_(const int fight) {
          * particles made one each a frame, ~9% of a 386DX-40's frame) */
         rr = g_reach_rejects ? 1 : !reach_bat ? 0 : (UT_FIXED_PATHS || g_geo_int) ? 1 : G.obj[o].nsub[SUB_COLLISION] ? 0 : 2;
         h = obj_handler(o, slot);
-        n = snap_obj(o, &l, 0, 0);
+        n = snap_obj(o, &l, 0);
         if (!n) continue;
+        /* the fight drawn the fast way: an event that would change nothing is not tested for (natives.c, spec 069) */
+        ncls = fight && g_ffast_on ? noop_class(h) : 0;
+        park = fight && o == g_park_obj;
         lst = n <= 64 ? local : (Instance **)xmalloc(sizeof(Instance *) * n);
         memcpy(lst, l, sizeof(Instance *) * n);
         for (j = 0; j < n; j++) {
@@ -238,10 +238,7 @@ static inline __attribute__((always_inline)) void do_outside_(const int fight) {
             BBox bb;
             int out, side;
             if (in->marked || !in->active) continue;
-            /* (Lite: a parked eye shot that stays parked - memorymode exactly 1 - changes nothing in its outside event) */
-            if (fight && FLITE_PARKED(in) && flite_parked_stays(in)) continue;
-            /* the last Flowey fight: an event that would change nothing needs no test (natives.c) */
-            if (fight && g_ffast_on && h && h->n == 1 && native_noop(h->code, in)) continue;
+            if (fight && ((park && inst_parked_out(in)) || (ncls && noop_now(in, ncls)))) continue;
             /* well inside the room or far outside: no box needed (moving rotated bullets made one
              * every frame) */
             /* (the Flowey fight: always the reach test, its reach is cached per instance; battles: the
@@ -250,7 +247,7 @@ static inline __attribute__((always_inline)) void do_outside_(const int fight) {
                  : !rr || (rr == 2 && dzero(in->image_angle)) || inst_bbox_valid(in) ? 0 : inst_room_side(in, R.w, R.h);
             if (side) {
                 SELFCHECK(!inst_bbox(in, &bb) || (side < 0) == (bb.r < 0 || bb.l > R.w || bb.b < 0 || bb.t > R.h), "room side");
-                if (side < 0) event_perform_handler(in, in, h);
+                if (side < 0) { event_perform_handler(in, in, h); g_noop_inv = -1; }
                 continue;
             }
             if ((UT_FIXED_PATHS || g_geo_int) && inst_bbox_cached(in) && in->bi_ok) {
@@ -259,7 +256,7 @@ static inline __attribute__((always_inline)) void do_outside_(const int fight) {
             }
             else if (inst_bbox(in, &bb)) out = bb.r < 0 || bb.l > R.w || bb.b < 0 || bb.t > R.h;
             else out = in->x < 0 || in->x > R.w || in->y < 0 || in->y > R.h;
-            if (out) event_perform_handler(in, in, h);
+            if (out) { event_perform_handler(in, in, h); g_noop_inv = -1; }
         }
         if (lst != local) free(lst);
     }
@@ -273,6 +270,7 @@ static void do_outside(void) {
 static inline __attribute__((always_inline)) void do_collisions_(const int fight) {
     const LiveList *live = &g_live_ev[LC_COLLISION];
     int j, e, pos = 0, o = -1;
+    g_noop_inv = -1;
     for (;;) {
         Object *ob;
         Instance **l, **lst;
@@ -281,7 +279,7 @@ static inline __attribute__((always_inline)) void do_collisions_(const int fight
         if (pos >= live->n) break;
         o = live->obj[pos];
         ob = &G.obj[o];
-        n = snap_obj(o, &l, 0, 0);
+        n = snap_obj(o, &l, 0);
         if (!n) continue;
         lst = (Instance **)xmalloc(sizeof(Instance *) * n);
         memcpy(lst, l, sizeof(Instance *) * n);
@@ -289,16 +287,23 @@ static inline __attribute__((always_inline)) void do_collisions_(const int fight
             int target = ob->sub[SUB_COLLISION][e].sub;
             Handler *h = &G.handlers[ob->sub[SUB_COLLISION][e].h];
             Instance **others;
-            int no, k, solid_b = 0;
+            int no, k, ncls = 0, all = -1;      /* all: the event changes nothing for any instance now (-1: not asked) */
             no = inst_collect(target, &others);
-            /* (the last Flowey fight: a solid one moves back before the event, then every test is made) */
-            if (fight && g_ffast_on) for (k = 0; k < no && !solid_b; k++) solid_b = others[k]->solid;
+            if (fight && g_ffast_on && no && (ncls = noop_class(h)) != 0) {
+                /* (spec 069: only where no instance it is tested against is solid - a solid pair moves back first) */
+                for (k = 0; k < no; k++) if (others[k]->solid) { ncls = 0; break; }
+            }
             for (j = 0; j < n && no; j++) {
                 Instance *a = lst[j];
                 int have_a = 0;
                 if (a->marked || !a->active) continue;
-                if (fight && FLITE_PARKED(a)) continue;           /* (Lite: inactive: its collision event does nothing) */
-                if (fight && g_ffast_on && h->n == 1 && !a->solid && !solid_b && native_noop(h->code, a)) continue;
+                if (fight) {
+                    if (inst_parked(a)) continue;
+                    if (ncls && !a->solid) {
+                        if (all < 0) all = noop_all(ncls);
+                        if (all || noop_now(a, ncls)) continue;
+                    }
+                }
                 for (k = 0; k < no; k++) {
                     Instance *b = others[k];
                     if (b == a || b->marked || !b->active) continue;
@@ -339,6 +344,8 @@ static inline __attribute__((always_inline)) void do_collisions_(const int fight
                     }
                     g_event_sub = target;
                     event_perform_handler(a, b, h);
+                    all = -1;
+                    g_noop_inv = -1;
                     have_a = 0;
                     if (a->marked) break;
                 }
@@ -355,14 +362,14 @@ static void do_collisions(void) {
 }
 
 /* fixed: the integer paths (UT_FIXED_PATHS; the x87 build too in the last Flowey fight: a hundred instances there) */
-static inline __attribute__((always_inline)) void do_animation_(const int fixed) {
+static inline __attribute__((always_inline)) void do_animation_(const int fixed, const int park) {
     Instance *in;
     for (in = g_inst_first; in; in = in->next) {
         int nf, fl, spd;
         Handler *h;
         if (in->marked || !in->active) continue;
+        if (park && inst_parked(in)) continue;          /* (natives.c, spec 070) */
         if (in->sprite_index < 0 || in->sprite_index >= G.nspr) continue;
-        if (FLITE_PARKED(in)) continue;                           /* (Lite: a parked eye shot, not drawn, its frame not read) */
         /* a one-frame sprite at frame +0 and speed 1 (walls, markers: most of a room's instances) goes 0 -> 1 -> 0 and
          * ends its animation: with no event for that, nothing changes (the fixed path below writes the same +0).  The
          * sprite's frame count and the object's event bit asked once per (sprite, object, sprite generation): kept in
@@ -434,8 +441,9 @@ static void do_animation(void) {
     /* (the integer path in the 387 program too where its 387 is slow, g_geo_int: the same sums - whole numbers exactly,
      * the rest through the same double add - with a test on bits instead of two 387 compares an instance) */
     extern int g_geo_int;
-    if (UT_FIXED_PATHS || g_ffast_on || g_geo_int) do_animation_(1);
-    else do_animation_(0);
+    if (g_park_obj >= 0) do_animation_(1, 1);       /* (the fight: g_ffast_on) */
+    else if (UT_FIXED_PATHS || g_ffast_on || g_geo_int) do_animation_(1, 0);
+    else do_animation_(0, 0);
 }
 
 static void do_bg_scroll(void) {
@@ -448,28 +456,14 @@ static void do_bg_scroll(void) {
 
 void game_step(void) {
     Instance *in;
-    if (g_flite_park >= 0) {
-        for (in = g_inst_first; in; in = in->next) {
-            /* The first step after parking can still have stale history.
-             * Skip the copies only once the positions match bit for bit. */
-            if (FLITE_PARKED(in) &&
-                dbl_same(&in->xprevious, &in->x) && dbl_same(&in->yprevious, &in->y) &&
-                dbl_same(&in->path_positionprevious, &in->path_position)) continue;
-            dbl_copy(&in->xprevious, &in->x);
-            dbl_copy(&in->yprevious, &in->y);
-            dbl_copy(&in->path_positionprevious, &in->path_position);
-        }
-    } else {
-        for (in = g_inst_first; in; in = in->next) {
-            dbl_copy(&in->xprevious, &in->x);
-            dbl_copy(&in->yprevious, &in->y);
-            dbl_copy(&in->path_positionprevious, &in->path_position);
-        }
+    for (in = g_inst_first; in; in = in->next) {
+        dbl_copy(&in->xprevious, &in->x);
+        dbl_copy(&in->yprevious, &in->y);
+        dbl_copy(&in->path_positionprevious, &in->path_position);
     }
     PROF_PUSH(P_SEV);
     run_slot(EV_STEP_BEGIN, &g_live_ev[LC_STEP_BEGIN]);
-    if (g_flite_park >= 0) do_alarms(1);
-    else do_alarms(0);
+    do_alarms();
     run_keys(0);
     run_keys(1);
     run_keys(2);

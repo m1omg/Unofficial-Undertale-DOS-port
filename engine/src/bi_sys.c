@@ -4,7 +4,7 @@
 void audio_set_channels(int n);
 
 /* ---------------------------------------------------------------- audio */
-int g_snd_mute;    /* (natives2.c writer_more: the letters typed in the same tick play no second blip) */
+int g_snd_mute;    /* (natives.c writer_more: the letters typed in the same tick play no second blip) */
 BI(audio_play_sound) { if (g_snd_mute) { ret_real(ret, -1); return; } ret_real(ret, audio_play(AI(argc, a, 0), AI(argc, a, 1), AI(argc, a, 2))); }
 BI(audio_stop_sound) { UNUSED; if (!g_snd_mute) audio_stop(AI(argc, a, 0)); }
 BI(audio_stop_all) { UNUSED; audio_stop_all(); }

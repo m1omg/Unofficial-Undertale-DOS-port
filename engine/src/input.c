@@ -59,24 +59,30 @@ void input_frame(void) {
         psev++;
     }
     {
-        /* where the four keys of a word are not held, scripted, simulated or suppressed (nearly every word) they end up
-         * 0 with nothing else changed: such words go at once (the loop below took ~1 ms a frame on a 386) */
+        /* where the keys of a word are not held, scripted, simulated or suppressed (nearly every word) they end up 0
+         * with nothing else changed: such words go at once (the loop over single keys took ~1 ms a frame on a 386).
+         * A word is the machine's: 4 keys on a 386, 8 on a 64-bit PC; key 0 is no key (cur[0] is never written). */
+        typedef unsigned long KWord;
+        typedef struct { KWord w; } __attribute__((may_alias, packed)) KW;
         const uint8_t *vk = plat_keys();
-        for (k = 1; k < 256; k++) {
-            int d;
-            if (!(k & 3)) {
-                uint32_t a, b, c, e;
-                memcpy(&a, vk + k, 4); memcpy(&b, script_frame_keys + k, 4); memcpy(&c, sim + k, 4); memcpy(&e, suppress + k, 4);
-                if (!(a | b | c | e)) { memset(cur + k, 0, 4); k += 3; continue; }
+        for (k = 0; k < 256; k += (int)sizeof(KWord)) {
+            int j;
+            if (!(((const KW *)(vk + k))->w | ((const KW *)(script_frame_keys + k))->w | ((const KW *)(sim + k))->w |
+                  ((const KW *)(suppress + k))->w)) {
+                if (k) ((KW *)(cur + k))->w = 0;
+                else for (j = 1; j < (int)sizeof(KWord); j++) cur[j] = 0;
+                continue;
             }
-            d = vk[k] || script_frame_keys[k];
-            if (sim[k]) d = simval[k];
-            if (suppress[k]) {
-                if (!d) suppress[k] = 0;
-                d = 0;
+            for (j = k ? k : 1; j < k + (int)sizeof(KWord); j++) {
+                int d = vk[j] || script_frame_keys[j];
+                if (sim[j]) d = simval[j];
+                if (suppress[j]) {
+                    if (!d) suppress[j] = 0;
+                    d = 0;
+                }
+                if (d && !cur[j]) g_last_key = j;
+                cur[j] = (uint8_t)d;
             }
-            if (d && !cur[k]) g_last_key = k;
-            cur[k] = (uint8_t)d;
         }
     }
     /* generic shift / control / alt */

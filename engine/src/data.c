@@ -455,6 +455,30 @@ int game_var_slot(const char *name) {
         if (!strcmp(chars + offs[i], name)) { found = (int)i; break; }
     return found;
 }
+/* The slots of several names in one pass over the table (natives.c, at start-up): names[0 .. n - 1] in strcmp
+ * order; slots[i][0 .. 2] = the first three slots named names[i], -1 where there is none. */
+void game_var_slots(const char *const *names, int n, int (*slots)[3]) {
+    uint32_t sz, cnt, i;
+    const uint8_t *p = vars_tab ? vars_tab : (vars_tab = find_section("VARS", &sz));
+    const uint32_t *offs = (const uint32_t *)(p + 4);
+    const char *chars;
+    int k;
+    memcpy(&cnt, p, 4);
+    chars = (const char *)(p + 4 + 4 * (cnt + 1));
+    for (k = 0; k < n; k++) slots[k][0] = slots[k][1] = slots[k][2] = -1;
+    for (i = 0; i < cnt; i++) {
+        const char *nm = chars + offs[i];
+        int lo = 0, hi = n - 1;
+        while (lo <= hi) {
+            int m = (lo + hi) >> 1, c = strcmp(nm, names[m]);
+            if (!c) {
+                for (k = 0; k < 3; k++) if (slots[m][k] < 0) { slots[m][k] = (int)i; break; }
+                break;
+            }
+            if (c < 0) hi = m - 1; else lo = m + 1;
+        }
+    }
+}
 int game_var_slot_n(const char *name, int n) {
     uint32_t sz, cnt, i;
     const uint8_t *p = vars_tab ? vars_tab : (vars_tab = find_section("VARS", &sz));

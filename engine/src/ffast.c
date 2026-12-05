@@ -35,16 +35,22 @@
 static inline int64_t shl64(int64_t v, int k) { return (int64_t)((uint64_t)v << k); }
 static inline int32_t shl32(int32_t v, int k) { return (int32_t)((uint32_t)v << k); }
 
-int g_flowey_fast = -1;     /* setting: -1 automatic (on when the fight is drawn at 320x240), 0 off, 1 on, 2 lite, 3 low */
+int g_flowey_fast = -1;     /* setting: -1 automatic (on when the fight is drawn at 320x240), 0 off, 1 on, 2 lite, 3 386, 4 plain */
 int g_flowey_low_rows;     /* this fight frame uses 100-row mode Y output */
 int g_flowey_half_draw;     /* skip odd screen rows outside a retained body capture */
 /* Lite (floweyfast=lite, -liteflowey; an option for slow PCs): the fast picture cut further - the breathing body
  * layers and the TV drawn at one size (their x and y scale within 12 % of 1:2 snapped to it: they stop changing, so
  * the retained frame leaves them alone), the rotations in steps four times coarser (fewer copies), the side stalks
- * with every 16th frame.  As with Fast, only the picture: the same sprites at the same places, the game the same. */
+ * with every 16th frame.  As with Fast, only the picture: the same sprites at the same places, the game the same.
+ * 386 (floweyfast=386, -386flowey; between Lite and Plain): Lite and, for 386 PCs, the scaled words kept as pictures
+ * (gfx.c stc_text, as Plain), sprites over 96 pixels turned in steps four times coarser again, the gloves turned with
+ * spec 024's cheaper numbers (natives.c).  Everything else as Lite: what the player dodges is drawn every frame at its
+ * place.  (The TV and the book's page columns kept and drawn anew on every 4th drawn frame were tried: putting the kept
+ * pixels back costs about what drawing them from their copies does, and the capture more - slower, left out.) */
 int g_ffast_active;         /* this frame draws the reduced picture */
 int g_ffast_on;             /* this frame (drawn or not) is the fight's with the reduced picture */
 int g_flite_exact;          /* -liteexact (test): Lite with the exact game (hit tests, natives as Fast) */
+int g_flite_noapprox;       /* -litenoapprox (test): Lite and Plain without the parked eye shots (natives.c) */
 extern int g_lcell_on;      /* (Lite's cells, below: what a frame drew over the kept picture) */
 void lcell_px(int x0, int y0, int x1, int y1);
 uint8_t *g_flite_vis;       /* Lite: per object, a body layer that only decorates (ffast_frame) */
@@ -136,12 +142,23 @@ static void ent_free(XEnt *e) {
 }
 static uint8_t *tmp;
 static size_t tmpcap;
+/* make: per row of the scratch box the columns dda_draw wrote, [lo, hi) (every one of them, the transparent ones as 0;
+ * the rest of the box is not written, nor read), then the row's first and last opaque column; NULL: dda_draw draws */
+static int16_t *dd_rows;
+static int16_t *tmprows;
+static const uint8_t **dd_rp;           /* dda_draw: the image's rows */
+static int dd_rpcap;
 void ffast_flush(void) {
     if (!lru.lnext) { lru.lnext = lru.lprev = &lru; return; }
     while (lru.lprev != &lru) ent_free(lru.lprev);
     free(tmp);
     tmp = NULL;
     tmpcap = 0;
+    free(tmprows);
+    tmprows = NULL;
+    free((void *)dd_rp);
+    dd_rp = NULL;
+    dd_rpcap = 0;
 }
 /* The cache's size: the same on every PC with 8 MB or more (the graphics budget is then 1.3 MB or
  * more, and the full-size images are needed only to make new copies), so which sprites are drawn
@@ -267,33 +284,41 @@ static XEnt *make(int gid, int32_t ka, int32_t kx, int32_t ky, int32_t kq, int32
         tmpcap = (size_t)bw * bh;
         tmp = (uint8_t *)xrealloc(tmp, tmpcap);
     }
-    memset(tmp, 0, (size_t)bw * bh);
+    if (!tmprows) tmprows = (int16_t *)xmalloc(sizeof(int16_t) * 2 * 1024);
+    /* (no clearing of the box: dda_draw writes every column of a row it walks, and only those are read) */
+    memset(tmprows, 0, sizeof(int16_t) * 2 * bh);
     dst.pix = tmp;
     dst.w = bw;
     dst.h = bh;
-    if (!dda_draw(&dst, gid, shl32(ax, 16), shl32(ay, 16), ka < 0 ? 0 : ka, sxe, sye, fox, foy, NULL, 16)) return NULL;
-    /* the opaque part */
+    dd_rows = tmprows;
+    k = dda_draw(&dst, gid, shl32(ax, 16), shl32(ay, 16), ka < 0 ? 0 : ka, sxe, sye, fox, foy, NULL, 16);
+    dd_rows = NULL;
+    if (!k) return NULL;
+    /* the opaque part: each row's first and last opaque column (kept in tmprows), its runs and pixels */
     for (r = 0; r < bh; r++) {
         const uint8_t *p = tmp + (size_t)r * bw;
-        int a = 0, b = bw - 1;
-        while (a < bw && !p[a]) a++;
-        if (a == bw) continue;
+        int a = tmprows[2 * r], b = tmprows[2 * r + 1] - 1;
+        while (a <= b && !p[a]) a++;
+        if (a > b) { tmprows[2 * r] = 1; tmprows[2 * r + 1] = 0; continue; }
         while (!p[b]) b--;
+        tmprows[2 * r] = (int16_t)a;
+        tmprows[2 * r + 1] = (int16_t)b;
         if (r < y0) y0 = r;
         y1 = r;
         if (a < x0) x0 = a;
         if (b > x1) x1 = b;
-        for (c = a; c <= b; c++)
-            if (p[c] && (c == a || !p[c - 1])) nruns++;
+        nruns++;
+        npix++;
+        for (c = a + 1; c <= b; c++)
+            if (p[c]) {
+                npix++;
+                if (!p[c - 1]) nruns++;
+            }
     }
     if (y1 < 0) { x0 = y0 = 0; x1 = y1 = -1; }
     {
         int h = y1 - y0 + 1, w = x1 - x0 + 1;
         uint32_t kr = 0, kp = 0;
-        for (r = y0; r <= y1; r++) {
-            const uint8_t *p = tmp + (size_t)r * bw;
-            for (c = x0; c <= x1; c++) if (p[c]) npix++;
-        }
         acct = (uint32_t)(sizeof(uint32_t) * (2 * h + 1) + sizeof(uint16_t) * 2 * nruns + npix);
         bytes = (uint32_t)sizeof(XEnt) + acct;
         bytes = (bytes + 3) & ~3u;
@@ -309,15 +334,16 @@ static XEnt *make(int gid, int32_t ka, int32_t kx, int32_t ky, int32_t kq, int32
         e->ax = ax - x0;
         e->ay = ay - y0;
         for (r = 0; r < h; r++) {
-            const uint8_t *p = tmp + (size_t)(r + y0) * bw + x0;
+            const uint8_t *p = tmp + (size_t)(r + y0) * bw;
+            int b = tmprows[2 * (r + y0) + 1];
             e->roff[r] = kr;
             e->poff[r] = kp;
-            for (c = 0; c < w; c++) {
+            for (c = tmprows[2 * (r + y0)]; c <= b; c++) {
                 int st;
                 if (!p[c]) continue;
                 st = c;
-                while (c < w && p[c]) e->pix[kp++] = p[c++];
-                e->runs[2 * kr] = (uint16_t)st;
+                while (c <= b && p[c]) e->pix[kp++] = p[c++];
+                e->runs[2 * kr] = (uint16_t)(st - x0);
                 e->runs[2 * kr + 1] = (uint16_t)(c - st);
                 kr++;
             }
@@ -860,6 +886,7 @@ static int dda_draw(Target *dt, int gid, int32_t fx, int32_t fy, int ka, int32_t
     int32_t c16, s16, duc, dvc, dur, dvr;
     int64_t cx[4], cy[4], minx, maxx, miny, maxy;
     int k, r, r0, r1, c0, c1, w, h;
+    const uint8_t **rp;
     if (!pix || (g->flags & 4)) return 0;
     w = g->w;
     h = g->h;
@@ -892,6 +919,13 @@ static int dda_draw(Target *dt, int gid, int32_t fx, int32_t fy, int ka, int32_t
     dvc = (int32_t)(shl64(s16, 16) / sye);
     dur = (int32_t)(shl64(-(int64_t)s16, 16) / sxe);
     dvr = (int32_t)(shl64(c16, 16) / sye);
+    /* the image's rows by pointer (no multiplication per pixel: an imul is 9 to 38 clocks on a 386) */
+    if (h > dd_rpcap) {
+        dd_rpcap = h;
+        dd_rp = (const uint8_t **)xrealloc((void *)dd_rp, sizeof(*dd_rp) * (size_t)h);
+    }
+    rp = dd_rp;
+    for (k = 0; k < h; k++) rp[k] = pix + (size_t)k * w;
     for (r = r0; r < r1; r++) {
         int64_t dx = (int64_t)c0 * 65536 + 32768 - fx, dy = (int64_t)r * 65536 + 32768 - fy;
         /* u, v of (c0, r) in 1/65536 of the stored image's pixels */
@@ -927,31 +961,32 @@ static int dda_draw(Target *dt, int gid, int32_t fx, int32_t fy, int ka, int32_t
             ca = (int)lo;
             cb = (int)hi;
         }
+        /* (u and v stay inside the image on [ca, cb): ca and cb were made so, exactly - no test per pixel) */
         u = (int32_t)(u0 + (int64_t)(ca - c0) * duc);
         v = (int32_t)(v0 + (int64_t)(ca - c0) * dvc);
         if (thr < 16) {
             const uint8_t *br = bayer[r & 3];
             for (c = ca; c < cb; c++, u += duc, v += dvc) {
-                int iu = u >> 16, iv = v >> 16;
-                uint8_t p;
-                if ((unsigned)iu >= (unsigned)w || (unsigned)iv >= (unsigned)h) continue;
-                p = pix[iv * w + iu];
+                uint8_t p = rp[v >> 16][u >> 16];
                 if (p && br[c & 3] < thr) d[c] = lut ? lut[p] : p;
             }
         } else if (lut) {
             for (c = ca; c < cb; c++, u += duc, v += dvc) {
-                int iu = u >> 16, iv = v >> 16;
-                uint8_t p;
-                if ((unsigned)iu >= (unsigned)w || (unsigned)iv >= (unsigned)h) continue;
-                p = pix[iv * w + iu];
+                uint8_t p = rp[v >> 16][u >> 16];
                 if (p) d[c] = lut[p];
             }
+        } else if (dd_rows) {
+            /* (make's scratch box: every column of [ca, cb) written, transparent ones as 0) */
+            dd_rows[2 * r] = (int16_t)ca;
+            dd_rows[2 * r + 1] = (int16_t)cb;
+            if (!dvc) {
+                const uint8_t *sr = rp[v >> 16];        /* (unturned: one source row) */
+                for (c = ca; c < cb; c++, u += duc) d[c] = sr[u >> 16];
+            } else
+                for (c = ca; c < cb; c++, u += duc, v += dvc) d[c] = rp[v >> 16][u >> 16];
         } else {
             for (c = ca; c < cb; c++, u += duc, v += dvc) {
-                int iu = u >> 16, iv = v >> 16;
-                uint8_t p;
-                if ((unsigned)iu >= (unsigned)w || (unsigned)iv >= (unsigned)h) continue;
-                p = pix[iv * w + iu];
+                uint8_t p = rp[v >> 16][u >> 16];
                 if (p) d[c] = p;
             }
         }
@@ -1036,8 +1071,23 @@ static int ffast_sprite_body(int spr, int f, int gid, double rl, double rt, doub
     }
     /* view scale a power of two (1/2 here), offsets and the values in range */
     if (!dpow2(g_xs, &kgx, &ngx) || !dpow2(g_ys, &kgy, &ngy) || ngx || ngy) return 0;
-    if (!ffx16(x, &fx) || !ffx16(y, &fy) || !ffx16(xs, &fxs) || !ffx16(ys, &fys) || !ffx16(rot, &frot) ||
-        !ffx16(alpha, &fa) || !ffx16(g_xo, &fgx) || !ffx16(g_yo, &fgy) || !ffx16(ox, &fox) || !ffx16(oy, &foy))
+    {
+        /* (the view's offset is the same for every sprite of a frame: converted when its bits change; rot 0 and
+         * alpha 1, the usual values, read off at once - the same numbers ffx16 gives) */
+        static uint64_t vxb, vyb;
+        static int32_t vfx, vfy;
+        static int vok, vset;
+        uint64_t bx = dbits(g_xo), by = dbits(g_yo);
+        if (!vset || bx != vxb || by != vyb) { vset = 1; vxb = bx; vyb = by; vok = ffx16(g_xo, &vfx) && ffx16(g_yo, &vfy); }
+        if (!vok) return 0;
+        fgx = vfx;
+        fgy = vfy;
+        if (!dbits(rot)) frot = 0;
+        else if (!ffx16(rot, &frot)) return 0;
+        if (dbits(alpha) == 0x3FF0000000000000ull) fa = 65536;
+        else if (!ffx16(alpha, &fa)) return 0;
+    }
+    if (!ffx16(x, &fx) || !ffx16(y, &fy) || !ffx16(xs, &fxs) || !ffx16(ys, &fys) || !ffx16(ox, &fox) || !ffx16(oy, &foy))
         return 0;
     if (!fxs || !fys) return 1;                               /* draws nothing (the exact code returns too) */
     if (vine_spr == -2) {
@@ -1073,7 +1123,7 @@ static int ffast_sprite_body(int spr, int f, int gid, double rl, double rt, doub
         Sprite *s = &G.spr[spr];
         int f2 = f & (g_flowey_fast >= 2 ? ~15 : ~7);
         if (f2 < s->nframes && s->frames[f2] >= 0) { gid = s->frames[f2]; g = &G.gfx[gid]; }
-    } else if (g_flowey_fast >= 3 && !g_flite_exact && f > 0 && spr != tv_spr[0] && spr != tv_spr[1] && spr != tv_spr[2] &&
+    } else if (g_flowey_fast >= 4 && !g_flite_exact && f > 0 && spr != tv_spr[0] && spr != tv_spr[1] && spr != tv_spr[2] &&
                spr != sidestalk) {
         /* (Plain: fewer pictures of every big animation - every 16th of the longest (the finger guns' 55, the bombs'
          * blast 43), every 8th of the flames' 39 and the mouth balls' 30, every 4th of the others - and the flytrap and its flies at
@@ -1119,7 +1169,7 @@ static int ffast_sprite_body(int spr, int f, int gid, double rl, double rt, doub
      * the flies shrink step by step, so that each picture was a scaled copy made anew (with the mouth balls' 30
      * frames: the flytrap attack's draw was ~570 ms of a 386DX-40's frame in Lite); a size is then off by up to 3 % of
      * the sprite, its place by a pixel or two, the hit boxes not at all) */
-    if (g_flowey_fast >= 3 && !g_flite_exact && spr != vine_spr) {
+    if (g_flowey_fast >= 4 && !g_flite_exact && spr != vine_spr) {
         int32_t sx0 = sxe, sy0 = sye;
         sxe = (sxe < 0 ? -1 : 1) * (((sxe < 0 ? -sxe : sxe) + 2048) & ~4095);
         sye = (sye < 0 ? -1 : 1) * (((sye < 0 ? -sye : sye) + 2048) & ~4095);
@@ -1137,9 +1187,12 @@ static int ffast_sprite_body(int spr, int f, int gid, double rl, double rt, doub
         big = (int64_t)g->w * g->h >= 4096;
         if (spr == tv_spr[0] || spr == tv_spr[1] || spr == tv_spr[2]) kq = g_flowey_fast >= 2 && !g_flite_exact ? 8 : 16;
         if (g_flowey_fast >= 2) q = scr <= 96 ? 64 : q * 4;     /* (Lite: 8 degree steps up to 96 pixels, else 1/2 .. 4) */
+        /* (the 386 level: bigger sprites in steps four times coarser - 2 or 4 degrees; the gun of phase 6 turns all the
+         * time and each new angle was a copy made: the place is unchanged, only the drawn angle is coarser) */
+        if (g_flowey_fast == 3 && scr > 96) q *= 4;
         /* (Plain: 22.5 degrees up to 96 pixels - the knives, the mouths' wobble (always upright now), the gloves -,
          * 4 up to 192, else 2: far fewer turned copies to make and keep) */
-        if (g_flowey_fast >= 3 && !g_flite_exact) q = scr <= 96 ? 180 : scr <= 192 ? 32 : 16;
+        if (g_flowey_fast >= 4 && !g_flite_exact) q = scr <= 96 ? 180 : scr <= 192 ? 32 : 16;
     }
     /* angle in 1/8 degree, quantised, 0..2879 */
     ka = (int32_t)(((int64_t)frot * 8 + 32768) >> 16);
@@ -1474,6 +1527,13 @@ static void bg_copy_moved(uint8_t *dst, const uint8_t *k) {
         if (b < T.w) memset(d + b, s[T.w - 1], (size_t)(T.w - b));
     }
 }
+/* gfx.c gfx_hold_copy: S2 onto the target, when something draws or reads there (the same frame: bg_dx, bg_dy and S2
+ * are this frame's) */
+static void bg_copy_held(void) {
+    PROF_PUSH(P_PLATE);
+    bg_copy_moved(T.pix, bg_s2);
+    PROF_POP();
+}
 int g_ffast_nobg;                     /* -nobg (test): no composite */
 
 /* ---- Lite: the cells a frame drew over the kept picture (present compares only those and the last frame's).
@@ -1708,6 +1768,7 @@ void ffast_lcell_report(void) {
                lc_n_tracked, lc_n_tracked ? (double)lc_cells / lc_n_tracked : 0.0, lc_n_whole, lc_n_bad, lc_px_bad);
 }
 void ffast_lcell_reset(void) { lc_n_tracked = lc_n_whole = lc_n_bad = lc_px_bad = lc_cells = 0; }
+
 /* the box on the screen of a group member (the heart: draw_sprite at x, y, unscaled; another: its
  * sprite drawn by default, at any angle within its largest corner distance times its scale), with
  * margins; 0 when unknown or too big */
@@ -1787,7 +1848,7 @@ int ffast_post_due(void) { return bg_post_due; }
  * and stalks they lie in front of, and where held-back flies share their rows, the whole row's span of them); the face
  * and pipes in front of them are mostly elsewhere on the screen */
 int ffast_post_ontop(const Instance *in) {
-    return g_flowey_fast >= 3 && !g_flite_exact && in->obj >= 0 &&
+    return g_flowey_fast >= 4 && !g_flite_exact && in->obj >= 0 &&
            (in->obj == pl_venus_o || in->obj == pl_venusbg_o || in->obj == pl_nukex_o);
 }
 void ffast_post_begin(void) {
@@ -1925,11 +1986,14 @@ void ffast_post_end(void) {
             }
     }
 }
+static uint8_t *bg_isbody;           /* per object: one of bg_names (made with bg_objs; given back after the fight) */
 static int bg_kind(const Instance *in) {     /* 1 body, 2 a group member, 3 held back (above), 0 nothing drawn, -1 anything else */
     int k;
     BgBox b;
+    Handler *hd;
     if (in->marked || !in->active || !in->visible) return 0;
-    for (k = 0; k < BG_NAMES; k++) if (in->obj == bg_objs[k]) return 1;
+    if (bg_isbody && (unsigned)in->obj < (unsigned)G.nobj) { if (bg_isbody[in->obj]) return 1; }
+    else for (k = 0; k < BG_NAMES; k++) if (in->obj == bg_objs[k]) return 1;
     if (bg_vine == -2) { bg_vine = find_object("obj_gigavine"); bg_vwarn = find_object("obj_gigavine_preview"); }
     if (!g_ffast_nopost && in->obj >= 0 && (in->obj == bg_vine || in->obj == bg_vwarn)) return 3;
     /* (Lite: the heart and the small things inside the body are held back like the vines - drawn after it, the layers
@@ -1943,7 +2007,7 @@ static int bg_kind(const Instance *in) {     /* 1 body, 2 a group member, 3 held
      * body - correct for the arms and stalks behind them; the face and pipes in front of them are mostly elsewhere on
      * the screen.  Their Draw events only draw (the flytrap's draw_sprite_ext; the blasts have none): the game is the
      * same) */
-    if (g_flowey_fast >= 3 && !g_flite_exact && !g_ffast_nopost) {
+    if (g_flowey_fast >= 4 && !g_flite_exact && !g_ffast_nopost) {
         if (pl_venus_o == -2) {
             pl_venus_o = find_object("obj_venus_pl");
             pl_venusbg_o = find_object("obj_venus_pl_bg");
@@ -1951,8 +2015,9 @@ static int bg_kind(const Instance *in) {     /* 1 body, 2 a group member, 3 held
         }
         if (in->obj >= 0 && (in->obj == pl_venus_o || in->obj == pl_venusbg_o || in->obj == pl_nukex_o)) return 3;
     }
-    if (in->sprite_index < 0 && !obj_handler(in->obj, EV_DRAW)) return 0;
-    if (!obj_handler(in->obj, EV_DRAW) && bg_member_box(in, &b)) return g_flowey_fast >= 2 && !g_flite_exact && !g_ffast_nopost ? 3 : 2;
+    hd = obj_handler(in->obj, EV_DRAW);
+    if (in->sprite_index < 0 && !hd) return 0;
+    if (!hd && bg_member_box(in, &b)) return g_flowey_fast >= 2 && !g_flite_exact && !g_ffast_nopost ? 3 : 2;
     return -1;
 }
 /* Lite: an attack is on (bullets, vines, their warnings): the body stays as kept until it is over (its layers still
@@ -1983,6 +2048,10 @@ void ffast_bg_begin(Instance **dl, int n) {
     if (bg_heart == -2) {
         for (k = 0; k < BG_NAMES; k++) bg_objs[k] = find_object(bg_names[k]);
         bg_heart = find_object("obj_vsflowey_heart");
+    }
+    if (!bg_isbody) {
+        bg_isbody = (uint8_t *)xcalloc((size_t)G.nobj + 1, 1);
+        for (k = 0; k < BG_NAMES; k++) if ((unsigned)bg_objs[k] < (unsigned)G.nobj) bg_isbody[bg_objs[k]] = 1;
     }
     for (i = 0; i < n && ns < BG_SIG; i++) {
         int kd = bg_kind(dl[i]);
@@ -2121,7 +2190,14 @@ int ffast_bg_before(Instance *in) {
     if (kd == 1 || (kd == 2 && bg_state == 1 && m < bg_nmem)) {
         if (bg_state == 0) {
             bg_state = 1;
-            if (bg_mode == 2) { gfx_flush(); PROF_PUSH(P_PLATE); bg_copy_moved(T.pix, bg_s2); PROF_POP(); lcell_start(); }
+            if (bg_mode == 2) {
+                /* the kept picture goes over the whole target (every row, to both edges): what is held for the
+                 * target is dropped unwritten, and the copy itself is held (gfx.c) - in the soul segments the
+                 * darkness, a fill of the whole screen, follows it before anything else draws */
+                if (!g_flowey_half_draw) gfx_hold_copy(bg_copy_held);
+                else { gfx_flush(); PROF_PUSH(P_PLATE); bg_copy_moved(T.pix, bg_s2); PROF_POP(); }
+                lcell_start();
+            }
         }
         if (kd == 1) {
             bg_group_end();
@@ -2206,7 +2282,7 @@ int ffast_frame(int lowres, int native_lo) {
         for (k = 0; k < ntrans; k++)
             if (g_frame - trans[k]->used > 16) { ent_free(trans[k]); k--; }
     }
-    if (!on && (rec || bg_kpix)) { free(rec); rec = NULL; free(bg_kpix); bg_kpix = NULL; }
+    if (!on && (rec || bg_kpix || bg_isbody)) { free(rec); rec = NULL; free(bg_kpix); bg_kpix = NULL; free(bg_isbody); bg_isbody = NULL; }
     if (!on && bg_s2) {
         /* (the two 320x240 background pictures too: they kept 150 KB, counted against the graphics cache, for the rest
          * of the game) */
@@ -2242,10 +2318,11 @@ int ffast_frame(int lowres, int native_lo) {
             g_flite_vis = vis;
         } else g_flite_vis = NULL;
         {
-            extern int g_flite_park, g_flite_noapprox;
+            /* natives.c, step.c: the parked eye shots are left alone (Lite and Plain; not with -litenoapprox) */
+            extern int g_park_obj;
             static int eyeshot = -2;
             if (eyeshot == -2) eyeshot = find_object("obj_eyeshot_a");
-            g_flite_park = g_flite_vis && !g_flite_noapprox ? eyeshot : -1;
+            g_park_obj = g_flite_vis && !g_flite_noapprox ? eyeshot : -1;
         }
     }
     if (g_debug && on && g_frame % 30 == 0) {

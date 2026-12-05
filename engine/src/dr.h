@@ -29,10 +29,9 @@ enum {
     DR_FILL,         /* draw.c: the frame's first fill (memset of the target) */
     DR_COMP,         /* draw.c: a cached layer copied to the target (tile cache, foreground tiles, room background) */
     DR_SPRX,         /* draw_sprite_ext's arguments (draw_sprite_inst's: the same call) */
-    DR_SROW,         /* a row of copies of a sprite frame at scale 1 (dr_op_srow: natives3.c's lava rows) */
-    DR_WFALL,        /* natives3.c: a waterfall's pieces (obj_waterfall_waterfall's Draw), drawn by wf_grid_draw */
-    DR_LWAVE,        /* natives3.c: Hotland's wavy lava (obj_true_lavawaver's Draw), drawn by lwave_draw */
-    DR_DOTS,         /* prim_dots: a snow field's simplified dots (natives3.c, -snowlite) */
+    DR_SROW,         /* a row of copies of a sprite frame at scale 1 (dr_op_srow) */
+    DR_DOTS,         /* prim_dots: a field of dots */
+    DR_USER,         /* dr_op_user: a picture drawn by the code that recorded it */
     DR_NKIND
 };
 
@@ -59,10 +58,6 @@ void dr_op_sprx(DrSprX *a);       /* draw_sprite_ext's (draw_sprite_inst's) */
  * doubles, as a loop over a double i would make it) - one op */
 void dr_op_srow(int spr, double sub, double xx, int i0, int n, int dx, double y, uint32_t col, double alpha);
 int blit_srow(int spr, int gid, int cx, int step, int k0, int k1, int cy, int a256);   /* gfx.c */
-void dr_op_wfall(double x, double y, double xs, double ys, double sub, double alpha);
-void wf_grid_draw(double x, double y, double xs, double ys, double sub, double alpha);   /* natives3.c */
-void dr_op_lwave(int spr, double sub, double x, double y, double w, double a, double b, double c, double alpha);
-void lwave_draw(int spr, double sub, double x, double y, double w, double a, double b, double c, double alpha);   /* natives3.c */
 void dr_op_bg(int bg, double rl, double rt, double rw, double rh, double x, double y, double xs, double ys,
               uint32_t col, double alpha);
 struct RTile;
@@ -80,7 +75,7 @@ void dr_op_tri(double x1, double y1, double x2, double y2, double x3, double y3,
                double alpha, int outline);
 void dr_op_clear(uint32_t col, double alpha);
 void dr_op_text(double x, double y, const char *s, double xs, double ys, double rot, uint32_t col, double alpha);
-/* a run of the current list's ops kept to be appended again as recorded (natives2.c: a writer's letters while nothing
+/* a run of the current list's ops kept to be appended again as recorded (natives.c: a writer's letters while nothing
  * they come from changed): dr_pos where the list is, dr_run_save ops n0.. and arena bytes u0.. kept in run (made or
  * grown), dr_run_put appends them (0: not now - not recording plainly, or the list would overflow; nothing done) */
 typedef struct DrRun DrRun;
@@ -91,6 +86,18 @@ int dr_run_same(const DrRun *run, int n0, uint32_t u0);   /* (tests) ops n0.. an
 void dr_op_text_p(const double *x, const double *y, const char *s, const double *xs, const double *ys, const double *rot,
                   uint32_t col, const double *alpha);
 void dr_op_surf(int id, double x, double y, double xs, double ys, double rot, uint32_t col, double alpha);
+/* A picture made of many draw calls recorded as one op, drawn by its recorder (natives.c: an object's whole drawing).
+ * key (nkey bytes, no padding left unset): everything its pixels depend on besides the transform, the target and the
+ * drawing state - what is compared with the last frame's op.  [x0, x1] x [y0, y1] (room coordinates): a box that
+ * holds every pixel it draws.  fn(key) draws it, when the op changed or something under or over it did: with the
+ * transform, the target and the state as when it was recorded and - when only a rectangle is drawn again - gfx.c's
+ * clip (gc_on ..) set.  flags: DRU_CLIP: within a clip fn draws exactly the pixels it draws whole there (unrotated
+ * sprite blits at ordinary scales and positions do, and fills); DRU_BLEND: its pixels blend or dither (an alpha
+ * below 1). */
+typedef void (*DrUserFn)(const void *key);
+#define DRU_CLIP 1
+#define DRU_BLEND 2
+void dr_op_user(DrUserFn fn, const void *key, int nkey, double x0, double y0, double x1, double y1, int flags);
 void dr_op_fill(uint8_t v);
 /* a layer copy (draw.c): which = the composite's kind, key / nkey what its pixels are (compared), arg / narg what the
  * copy needs (not compared), [x0, x1) x [y0, y1) its box on the target; draw.c's dr_comp_draw replays it */

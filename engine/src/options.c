@@ -98,7 +98,7 @@ static void value_text(int item, char *out) {
     case M_SOUND: strcpy(out, plat_sound_active() ? "On" : g_plat.nosound ? "Off" : "No card found"); break;
     case M_RATE: sprintf(out, "%d Hz", g_plat.rate); break;
     case M_TEXT: strcpy(out, btext_name[g_battle_text >= 0 && g_battle_text < 3 ? g_battle_text : 0]); break;
-    case M_FLOWEY: strcpy(out, g_flowey_fast == 3 ? "Plain" : g_flowey_fast == 2 ? "Lite" : g_flowey_fast ? "Fast" : "Exact"); break;
+    case M_FLOWEY: strcpy(out, g_flowey_fast == 4 ? "Plain" : g_flowey_fast == 3 ? "386" : g_flowey_fast == 2 ? "Lite" : g_flowey_fast ? "Fast" : "Exact"); break;
     case M_SNOW: strcpy(out, g_snow_simple == 1 ? "Simple" : g_snow_simple == 2 ? "Plain" : "Exact"); break;
     case M_STILL: strcpy(out, still_name[g_text_still >= 0 && g_text_still < 3 ? g_text_still : 0]); break;
     case M_TYPING: strcpy(out, typing_name[g_text_fast >= 0 && g_text_fast < 3 ? g_text_fast : 0]); break;
@@ -255,9 +255,10 @@ static void change(int item, int dir, char *msg) {
     }
     case M_FLOWEY:
         /* the last Flowey fight: reduced picture (ffast.c) or the exact one */
-        /* (Exact, Fast, Lite; -1, automatic, counts as Fast) */
-        g_flowey_fast = ((g_flowey_fast < 0 ? 1 : g_flowey_fast) + 4 + dir) % 4;
-        strcpy(msg, g_flowey_fast == 3 ? "Lite with simpler attacks (lossy)" :
+        /* (Exact, Fast, Lite, 386, Plain; -1, automatic, counts as Fast) */
+        g_flowey_fast = ((g_flowey_fast < 0 ? 1 : g_flowey_fast) + 5 + dir) % 5;
+        strcpy(msg, g_flowey_fast == 4 ? "Lite with simpler attacks (lossy)" :
+                    g_flowey_fast == 3 ? "Lite, cut further for a 386" :
                     g_flowey_fast == 2 ? "Simpler still, much faster (320x240)" : g_flowey_fast ? "Simpler picture, faster (320x240)" :
                                          "Exact picture (slow on a 386)");
         break;

@@ -98,7 +98,7 @@ static int opt_video = -1, opt_vsync = -1, opt_setup = 0, opt_sound = -1, opt_ra
 static const char *opt_profile = NULL;
 int g_text_still;                 /* -stilltext N (gfx.h) */
 int g_lite;                       /* -lite / -nolite: reduced scenery effects (286 mode's scenery savings) */
-extern int g_text_fast;           /* natives2.c */
+extern int g_text_fast;           /* natives.c */
 static int opt_slow_set;          /* the slow-PC options given on the command line: 1 snow, 2 still text, 4 typing, 8 lite,
                                    * 16 motion */
 /* -motion classic|even, UNDERTAL.CFG motion=: which frames a PC that cannot draw them all leaves out.
@@ -732,7 +732,6 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-drstat")) { extern int g_dr_stat; g_dr_stat = 1; }
         else if (!strcmp(argv[i], "-drside")) { extern int g_dr_side; g_dr_side = 1; }
         else if (!strcmp(argv[i], "-nodrside")) { extern int g_dr_side; g_dr_side = 0; }   /* sideways moves drawn whole */
-        else if (!strcmp(argv[i], "-nolazytext")) { extern int g_nolazytext; g_nolazytext = 1; }   /* JA text made at startup */
         else if (!strcmp(argv[i], "-nofbmove")) { extern int g_fb_move; g_fb_move = 0; }   /* scrolled frames copied */
         else if (!strcmp(argv[i], "-notcslide")) { extern int g_tc_slide; g_tc_slide = 0; }   /* tile cache rebuilt */
 #ifdef __DJGPP__
@@ -746,7 +745,6 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-drstat2")) { extern int g_dr_stat; g_dr_stat = 2; }
         else if (!strcmp(argv[i], "-drstat3")) { extern int g_dr_stat; g_dr_stat = 3; }   /* (test) + every op */
         else if (!strcmp(argv[i], "-nodraxis")) { extern int g_dr_axis; g_dr_axis = 0; }  /* (test) */
-        else if (!strcmp(argv[i], "-nowrmemo")) { extern int g_wr_memo; g_wr_memo = 0; }  /* (test) */
         else if (!strcmp(argv[i], "-drlog") && i + 1 < argc) { extern FILE *g_dr_log; g_dr_log = fopen(argv[++i], "w"); }
         else if (!strcmp(argv[i], "-fhash") && i + 1 < argc) opt_fhash = atoi(argv[++i]);   /* tests */
         else if (!strcmp(argv[i], "-skip") && i + 1 < argc) { opt_maxskip = atoi(argv[++i]); opt_skip_user = 1; }
@@ -844,14 +842,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-fastflowey")) { g_flowey_fast = 1; opt_floweyfast = 1; }
         else if (!strcmp(argv[i], "-nopost")) g_ffast_nopost = 1;           /* (test: the vine attack as in 6.18) */
         else if (!strcmp(argv[i], "-litecmp")) { extern int g_flite_cmp; g_flite_cmp = 1; }   /* (test: Lite's heart test against the exact one) */
-        else if (!strcmp(argv[i], "-litenoapprox")) { extern int g_flite_noapprox; g_flite_noapprox = 1; }   /* (test: Lite, numbers exact) */
         else if (!strcmp(argv[i], "-gfxloadlog")) { extern int g_gfxloadlog; g_gfxloadlog = 1; }
         else if (!strcmp(argv[i], "-lcellcheck")) { extern int g_lcell_check, g_lcell_opt; g_lcell_check = 1; g_lcell_opt = 1; }
         else if (!strcmp(argv[i], "-lcells")) { extern int g_lcell_opt; g_lcell_opt = 1; }
+        else if (!strcmp(argv[i], "-litenoapprox")) { extern int g_flite_noapprox; g_flite_noapprox = 1; }   /* (test: no parked eye shots) */
         else if (!strcmp(argv[i], "-liteexact")) { extern int g_flite_exact; g_flite_exact = 1; }   /* (test: Lite with the exact game) */
         else if (!strcmp(argv[i], "-novinecut")) g_ffast_novine = 1;      /* (test: vines and flames as in 6.18) */
         else if (!strcmp(argv[i], "-texvines")) g_ffast_texvine = 1;      /* (test: Fast's vines with their texture) */
-        else if (!strcmp(argv[i], "-plainflowey") || !strcmp(argv[i], "-lowflowey")) { g_flowey_fast = 3; opt_floweyfast = 1; }
+        else if (!strcmp(argv[i], "-plainflowey") || !strcmp(argv[i], "-lowflowey")) { g_flowey_fast = 4; opt_floweyfast = 1; }
+        else if (!strcmp(argv[i], "-386flowey")) { g_flowey_fast = 3; opt_floweyfast = 1; }     /* Lite cut further for 386 PCs */
         else if (!strcmp(argv[i], "-liteflowey")) { g_flowey_fast = 2; opt_floweyfast = 1; }   /* the fast picture cut further */
 #ifdef __DJGPP__
         else if (!strcmp(argv[i], "-isa")) { extern int g_span_opt; g_span_opt = 1; }
@@ -1324,11 +1323,7 @@ int main(int argc, char **argv) {
           if (g_debug) printf("translated events (natives.c): %lu run in C, %lu left to the VM for a missing variable\n", g_st_native, g_st_native_vm); }
         { extern unsigned long g_st_rotslow, g_st_rotxf_miss;
           if (g_debug) printf("rotated blits: %lu transforms computed, %lu pixels left to the doubles\n", g_st_rotxf_miss, g_st_rotslow); }
-        { extern unsigned long natives2_count(int k);
-          if (g_debug) printf("natives2: butterfly step %lu, amalgamate bullet end step %lu, memoryhead draw %lu, writer draw %lu, leaf step %lu\n", natives2_count(0), natives2_count(1), natives2_count(2), natives2_count(3), natives2_count(4)); }
         { extern unsigned long g_st_amaps; if (g_debug) printf("blend maps allocated: %lu\n", g_st_amaps); }
-        { extern unsigned long natives3_count(int k);
-          if (g_debug) printf("natives3: snowfloor draw %lu (dots hit %lu), waterfall draw %lu, scr_depth %lu, scr_npc_anim %lu, divot step %lu, lava draw %lu, NPC begin step %lu\n", natives3_count(0), natives3_count(1), natives3_count(2), natives3_count(3), natives3_count(4), natives3_count(5), natives3_count(6), natives3_count(7)); }
         { extern unsigned long g_st_ffhits, g_st_ffmiss, g_st_ffexact, g_st_ffdda, g_st_ffbytes_max;
           if (g_debug && (g_st_ffhits || g_st_ffmiss)) printf("flowey fast: %lu copies drawn, %lu made, %lu walked, %lu left exact, cache peak %lu KB (whole run)\n", g_st_ffhits, g_st_ffmiss, g_st_ffdda, g_st_ffexact, g_st_ffbytes_max / 1024); }
 #ifdef __DJGPP__

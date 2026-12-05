@@ -12,6 +12,35 @@ static inline int fround(double x) {
 }
 static inline int ifloor(double x) { int i = fround(x); return i - (i > x); }
 static inline int iceil(double x) { int i = fround(x); return i + (i < x); }
+#if UT_INT_DBLOPS
+/* iceil and ifloor from the bits, the same ints for |x| < 2^30 (else the double way): the double code is three library
+ * calls of the no-FPU program (an add, a conversion, a comparison) */
+static inline int iceil_x(double x) {
+    uint32_t hi = DBL_HI(&x), lo = DBL_LO(&x), a = hi & 0x7FFFFFFF, mh, ip, fr;
+    int e = (int)(a >> 20) - 1023, sh;
+    if (e > 29) return iceil(x);
+    if (e < 0) return !(a | lo) || (int32_t)hi < 0 ? 0 : 1;
+    mh = (a & 0xFFFFF) | 0x100000;
+    sh = 52 - e;
+    if (sh >= 32) { ip = mh >> (sh - 32); fr = (mh & ((1u << (sh - 32)) - 1)) | lo; }
+    else { ip = (mh << (32 - sh)) | (lo >> sh); fr = lo & ((1u << sh) - 1); }
+    return (int32_t)hi < 0 ? -(int)ip : (int)ip + (fr != 0);
+}
+static inline int ifloor_x(double x) {
+    uint32_t hi = DBL_HI(&x), lo = DBL_LO(&x), a = hi & 0x7FFFFFFF, mh, ip, fr;
+    int e = (int)(a >> 20) - 1023, sh;
+    if (e > 29) return ifloor(x);
+    if (e < 0) return !(a | lo) || (int32_t)hi >= 0 ? 0 : -1;
+    mh = (a & 0xFFFFF) | 0x100000;
+    sh = 52 - e;
+    if (sh >= 32) { ip = mh >> (sh - 32); fr = (mh & ((1u << (sh - 32)) - 1)) | lo; }
+    else { ip = (mh << (32 - sh)) | (lo >> sh); fr = lo & ((1u << sh) - 1); }
+    return (int32_t)hi < 0 ? -(int)ip - (fr != 0) : (int)ip;
+}
+#else
+#define iceil_x iceil
+#define ifloor_x ifloor
+#endif
 #define DMAX(a, b) ((a) > (b) ? (a) : (b))
 
 #include <stddef.h>
@@ -1872,6 +1901,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
     const uint8_t *lut = NULL;
     uint8_t fixed = 0;
     Geo geo;
+    int wrect = 0, wu0 = 0, wv0 = 0, wu1 = 0, wv1 = 0;     /* (the rectangle from whole numbers, below) */
     if (g_null_render || !pix || dzero(xs) || dzero(ys)) return;
     gfx_flush();
     if (done(alpha)) a256 = 256;      /* (int)(1.0 * 256 + 0.5); its bits, read from memory */
@@ -1943,6 +1973,18 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
 #endif
     if (fast) {
         if (geo.empty) return;
+    } else if (UT_INT_DBLOPS && ba->iw && ba->irl > -SMALL_INT_MAX / 2 && ba->irl < SMALL_INT_MAX / 2 &&
+               ba->irt > -SMALL_INT_MAX / 2 && ba->irt < SMALL_INT_MAX / 2 && (unsigned)ba->irw < SMALL_INT_MAX / 2 &&
+               (unsigned)ba->irh < SMALL_INT_MAX / 2 && tx > -SMALL_INT_MAX / 2 && tx < SMALL_INT_MAX / 2 &&
+               ty > -SMALL_INT_MAX / 2 && ty < SMALL_INT_MAX / 2 && (unsigned)w < SMALL_INT_MAX / 2 &&
+               (unsigned)h < SMALL_INT_MAX / 2) {
+        /* the same rectangle from the whole numbers rl..rh are (b->iw): every value below is a small whole number, so
+         * the double code's maxima, minima, sums and roundings give exactly these (and iu0 .. iv1 are them) */
+        int a = ba->irl > tx ? ba->irl : tx, b = ba->irt > ty ? ba->irt : ty;
+        int c = ba->irl + ba->irw < tx + w ? ba->irl + ba->irw : tx + w, d = ba->irt + ba->irh < ty + h ? ba->irt + ba->irh : ty + h;
+        if (c <= a || d <= b) return;
+        u0 = int_dbl(a); v0 = int_dbl(b); u1 = int_dbl(c); v1 = int_dbl(d);
+        wrect = 1; wu0 = a; wv0 = b; wu1 = c - 1; wv1 = d - 1;
     } else {
         /* source rectangle in image coords, clipped to stored pixels */
         u0 = rl > tx ? rl : tx;
@@ -1962,7 +2004,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
         if (col != 0xFFFFFF) lut = tint_lut(col);
         mode = a256 < 256 ? MODE_ALPHA : (lut ? MODE_LUT : MODE_DIRECT);
     }
-    if (fast || rot == 0 || fmod(rot, 360.0) == 0) {
+    if (fast || dzero(rot) || fmod(rot, 360.0) == 0) {
         /* axis aligned */
         double ax = 0, bx = 0, ay = 0, by = 0;
         int c0, c1, r0, r1, c, r, n, k, contiguous = 0, colbase = 0, c0n, r0n, r1n;
@@ -1980,17 +2022,26 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
             ax = xs * g_xs; bx = (x - ox * xs) * g_xs + g_xo;
             ay = ys * g_ys; by = (y - oy * ys) * g_ys + g_yo;
             X0 = ax * u0 + bx; X1 = ax * u1 + bx; Y0 = ay * v0 + by; Y1 = ay * v1 + by;
-            iu0 = ifloor(u0); iu1 = iceil(u1) - 1; iv0 = ifloor(v0); iv1 = iceil(v1) - 1;
+            if (wrect) { iu0 = wu0; iu1 = wu1; iv0 = wv0; iv1 = wv1; }
+            else { iu0 = ifloor(u0); iu1 = iceil(u1) - 1; iv0 = ifloor(v0); iv1 = iceil(v1) - 1; }
             if (X0 > X1) { t = X0; X0 = X1; X1 = t; }
             if (Y0 > Y1) { t = Y0; Y0 = Y1; Y1 = t; }
-            c0 = iceil(X0 - 0.5);
-            c1 = iceil(X1 - 0.5);
-            r0 = iceil(Y0 - 0.5);
-            r1 = iceil(Y1 - 0.5);
+            c0 = iceil_x(X0 - 0.5);
+            c1 = iceil_x(X1 - 0.5);
+            r0 = iceil_x(Y0 - 0.5);
+            r1 = iceil_x(Y1 - 0.5);
+#if UT_FIXED_PATHS
+            /* (the same tests on the bits: ax == 1, ax == ay == 0.5 - its reciprocals then exactly 2 - and ax > 0) */
+            is_ax1 = done(ax);
+            if (is_ax1) off = ifloor_x(0.5 - bx);
+            is_half = dbits(ax) == 0x3FE0000000000000ull && dbits(ay) == 0x3FE0000000000000ull;
+            axpos = (int64_t)dbits(ax) > 0 && dbits(ax) <= 0x7FF0000000000000ull;
+#else
             is_ax1 = ax == 1.0;
             if (is_ax1) off = ifloor(0.5 - bx);
             is_half = ax == 0.5 && ay == 0.5 && (int32_t)((1.0 / ax) * 65536.0) == 131072 && (int32_t)(65536.0 / ay) == 131072;
             axpos = ax > 0;
+#endif
         }
         if (is_ax1) {
             if (c0 < iu0 - off) c0 = iu0 - off;
@@ -2129,6 +2180,27 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                         break;
                     }
                 }
+            }
+            return;
+        }
+        if (!contiguous && !mir && !use_fc && (mode == MODE_MASK || mode == MODE_DIRECT || mode == MODE_LUT)) {
+            /* a scaled blit's rows by the column map, as the general loop below takes them for these modes, without its
+             * tests on every row (the Flowey fight's book: ~40 glyphs a frame at 1.5 to 3.6 times their size) */
+            uint8_t *drow = T.pix + (size_t)r0 * T.w + c0;
+            const int tw = T.w;
+            const int *cm = colmap;
+            for (r = r0; r < r1; r++, vf += dvf, drow += tw) {
+                int v = (vf >> 16) - 8192;
+                const uint8_t *src;
+                if (v < iv0) v = iv0;
+                if (v > iv1) v = iv1;
+                src = pix + (v - ty) * w;
+                if (mode == MODE_MASK) {
+                    for (k = 0; k < n; k++) if (src[cm[k]]) drow[k] = fixed;
+                } else if (mode == MODE_DIRECT) {
+                    for (k = 0; k < n; k++) { uint8_t p = src[cm[k]]; if (p) drow[k] = p; }
+                } else
+                    for (k = 0; k < n; k++) { uint8_t p = src[cm[k]]; if (p) drow[k] = lut[p]; }
             }
             return;
         }
@@ -3217,24 +3289,52 @@ void draw_background_tile(const RTile *t) {
 /* a fill of the whole target with one colour, held back (pf_*) until something draws or reads there: when a dithered
  * layer over the whole target follows it (Core's white ground and its glow, new every frame), both go down in one
  * pass - each row the fill's colour with the layer's in its dither places, four pixels a word */
-static int pf_on, pf_w, pf_h;
+/* (the four "something is held" flags - pf_on, pend_on, pd_on, pc_on below - are bytes of one word: gfx_flush, called
+ * before every blit and span, tests them all at once) */
+static union { uint32_t any; struct { uint8_t pf, pend, pd, pc; } f; } pq;
+#define pf_on pq.f.pf
+#define pend_on pq.f.pend
+#define pd_on pq.f.pd
+#define pc_on pq.f.pc
+static int pf_w, pf_h;
 static uint8_t *pf_pix, pf_ci;
 static uint8_t pend_map[256];
-static int pend_on;
 static uint8_t *pend_pix;
 static int pend_n;
 /* the same for screen-door (dithered) layers: applying thresholds t1 then t2 of one colour marks
  * exactly the pixels below max(t1, t2), so a stack of fade layers costs one pass, not one each */
-static int pd_on, pd_thr, pd_w, pd_h;
+static int pd_thr, pd_w, pd_h;
 static uint8_t pd_ci, *pd_pix;
 /* full-width bands of the same colour merge too, row by row (pd_rows: pd_row[y] is row y's threshold): Hotland's
  * obj_hotlandrock_bg lays a translucent black rectangle over the whole room and then black bands of rising alpha
  * over it, two passes over every pixel (~30 ms of a 386DX-40's frame); now one */
 static int pd_rows;
 static uint8_t pd_row[480];
+/* a copy onto the whole target, held back like the fill (pc_*): fn overwrites every pixel of the target that was
+ * current when it was held (gfx_hold_copy).  It goes down where a held fill would - when something draws or reads
+ * there - and not at all when a fill or clear of the whole target comes first (pend_drop): the pixels are the same as
+ * when it is made at once.  (The Flowey fight's kept body under the soul segments' darkness: ffast.c) */
+static Target pc_t;
+static void (*pc_fn)(void);
+static void pend_drop(void);
+void gfx_hold_copy(void (*fn)(void)) {
+    pend_drop();                /* (whatever is held for this target is overwritten whole) */
+    pc_on = 1;
+    pc_t = T;
+    pc_fn = fn;
+}
+static void __attribute__((noinline)) pc_down(void) {
+    Target sv = T;
+    pc_on = 0;
+    T = pc_t;
+    pc_fn();
+    T = sv;
+}
 void gfx_flush(void) {
     int k;
     uint8_t *p;
+    if (__builtin_expect(!pq.any, 1)) return;
+    if (__builtin_expect(pc_on, 0)) pc_down();
     if (pf_on) {
         pf_on = 0;
         if (pd_on && pd_pix == pf_pix && pd_w == pf_w && pd_h == pf_h) {
@@ -3273,6 +3373,8 @@ void gfx_flush(void) {
 }
 static void pend_drop(void) {
     if (pf_on && pf_pix != T.pix) gfx_flush();    /* (another target's: down first) */
+    /* (a held copy: dropped when this whole target is overwritten; a clear within a clip, or another target's: down) */
+    if (pc_on) { if (gc_on || pc_t.pix != T.pix || pc_t.w != T.w || pc_t.h != T.h) pc_down(); else pc_on = 0; }
     pend_on = 0; pd_on = 0; pf_on = 0;
 }
 int gfx_pending(void) { return pend_on || pd_on; }   /* draw.c */
@@ -3349,7 +3451,7 @@ static void hspan(int y, int x0, int x1, uint8_t ci, int a256) {
     if (g_null_render || y < 0 || y >= T.h || dr_dry) return;
     if ((y & 1) && flowey_row_step() == 2) return;
     if (gc_on && (y < gc_y0 || y >= gc_y1)) return;
-    if (pf_on || pd_on || pend_on) gfx_flush();   /* (a deferred fill or blend pending: the call, else nothing to do) */
+    if (pq.any) gfx_flush();   /* (a deferred fill, blend or copy pending: the call, else nothing to do) */
     if (x0 < 0) x0 = 0;
     if (x1 > T.w) x1 = T.w;
     if (gc_on) { if (x0 < gc_x0) x0 = gc_x0; if (x1 > gc_x1) x1 = gc_x1; }
@@ -3549,9 +3651,24 @@ void ffast_mark_span(int y, int x0, int x1);
  * division per edge and row (the vine attack's flat vines and warning lines: ~70 ms of a 386DX-40's drawn frame) */
 int g_flite_draw;
 static int fx16_ok(double v, int32_t *o) {
+#if UT_INT_DBLOPS
+    /* (from the bits: |v| < 16000, and floor(v * 2^16) - the product is exact, a power of two) */
+    uint32_t hi = DBL_HI(&v), lo = DBL_LO(&v), a = hi & 0x7FFFFFFF, mh, ip, fr;
+    int e, sh;
+    if (a >= 0x40CF4000u) return 0;                 /* 16000 or more, inf, NaN */
+    e = (int)(a >> 20) - 1023;
+    if (e < -16) { *o = (int32_t)hi < 0 && (a | lo) ? -1 : 0; return 1; }
+    mh = (a & 0xFFFFF) | 0x100000;
+    sh = 36 - e;                                    /* 23 .. 52 */
+    if (sh >= 32) { ip = mh >> (sh - 32); fr = (mh & ((1u << (sh - 32)) - 1)) | lo; }
+    else { ip = (mh << (32 - sh)) | (lo >> sh); fr = lo & ((1u << sh) - 1); }
+    *o = (int32_t)hi < 0 ? -(int32_t)ip - (fr != 0) : (int32_t)ip;
+    return 1;
+#else
     if (!(v > -16000.0 && v < 16000.0)) return 0;
     *o = (int32_t)floor(v * 65536.0);
     return 1;
+#endif
 }
 static inline int fx_ceil_half(int64_t x) { return (int)((x - 0x8000 + 0xFFFF) >> 16); }   /* ceil(x - 1/2), x 16.16 */
 static int fill_poly_int(const double *px, const double *py, int n, uint8_t ci, int a256) {
@@ -3943,7 +4060,7 @@ static int dot_place(const double *p, int *px, int *py) {
     *px = ifloor(X + 0.5); *py = ifloor(Y + 0.5);
     return 1;
 }
-/* n simplified dots of radius r at xy[2i], xy[2i + 1] (a snow field's, natives3.c): one op.  Drawn here with the
+/* n simplified dots of radius r at xy[2i], xy[2i + 1] (a snow field's, natives.c): one op.  Drawn here with the
  * set-up done once - the stamp, the colour, the clip - and a dot wholly outside the clip (a replay within a few
  * changed cells draws a field's every dot) skipped before its rows. */
 void prim_dots(const double *xy, int n, double r, uint32_t col, double alpha) {
@@ -4682,7 +4799,7 @@ static void lr_init(void) {
             lr_nib[i] = (i & 1 ? 0xFFu : 0) | (i & 2 ? 0xFF00u : 0) | (i & 4 ? 0xFF0000u : 0) | (i & 8 ? 0xFF000000u : 0);
     }
 }
-/* the current room is one of the battle rooms above (the "battles only" level of the still text, natives2.c) */
+/* the current room is one of the battle rooms above (the "battles only" level of the still text, natives.c) */
 int gfx_room_battle(void) {
     lr_init();
     return R.index >= 0 && R.index < G.nroom && lr_rooms[R.index];
@@ -4697,8 +4814,8 @@ const LrFontDef *gfx_lr_font(const Font *f) {
 /* ---- the speech-bubble letters (6.24).  The plain forms above are 3 pixels wide so that the writers' 4.5-pixel
  * spacing keeps them apart wherever they land; M, N, W, m, w suffer.  The reg forms are a proportional font (1-5
  * pixels, most 4), which needs its own layout - and that needs the whole line, or a line would grow and shrink as it
- * is typed.  The writer's whole text is known (natives2.c writer_text walks it as the Draw event walks the typed part),
- * so each line is laid out once: its first letter where the game puts it, letters 1 pixel apart, words 4 (else 3)
+ * is typed.  When the writer's whole text is known (natives.c writer_text; none in this tree: 6.23's letters),
+ * each line is laid out once: its first letter where the game puts it, letters 1 pixel apart, words 4 (else 3)
  * apart, and the line ending no further than the old letters did, or two pixels inside its last letter's cell (the
  * bubbles are made for the game's letters: some have their edge on the cell's last pixel).  If a line would not fit, letters of up to three kinds (in lrb_order:
  * those whose plain form loses least) take their plain forms, then the words go 2 apart; if even that is not enough,
@@ -5033,6 +5150,7 @@ static int stc_text(Font *f, double x, double y, const char *s, double xs, doubl
     int len, slot = 0, ix, iy, i, n, x0, y0, x1, y1, bad = 0, bx0, by0, sw, sh;
     uint8_t c, sen, *scr;
     double ax, ay, W, H, l, t;
+    /* (Plain, and the 386 level: g_flowey_fast 3 and 4) */
     if (!g_stc_on || stc_busy || g_flowey_fast < 3 || g_flite_exact || T.pix != g_screen.pix || gc_on || g_text_measure ||
         !done(alpha) || !ffast_fight_room())
         return 0;
@@ -5118,6 +5236,12 @@ static int stc_text(Font *f, double x, double y, const char *s, double xs, doubl
     g_st_stc[1]++;
     return 1;
 }
+/* a whole number as a double: from its bits when small (gm.h int_dbl), else converted */
+#if UT_INT_DBLOPS
+static inline double tx_int_dbl(int n) { return (unsigned)(n + SMALL_INT_MAX) <= 2u * SMALL_INT_MAX ? int_dbl(n) : (double)n; }
+#else
+static inline double tx_int_dbl(int n) { return (double)n; }
+#endif
 /* the text code (gfxtext.h) as it is, and its copy with the hooks of the 320x200 modes (gfx.h draw_text_raw) */
 #define TX_HOOK 0
 #define TX(name) name
@@ -5197,7 +5321,7 @@ static int w200_lr_put(const LrGlyph *g, int lfi, int x2, int left, int top, uin
 
 double text_width(const char *s) {
     Font *f = cur_font();
-    double best = 0, w = 0;
+    int best = 0, w = 0;       /* (sums of whole numbers: the doubles' values exactly, without a conversion and a sum a letter) */
     const char *p = s;
     if (!f) return 0;
     while (*p) {
@@ -5214,7 +5338,7 @@ double text_width(const char *s) {
         gl = font_glyph(f, c);
         if (gl) w += gl->shift;
     }
-    return w > best ? w : best;
+    return tx_int_dbl(w > best ? w : best);
 }
 
 double text_height(const char *s) {

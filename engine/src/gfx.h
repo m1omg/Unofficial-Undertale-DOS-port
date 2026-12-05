@@ -12,7 +12,7 @@ extern double g_draw_alpha;
 extern int g_draw_font, g_halign, g_valign, g_circle_prec, g_alphablend;
 /* alpha drawn as screen-door dots (the 386 quality's g_dither_alpha) - unless the op asks for a real blend: bit 1 of
  * g_alphablend (kept in the op's record, so a replay draws it the same way), set only by the fog of Scenery effects:
- * Reduced (natives3.c), whose blended picture stays the same under a scroll and is then not drawn again */
+ * Reduced (natives.c), whose blended picture stays the same under a scroll and is then not drawn again */
 extern int g_dither_alpha;
 #define DITHER_ALPHA (g_dither_alpha && !(g_alphablend & 2))
 extern int pal_r[256], pal_g[256], pal_b[256];
@@ -52,7 +52,7 @@ void prim_line_width(double x1, double y1, double x2, double y2, double w, uint3
 void prim_ellipse(double x1, double y1, double x2, double y2, uint32_t col, double alpha, int outline);
 #define ELL_DOT 2          /* prim_ellipse outline: a simplified snow dot (gfx.c el_dot) */
 extern int g_snow_simple;
-extern int g_text_still;    /* shaking text drawn still: 0 no, 1 in battles, 2 everywhere (natives2.c) */
+extern int g_text_still;    /* shaking text drawn still: 0 no, 1 in battles, 2 everywhere (natives.c) */
 int gfx_room_battle(void);
 void prim_circle(double x, double y, double r, uint32_t col, double alpha, int outline);
 void prim_point(double x, double y, uint32_t col, double alpha);
@@ -60,6 +60,9 @@ void prim_triangle_color(double x1, double y1, double x2, double y2, double x3, 
                          uint32_t c1, uint32_t c2, uint32_t c3, double alpha, int outline);
 void gfx_clear(uint32_t col, double alpha);
 void gfx_flush(void);   /* apply deferred full-screen blends */
+/* fn overwrites every pixel of the current target: held back until something draws or reads there (gfx_flush), and
+ * not made at all when a fill of the whole target comes first */
+void gfx_hold_copy(void (*fn)(void));
 
 Glyph *font_glyph(Font *f, int ch);
 int utf8_next(const char **p);
@@ -77,7 +80,7 @@ typedef struct LrFontDef LrFontDef;
 const LrFontDef *gfx_lr_font(const Font *f);
 int lr_draw_char(const LrFontDef *lf, int c, int x2, int y2, int nx2, uint8_t ci, int a256);
 /* the speech-bubble letters (6.24, gfx.c lr_bubble_letter): a text writer's letter in fnt_plain in a battle room is
- * drawn from the font's reg forms, laid out with its whole line (natives2.c writer_text: the writer's letters and
+ * drawn from the font's reg forms, laid out with its whole line (natives.c writer_text, none in this tree: the writer's letters and
  * their pens as its Draw event places them).  The draw call's one-letter string becomes LR_ESC, 0x20 + form,
  * 0x40 + shift in pixels, the letter (what the recorded frame keeps, dr.c); gfxtext.h draws it.  -oldbubblefont: off */
 #define LR_ESC 0x1F

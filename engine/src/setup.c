@@ -93,7 +93,7 @@ int settings_load(const char *path, Settings *s) {
                 if (!strcmp(val, btext_key[i])) s->btext = i;
         } else if (!strcmp(key, "hz200")) s->hz200 = atoi(val) == 60 ? 60 : 70;
         else if (!strcmp(key, "floweyfast"))   /* (low: 6.22's Low, gone in 6.23 - Plain took its place) */
-            s->floweyfast = !strcmp(val, "plain") || !strcmp(val, "low") ? 3 : !strcmp(val, "lite") ? 2 : yes(val);
+            s->floweyfast = !strcmp(val, "plain") || !strcmp(val, "low") ? 4 : !strcmp(val, "386") ? 3 : !strcmp(val, "lite") ? 2 : yes(val);
         else if (!strcmp(key, "snow")) s->snowlite = !strcmp(val, "simple") ? 1 : !strcmp(val, "plain") ? 2 : 0;
         else if (!strcmp(key, "stilltext")) s->stilltext = !strcmp(val, "battles") ? 1 : !strcmp(val, "all") ? 2 : 0;
         else if (!strcmp(key, "typing")) s->fasttext = !strcmp(val, "fast") ? 1 : !strcmp(val, "instant") ? 2 : 0;
@@ -112,7 +112,7 @@ void settings_recommend(int fam, int mhz, Settings *s) {
     settings_default(s);
     if (fam <= 3 || (fam == 4 && mhz && mhz < 50)) {
         s->profile = PROFILE_FAST; s->snowlite = 1; s->stilltext = 1; s->fasttext = 1; s->floweyfast = 2; s->lite = 1;
-        if (fam <= 3) s->floweyfast = 3;    /* (6.23: a 386 the Plain Flowey fight, a slow 486 Lite) */
+        if (fam <= 3) s->floweyfast = 4;    /* (6.23: a 386 the Plain Flowey fight, a slow 486 Lite) */
     }
     else if (fam == 4) { s->profile = PROFILE_FAST; s->snowlite = 1; }
 }
@@ -139,7 +139,7 @@ static int save_as(const char *path, const Settings *s, int last) {
     fprintf(f, "; rate    = auto | 8000 | 11025 | 16000 | 22050\n");
     fprintf(f, "; battletext = font | sharp | reduced   (battles at 320x240: a font made for it, text at 640x480, or reduced)\n");
     fprintf(f, "; hz200   = 70 | 60          (VGA 320x200: 60 = letterboxed, square pixels)\n");
-    fprintf(f, "; floweyfast = on | lite | plain | off   (plain: Lite with simpler attacks - flat, fewer frames)\n");
+    fprintf(f, "; floweyfast = on | lite | 386 | plain | off   (386: Lite cut further; plain: Lite with simpler attacks)\n");
     fprintf(f, "; snow    = exact | simple | plain   (the snow puzzle: simple dots, or a plain white cover - faster)\n");
     fprintf(f, "; stilltext = off | battles | all   (shaking letters drawn still)\n");
     fprintf(f, "; typing  = normal | fast | instant  (fast: two letters at a time; instant: a whole page at once)\n");
@@ -153,7 +153,7 @@ static int save_as(const char *path, const Settings *s, int last) {
     else fprintf(f, "rate=auto\n");
     fprintf(f, "battletext=%s\n", btext_key[s->btext >= 0 && s->btext < 3 ? s->btext : 0]);
     fprintf(f, "hz200=%d\n", s->hz200);
-    fprintf(f, "floweyfast=%s\n", s->floweyfast == 3 ? "plain" : s->floweyfast == 2 ? "lite" : s->floweyfast ? "on" : "off");
+    fprintf(f, "floweyfast=%s\n", s->floweyfast == 4 ? "plain" : s->floweyfast == 3 ? "386" : s->floweyfast == 2 ? "lite" : s->floweyfast ? "on" : "off");
     fprintf(f, "snow=%s\n", s->snowlite == 1 ? "simple" : s->snowlite == 2 ? "plain" : "exact");
     fprintf(f, "stilltext=%s\n", s->stilltext == 1 ? "battles" : s->stilltext == 2 ? "all" : "off");
     fprintf(f, "typing=%s\n", s->fasttext == 1 ? "fast" : s->fasttext == 2 ? "instant" : "normal");
@@ -217,7 +217,8 @@ int setup_menu(const char *cfgpath, Settings *s) {
                           *ty[] = {"normal typing", "fast typing", "instant typing"};
         sprintf(rec_text, "Rec: %s, %s, %s, %s%s%s.", rec.profile == PROFILE_FAST ? "386" :
                 rec.profile == PROFILE_MEDIUM ? "486" : "auto", sn[rec.snowlite], st[rec.stilltext], ty[rec.fasttext],
-                rec.floweyfast == 3 ? ", plain Flowey" : rec.floweyfast == 2 ? ", lite Flowey" : "", rec.lite ? ", reduced" : "");
+                rec.floweyfast == 4 ? ", plain Flowey" : rec.floweyfast == 3 ? ", 386 Flowey" : rec.floweyfast == 2 ? ", lite Flowey" : "",
+                rec.lite ? ", reduced" : "");
     }
     has640 = plat_vesa_has(640, 480);
     has320 = plat_vesa_has(320, 240);

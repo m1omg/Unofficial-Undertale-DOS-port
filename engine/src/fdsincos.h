@@ -1,5 +1,5 @@
 /* fdsincos.h: sin and cos of one argument from one argument reduction, for the x87 DOS program
- * (natives.c, the last Flowey fight's glove soul: lengthdir_x and lengthdir_y of the same angle, about 170 a frame).
+ * (for a handler that needs lengthdir_x and lengthdir_y of the same angle).
  *
  * DJGPP's libm sin and cos are fdlibm 5.3 (s_sin.c, s_cos.c, e_rem_pio2.c, k_sin.c, k_cos.c).  On the 386DX-40
  * with a 387 a call costs about 75 us, 43 of them in the argument reduction.  fd_sincos does what the two calls

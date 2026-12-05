@@ -126,10 +126,6 @@ typedef DrSprX ASprX;
 typedef struct { int bg, gid; double rl, rt, rw, rh, x, y, xs, ys, alpha; uint32_t col; int pad; } ABg;
 /* dr_op_srow: compared up to xx (keys as DrSprX's: kx that of the first piece's x0), drawn from xx, y, alpha; x0, xl
  * the first and last pieces' x (boxes) */
-/* dr_op_wfall: compared up to sub (the frame f its pieces draw, the alpha's key or the alpha), drawn from the rest */
-typedef struct { int f, ka; double x, y, xs, ys, sc, ac, sub, alpha; } AWFall;   /* sc, ac: sub, alpha as they are, or 0 */
-/* dr_op_lwave: compared up to alpha (the alpha's key, or the alpha in ac), drawn from all of it */
-typedef struct { int spr, ka; double sub, x, y, w, a, b, c, ac, alpha; } ALWave;
 typedef struct { int spr, kx; double sub; int ky, ka, i0, n, dx; uint32_t col; int gid; uint32_t gser; double xc, yc, ac;
                  double xx, y, alpha, x0, xl; int km, pad3; } ASRow;          /* km: kx, ky are keys */
 typedef struct { RTile t; int gid, pad; } ATile;
@@ -144,6 +140,7 @@ typedef struct { int id, w, h; uint32_t ser; double x, y, xs, ys, rot, alpha; ui
 typedef struct { uint32_t v; int pad; } AFill;
 typedef struct { int which, nkey, narg, pad; } AComp;    /* + key bytes (compared) + AComp2 + arg bytes (not) */
 typedef struct { int x0, y0, x1, y1; } AComp2;
+typedef struct { DrUserFn fn; double x0, y0, x1, y1; int nkey, uflags; } AUser;   /* + key bytes; all compared */
 
 static void *ar_room(DrList *L, uint32_t n) {
     n = (n + 7) & ~7u;
@@ -642,27 +639,6 @@ void dr_op_srow(int spr, double sub, double xx, int i0, int n, int dx, double y,
     CUR->op[CUR->n - 1].clen = (uint16_t)(sizeof(DrHead) + sizeof(DrState) + offsetof(ASRow, xx));
     op_done();
 }
-void dr_op_wfall(double x, double y, double xs, double ys, double sub, double alpha) {
-    AWFall *a = (AWFall *)op_new(DR_WFALL, sizeof(AWFall), DRF_CLIPQ | (dith_p(&alpha) ? DRF_DITHER : 0));
-    int ka, f;
-    a->x = x; a->y = y; a->xs = xs; a->ys = ys; a->sub = sub; a->alpha = alpha;
-    /* (every piece draws frame floor(sub) of its sprite: compared by that, or by sub itself) */
-    if (dfloor_p(&sub, &f)) a->f = f;
-    else dcopy_(&a->sc, &sub);
-    if (alpha_key(&alpha, &ka)) a->ka = ka;
-    else { a->ka = -3; dcopy_(&a->ac, &alpha); }
-    CUR->op[CUR->n - 1].clen = (uint16_t)(sizeof(DrHead) + sizeof(DrState) + offsetof(AWFall, sub));
-    op_done();
-}
-void dr_op_lwave(int spr, double sub, double x, double y, double w, double a, double b, double c, double alpha) {
-    ALWave *q = (ALWave *)op_new(DR_LWAVE, sizeof(ALWave), DRF_CLIPQ | (dith_p(&alpha) ? DRF_DITHER : 0));
-    int ka;
-    q->spr = spr; q->sub = sub; q->x = x; q->y = y; q->w = w; q->a = a; q->b = b; q->c = c; q->alpha = alpha;
-    if (alpha_key(&alpha, &ka)) q->ka = ka;
-    else { q->ka = -3; dcopy_(&q->ac, &alpha); }
-    CUR->op[CUR->n - 1].clen = (uint16_t)(sizeof(DrHead) + sizeof(DrState) + offsetof(ALWave, alpha));
-    op_done();
-}
 void dr_op_spr(DrSpr *in) {
     int irl, irt, irw, irh, iox, ioy;
     if (dfloor_i(in->rl, &irl) && dfloor_i(in->rt, &irt) && dfloor_i(in->rw, &irw) && dfloor_i(in->rh, &irh) &&
@@ -863,6 +839,17 @@ void dr_op_surf(int id, double x, double y, double xs, double ys, double rot, ui
     a->x = x; a->y = y; a->xs = xs; a->ys = ys; a->rot = rot; a->alpha = alpha; a->col = col;
     op_done();
 }
+void dr_op_user(DrUserFn fn, const void *key, int nkey, double x0, double y0, double x1, double y1, int flags) {
+    AUser *a;
+    int fl = ((flags & DRU_CLIP) ? DRF_CLIPQ : 0) | (((flags & DRU_BLEND) && DITHER_ALPHA) ? DRF_DITHER : 0);
+    if (!fn || nkey < 0 || nkey > 4096) return;
+    a = (AUser *)op_new(DR_USER, (uint32_t)(sizeof(AUser) + nkey), fl);     /* (zeroed: the padding compares equal) */
+    a->fn = fn;
+    a->x0 = x0; a->y0 = y0; a->x1 = x1; a->y1 = y1;
+    a->nkey = nkey; a->uflags = flags;
+    if (nkey) memcpy(a + 1, key, (size_t)nkey);
+    op_done();
+}
 void dr_op_fill(uint8_t v) {
     AFill *a = (AFill *)op_new(DR_FILL, sizeof(AFill), DRF_CLIP | DRF_ANYPOS | DRF_FIXBOX | DRF_COVER);
     a->v = v;
@@ -950,16 +937,6 @@ static void op_draw(const DrList *L, const DrOp *o) {
         draw_background_general(a->bg, a->rl, a->rt, a->rw, a->rh, a->x, a->y, a->xs, a->ys, a->col, a->alpha);
         break;
     }
-    case DR_WFALL: {
-        const AWFall *a = (const AWFall *)p;
-        wf_grid_draw(a->x, a->y, a->xs, a->ys, a->sub, a->alpha);
-        break;
-    }
-    case DR_LWAVE: {
-        const ALWave *a = (const ALWave *)p;
-        lwave_draw(a->spr, a->sub, a->x, a->y, a->w, a->a, a->b, a->c, a->alpha);
-        break;
-    }
     case DR_TILE: draw_background_tile(&((const ATile *)p)->t); break;
     case DR_RECT: {
         const ARect *a = (const ARect *)p;
@@ -1042,6 +1019,11 @@ static void op_draw(const DrList *L, const DrOp *o) {
         dr_comp_draw(a->which, (const uint8_t *)(a + 1) + ((a->nkey + 7) & ~7) + sizeof(AComp2));
         break;
     }
+    case DR_USER: {
+        const AUser *a = (const AUser *)p;
+        a->fn(a + 1);
+        break;
+    }
     }
 }
 
@@ -1071,20 +1053,6 @@ static int op_clip(const DrList *L, DrOp *o) {
                   (g_dr_axis && blit_axis_p(&a->x, &a->y, &a->xs, &a->ys, &a->rot, s, h)));
             break;
         }
-        case DR_WFALL: {
-            /* (pieces at whole multiples of 20 from x, y: exact when x, y are, at scale 1) */
-            static const double one = 1.0, zero = 0.0;
-            const AWFall *a = (const AWFall *)p;
-            ok = blit_exact_p(&a->x, &a->y, NULL, NULL, NULL, NULL, NULL, NULL, &one, &one, &zero, s, h);
-            break;
-        }
-        case DR_LWAVE: {
-            /* (unrotated strips at scale 1, each at its own x: any of them is drawn within rectangles exactly) */
-            static const double one = 1.0, zero = 0.0;
-            const ALWave *a = (const ALWave *)p;
-            ok = g_dr_axis && dsmall_p(&a->c) && dsmall_p(&a->w) && blit_axis_p(&a->x, &a->y, &one, &one, &zero, s, h);
-            break;
-        }
         case DR_SROW: {
             /* (every piece's x has the first one's fraction: exact when the first and last are) */
             static const double one = 1.0, zero = 0.0;
@@ -1100,6 +1068,13 @@ static int op_clip(const DrList *L, DrOp *o) {
             const RTile *t = &((const ATile *)p)->t;
             ok = iok_(t->sx) && iok_(t->sy) && iok_(t->w) && iok_(t->h) &&
                  blit_exact_p(&t->x, &t->y, NULL, NULL, NULL, NULL, NULL, NULL, &t->scx, &t->scy, NULL, s, h);
+            break;
+        }
+        case DR_USER: {
+            /* (its recorder's word for the drawing, where an unrotated blit is drawn exactly within rectangles: blit_axis_p) */
+            const AUser *a = (const AUser *)p;
+            ok = g_dr_axis && !g_w200_xcov && dmid_p(&s->xs) && dmid_p(&s->ys) && dsmall_p(&h->xo) && dsmall_p(&h->yo) &&
+                 dsmall_p(&a->x0) && dsmall_p(&a->y0) && dsmall_p(&a->x1) && dsmall_p(&a->y1);
             break;
         }
         case DR_SURF: { const ASurf *a = (const ASurf *)p; ok = iok_(a->w) && iok_(a->h) && blit_exact_p(&a->x, &a->y, NULL, NULL, NULL, NULL, NULL, NULL, &a->xs, &a->ys, &a->rot, s, h); break; }
@@ -1449,37 +1424,6 @@ static void op_box(const DrList *L, DrOp *o) {
         rect_box(o, h, s, a->x, a->y, sp->ox, sp->oy, 0, 0, sp->w, sp->h, a->xs, a->ys, a->rot, 2);
         break;
     }
-    case DR_LWAVE: {
-        /* (natives3.c lwave_draw) strips of w x 2 at x + sin(..) * c + 100 g, y + i + 40 f, g 0..3, i 0..38, f 0..7:
-         * within [x - |c|, x + |c| + 300 + w) x [y, y + 320), a pixel to spare each way */
-        const ALWave *a = (const ALWave *)p;
-        double ca = fabs(a->c) + 1;
-        rect_box(o, h, s, a->x - ca, a->y - 1, 0, 0, 0, 0, 300 + a->w + 2 * ca, 322, 1, 1, 0, 2);
-        break;
-    }
-    case DR_WFALL: {
-        /* (natives3.c wf_grid) every piece is one of sprites 1026-1035, placed at x + 20 k, y + 20 l with 0 <= k <=
-         * ceil(xs), 0 <= l <= ceil(ys): the box of those places with the sprites' reach around them */
-        static int got, mox, moy, mrx, mry;
-        const AWFall *a = (const AWFall *)p;
-        double nx = ceil(a->xs > 1 ? a->xs : 1), ny = ceil(a->ys > 1 ? a->ys : 1);
-        if (!got) {
-            int k;
-            got = 1;
-            mox = moy = mrx = mry = 0;
-            for (k = 1026; k <= 1035 && k < G.nspr; k++) {
-                const Sprite *sp = &G.spr[k];
-                if (sp->ox > mox) mox = sp->ox;
-                if (sp->oy > moy) moy = sp->oy;
-                if (sp->w - sp->ox > mrx) mrx = sp->w - sp->ox;
-                if (sp->h - sp->oy > mry) mry = sp->h - sp->oy;
-            }
-            if (mox < 0) mox = 0;
-            if (moy < 0) moy = 0;
-        }
-        rect_box(o, h, s, a->x, a->y, mox, moy, 0, 0, mox + nx * 20 + mrx, moy + ny * 20 + mry, 1, 1, 0, 2);
-        break;
-    }
     case DR_SROW: {
         /* the first piece's box and the last one's, joined */
         static const double one = 1.0;
@@ -1566,6 +1510,13 @@ static void op_box(const DrList *L, DrOp *o) {
         const AComp *a = (const AComp *)p;
         const AComp2 *c = (const AComp2 *)((const uint8_t *)(a + 1) + ((a->nkey + 7) & ~7));
         set_box(o, h, s, c->x0, c->y0, c->x1, c->y1, 0);
+        break;
+    }
+    case DR_USER: {
+        const AUser *a = (const AUser *)p;
+        double xy[4];
+        xy[0] = a->x0; xy[1] = a->y0; xy[2] = a->x1; xy[3] = a->y1;
+        pts_box(o, h, s, xy, 2, 1, 2);
         break;
     }
     default:    /* DR_CLEAR, DR_FILL: the whole target */
@@ -2400,8 +2351,6 @@ static int op_blends(const DrList *L, const DrOp *o) {
     case DR_RECT: { int q = ((const ARect *)p)->qa; return q >= 0 && q < 256; }
     case DR_SPRX: { int q = ((const ASprX *)p)->ka; return q == -3 || (q >= 0 && q < 256); }
     case DR_SROW: { int q = ((const ASRow *)p)->ka; return q == -3 || (q >= 0 && q < 256); }
-    case DR_WFALL: { int q = ((const AWFall *)p)->ka; return q == -3 || (q >= 0 && q < 256); }
-    case DR_LWAVE: { int q = ((const ALWave *)p)->ka; return q == -3 || (q >= 0 && q < 256); }
     case DR_SPR: case DR_BG: case DR_TILE: case DR_RECTC: case DR_POLY: case DR_TRI: case DR_ELL: case DR_SURF: {
         /* (their alpha below 1) */
         const double *a = o->kind == DR_SPR ? &((const ASpr *)p)->alpha : o->kind == DR_BG ? &((const ABg *)p)->alpha :
@@ -2411,6 +2360,7 @@ static int op_blends(const DrList *L, const DrOp *o) {
         return dlt1_p(a);
     }
     case DR_DOTS: return dlt1_p(&((const ADots *)p)->alpha);
+    case DR_USER: return (((const AUser *)p)->uflags & DRU_BLEND) != 0;
     }
     return 0;
 }
@@ -2487,8 +2437,6 @@ static int op_paints(const DrList *L, const DrOp *o) {
     case DR_COMP: return 1;
     case DR_SPRX: return ((const ASprX *)p)->ka == 256;
     case DR_SROW: return ((const ASRow *)p)->ka == 256;
-    case DR_WFALL: return ((const AWFall *)p)->ka == 256;
-    case DR_LWAVE: return ((const ALWave *)p)->ka == 256;
     case DR_RECT: return ((const ARect *)p)->qa == 256;
     case DR_SPR: { const double *a = &((const ASpr *)p)->alpha; return DBL_HI(a) == 0x3FF00000u && !DBL_LO(a); }
     case DR_TILE: { const double *a = &((const ATile *)p)->t.alpha; return DBL_HI(a) == 0x3FF00000u && !DBL_LO(a); }

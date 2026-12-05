@@ -224,6 +224,8 @@ static void TX(draw_text_raw_body)(double x, double y, const char *s, double xs,
     int lrx, kgx = 0, kgy = 0, ngx = 0, ngy = 0;
     int64_t gxo = 0, gyo = 0;
     int lrb_form = -1, lrb_dx = 0;
+    int cxn0 = 0, rot0 = dzero(rot);         /* (the pen's double would be -0; ca and sa are exactly 1 and 0) */
+    double ly_line = 0;                      /* line_y * ys on this line */
     if (lr_esc(s)) {
         /* a laid-out speech-bubble letter: its form and shift, then the letter as any other */
         lrb_form = s[1] - 0x10;
@@ -281,7 +283,6 @@ static void TX(draw_text_raw_body)(double x, double y, const char *s, double xs,
     }
     p = s;
     while (1) {
-        double lw = 0, cx = 0;
         const char *q = p;
         lwi = 0;
         /* measure line (its width only matters for centred or right-aligned text) */
@@ -291,20 +292,15 @@ static void TX(draw_text_raw_body)(double x, double y, const char *s, double xs,
             Glyph *gl;
             if (c == '\\' && *r == '#') { q = r; continue; }
             gl = font_glyph(f, c);
-            if (gl) {
-                if (fxm) lwi += gl->shift;
-                else lw += gl->shift;
-            }
+            if (gl) lwi += gl->shift;
             q = r;
         }
-        if (fxm) {
-            /* -floor(lw / 2) and -lw on the integer width */
-            cxi = g_halign == 1 ? -(lwi >= 0 ? lwi / 2 : -((-lwi + 1) / 2)) : g_halign == 2 ? -lwi : 0;
-        } else {
-            cx = 0;
-            if (g_halign == 1) cx = -floor(lw / 2);
-            else if (g_halign == 2) cx = -lw;
-        }
+        /* -floor(lw / 2) and -lw on the integer width (the pen as a whole number in both ways: the double code's sums
+         * of whole numbers are these; its cx is -0 where the integer is 0 after a minus, which only the low-res
+         * font's pen below reads before a shift is added) */
+        cxi = g_halign == 1 ? -(lwi >= 0 ? lwi / 2 : -((-lwi + 1) / 2)) : g_halign == 2 ? -lwi : 0;
+        cxn0 = (g_halign == 1 || g_halign == 2) && !cxi;
+        if (!fxm) ly_line = line_y * ys;
         while (*p && *p != '\n' && !(*p == '#' && (p == s || p[-1] != '\\'))) {
             int c = utf8_next(&p);
             Glyph *gl;
@@ -320,15 +316,15 @@ static void TX(draw_text_raw_body)(double x, double y, const char *s, double xs,
                     x2 = (int)((fx_scale(px, kgx) + gxo + FX_HALF / 2) >> 23);
                     y2 = (int)((fx_scale(py, kgy) + gyo + FX_HALF / 2) >> 23);
                 } else {
-                    double lx = (fxm ? cxi : cx) * xs, ly = (fxm ? fx_to_d(fly) : line_y) * ys;
+                    double lx = (fxm || !cxn0 ? tx_int_dbl(cxi) : -0.0) * xs, ly = (fxm ? fx_to_d(fly) : line_y) * ys;
                     x2 = ifloor(2 * ((x + lx * ca + ly * sa) * g_xs + g_xo) + 0.5);
                     y2 = ifloor(2 * ((y - lx * sa + ly * ca) * g_ys + g_yo) + 0.5);
                 }
                 if ((lrb_form >= 0 ? TX(lr_draw_form)(lrf, c, lrb_form, lrb_dx, x2, y2, hfixed, ha256)
                                    : TX(lr_draw_char)(lrf, c, x2, y2, *p && *p != '\n' && *p != '#' ? x2 + gl->shift : -1, hfixed, ha256)) ||
                     (!gimgs && !(gimgs = font_glyph_imgs((int)(f - G.font), f, 0)))) {
-                    if (fxm) cxi += gl->shift;
-                    else cx += gl->shift;
+                    cxi += gl->shift;
+                    cxn0 = 0;
                     continue;
                 }
             }
@@ -341,9 +337,22 @@ static void TX(draw_text_raw_body)(double x, double y, const char *s, double xs,
                     gx = fx_to_d(fxx + (nxs ? -lxf : lxf));
                     gy = fx_to_d(fyy + (nys ? -lyf : lyf));
                 } else {
-                    double lx = (cx + gl->offset) * xs, ly = line_y * ys;
-                    gx = x + lx * ca + ly * sa;
-                    gy = y - lx * sa + ly * ca;
+                    /* (cx + offset: a whole number, -0 + offset as offset) */
+                    double lx = tx_int_dbl(cxi + gl->offset) * xs, ly = ly_line;
+#if UT_FIXED_PATHS
+                    /* unturned (ca 1 and sa 0 exactly), lx and ly finite: x + lx * 1 + ly * 0 is x + lx but where that
+                     * is a zero (its sign), y - lx * 0 + ly * 1 is y + ly but where y is a zero: four multiplications
+                     * and two sums fewer, library calls of the no-FPU program */
+                    if (rot0 && ((DBL_HI(&lx) & 0x7FF00000u) != 0x7FF00000u) && ((DBL_HI(&ly) & 0x7FF00000u) != 0x7FF00000u)) {
+                        gx = x + lx;
+                        if (dzero(gx)) gx = x + lx * ca + ly * sa;
+                        gy = dzero(y) ? y - lx * sa + ly * ca : y + ly;
+                    } else
+#endif
+                    {
+                        gx = x + lx * ca + ly * sa;
+                        gy = y - lx * sa + ly * ca;
+                    }
                 }
                 /* (no half-size copies for glyphs: they are a few pixels wide, where the
                  * per-pixel loop is already cheap) */
@@ -414,8 +423,8 @@ static void TX(draw_text_raw_body)(double x, double y, const char *s, double xs,
                 g_srow = NULL;
                 g_runs = NULL;
             }
-            if (fxm) cxi += gl->shift;
-            else cx += gl->shift;
+            cxi += gl->shift;
+            cxn0 = 0;
         }
         if (!*p) break;
         p++;

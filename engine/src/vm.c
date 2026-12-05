@@ -12,6 +12,7 @@
  */
 #include "gm.h"
 #include "opcodes.h"
+#include "vmnum.h"
 
 #define STACK_MAX 2048      /* values */
 #define LOCALS_MAX 4096
@@ -49,7 +50,7 @@ static RValue *stack_enter;            /* ... and can start only above this */
 /* per builtin variable of the game: Instance offset of a plain double (1..0x7FFF),
  * for reading also 0x8000 + n for argument<n>; 0 = go through bvar_get / bvar_set */
 static uint16_t *bv_get, *bv_set;
-/* (natives2.c, the still text option: during one writer's Draw event its hspeed and vspeed are read through bvar_get,
+/* (natives.c, the still text option: during one writer's Draw event its hspeed and vspeed are read through bvar_get,
  * which reads them as 0 for that writer, instead of from the instance directly; vm_still_motion(0) puts it back) */
 static int bvi_hs = -1, bvi_vs = -1;
 static uint16_t bvs_hs, bvs_vs;
@@ -72,14 +73,6 @@ int vm_page_in_use(const CodePage *pg) {
 }
 
 /* ---------------------------------------------------------------- numbers as bits */
-#define D_ONE_HI 0x3FF00000u
-#define D_HALF_HI 0x3FE00000u
-#define D_INF_HI 0x7FF00000u
-
-/* key of the high word: grows with the number (for anything that is not a NaN) */
-static inline int32_t hkey(uint32_t hi) { return (int32_t)(hi ^ (uint32_t)(((int32_t)hi >> 31) & 0x7FFFFFFF)); }
-#define KEY_NEG_INF ((int32_t)0x800FFFFF)
-
 static inline void set_real_bits(RValue *v, uint32_t hi) { RV_LO(v) = 0; RV_HI(v) = hi; v->type = VT_REAL; }
 static inline void set_bool(RValue *v, int t) { set_real_bits(v, t ? D_ONE_HI : 0); }
 
@@ -109,20 +102,6 @@ static inline void real_trunc(RValue *v) {
     } else {
         RV_LO(v) &= ~((1u << (52 - e)) - 1);
     }
-}
-
-/* Comparison with the tolerance GameMaker uses: -1, 0 (within 1e-5), 1.  A NaN compares as 1. */
-static inline int cmp3_bits(double d) {
-    uint32_t hi = DBL_HI(&d), m = hi & 0x7FFFFFFF;
-    /* fabs(d) < 0.00001 ? 0 : (d < 0 ? -1 : 1), read off the bits of d (0.00001 is 3EE4F8B5 88E368F1) */
-    if (m < 0x3EE4F8B5u || (m == 0x3EE4F8B5u && DBL_LO(&d) < 0x88E368F1u)) return 0;
-    if (m > D_INF_HI || (m == D_INF_HI && DBL_LO(&d))) return 1;
-    return (int32_t)hi < 0 ? -1 : 1;
-}
-static int cmp3_fpu(double a, double b) {
-    double d = a - b;
-    SELFCHECK(cmp3_bits(d) == (fabs(d) < 0.00001 ? 0 : (d < 0 ? -1 : 1)), "cmp3");
-    return cmp3_bits(d);
 }
 
 /* Arithmetic with a whole-number constant on a variable that holds a small whole number (loop
@@ -188,44 +167,6 @@ typedef struct ImmCmp { uint32_t hi; int32_t above, below, pad; } ImmCmp;
 static ImmCmp immtab[IMM_N];
 #define IMM_AT(off) ((const ImmCmp *)((const char *)immtab + (off)))
 #define IMM_VALUE(off) ((int)(off) / IMM_SIZE + IMM_MIN)
-/* two reals: identical bits are equal; high words 64 steps apart with one magnitude of 1 or more
- * are more than 3e-5 apart */
-/* the cases the bits do not decide at once: two whole numbers that are close (large counts,
- * instance ids) are still compared as integers; the rest by their difference */
-static int cmp3_slow(const RValue *a, const RValue *b) {
-    int x, y;
-    if (UT_FIXED_PATHS && bits_get_int(RV_HI(a), RV_LO(a), &x) && bits_get_int(RV_HI(b), RV_LO(b), &y)) {
-        SELFCHECK((x < y ? -1 : x > y) == (fabs(a->r - b->r) < 0.00001 ? 0 : (a->r - b->r < 0 ? -1 : 1)), "cmp whole numbers");
-        return x < y ? -1 : x > y;
-    }
-    return cmp3_fpu(a->r, b->r);
-}
-static inline __attribute__((always_inline)) int cmp3_real(const RValue *a, const RValue *b) {
-    uint32_t ha = RV_HI(a), hb = RV_HI(b);
-    uint32_t aa = ha & 0x7FFFFFFF, ab = hb & 0x7FFFFFFF;
-    if (aa < D_INF_HI && ab < D_INF_HI) {
-        if (ha == hb) {
-            if (RV_LO(a) == RV_LO(b)) return 0;
-        } else if (aa >= D_ONE_HI || ab >= D_ONE_HI) {
-            int32_t ka = hkey(ha), kb = hkey(hb);
-            if (ka > kb) { if ((uint32_t)ka - (uint32_t)kb >= 64) return 1; }
-            else if ((uint32_t)kb - (uint32_t)ka >= 64) return -1;
-        } else if (UT_FIXED_PATHS) {
-            /* both below 1, one of them 0 (a fraction against zero): the difference is the
-             * other one, or minus it */
-            if (!(aa | RV_LO(a))) {
-                int c = -cmp3_bits(b->r);
-                SELFCHECK(c == (fabs(a->r - b->r) < 0.00001 ? 0 : (a->r - b->r < 0 ? -1 : 1)), "cmp with 0");
-                return c;
-            }
-            if (!(ab | RV_LO(b))) {
-                SELFCHECK(cmp3_bits(a->r) == (fabs(a->r - b->r) < 0.00001 ? 0 : (a->r - b->r < 0 ? -1 : 1)), "cmp with 0");
-                return cmp3_bits(a->r);
-            }
-        }
-    }
-    return cmp3_slow(a, b);
-}
 /* bit (c + 1) says whether comparison 1 LT .. 6 GT holds for the three-way result c */
 static const uint8_t holds_mask[8] = { 0, 1, 3, 2, 5, 6, 4, 0 };
 #define HOLDS_LT(c) ((c) < 0)
@@ -294,8 +235,6 @@ void vm_init(void) {
     stack_low = vstack + i;
     stack_enter = stack_low + i;
     { void natives_init(void); natives_init(); }
-    { void natives2_init(void); natives2_init(); }
-    { void natives3_init(void); natives3_init(); }
 }
 RValue *vm_global(int slot) { return &g_globals[slot]; }
 
@@ -907,6 +846,11 @@ void vm_popa_v(Instance *in, int key, int idx, RValue *v) {
     if (!e) e = varmap_add(&in->vars, key);
     arr_write(e, idx, v);
 }
+/* natives.c: element idx of the array in variable *c = the number d, as POPA stores it */
+void vm_arr_set_real(RValue *c, int idx, double d) {
+    RValue v = rv_real(d);
+    arr_write(c, idx, &v);
+}
 /* Compare-and-branch against a small integer: one handler per source S and condition C.
  * FETCH_S sets v_ to the value (never NULL); the fast path decides from the bits. */
 #define FETCH_V Instance *in_ = g_self; RValue *e_ = NULL; if (in_) FINDK(in_, U16(1), e_); v_ = e_ ? e_ : &g_var_none;
@@ -976,6 +920,15 @@ void objprof_end(int obj, int slot, uint32_t t0, int n);
 uint32_t plat_ticks_us(void);
 typedef int (*NativeFn)(Instance *self);
 extern NativeFn *g_native;      /* natives.c */
+/* the handler of code entry ci (g_native is there), NULL: none.  An entry that has not run yet holds native_probe:
+ * natives.c looks at it then (the same event code under other objects' names) */
+int native_probe(Instance *self);
+NativeFn native_first_run(int ci);
+static inline NativeFn native_of(int ci) {
+    NativeFn fn = g_native[ci];
+    if (__builtin_expect(fn == native_probe, 0)) fn = native_first_run(ci);
+    return fn;
+}
 
 void vm_run(int ci, Instance *self, Instance *other, int argc, RValue *args, RValue *result) {
     Instance *sv_self = g_self, *sv_other = g_other;
@@ -1002,28 +955,31 @@ void __attribute__((noinline, cold)) vm_run_event_cold(Handler *h, int obj, Inst
     int sv_argc = g_argc;
     int so = g_event_obj, ss = g_event_slot, su = g_event_sub, i, j;
     int op_ = g_objprof ? objprof_begin() : 0;      /* -objprof (test) */
+    const int park = h->slot == EV_STEP && obj == g_park_obj;      /* (the Step pass leaves parked eye shots out: natives.c) */
     uint32_t t0_ = op_ ? plat_ticks_us() : 0;
     g_args = NULL;
     g_argc = 0;
     g_event_obj = h->obj;
     g_event_slot = h->slot;
     g_event_sub = h->sub;
-    if (h->n == 1 && g_native && g_native[h->code] && (unsigned)h->code < (unsigned)G.ncode) {
-        NativeFn fn = g_native[h->code];
+    NativeFn fn = h->n == 1 && g_native && (unsigned)h->code < (unsigned)G.ncode ? native_of(h->code) : NULL;
+    if (fn) {
         for (j = 0; j < n; j++) {
             Instance *in = list[j];
             if (in->marked || !in->active || in->obj != obj) continue;
+            if (park && inst_parked(in)) continue;
             g_self = g_other = in;
             if (!fn(in)) {
                 extern Instance *g_wr_still_inst;
                 vm_exec(h->code, NULL);
-                if (g_wr_still_inst) { g_wr_still_inst = NULL; vm_still_motion(0); }   /* (natives2.c: this event only) */
+                if (g_wr_still_inst) { g_wr_still_inst = NULL; vm_still_motion(0); }   /* (natives.c: this event only) */
             }
         }
     } else
     for (j = 0; j < n; j++) {
         Instance *in = list[j];
         if (in->marked || !in->active || in->obj != obj) continue;
+        if (park && inst_parked(in)) continue;
         for (i = 0; i < h->n; i++) {
             g_self = g_other = in;
             vm_exec(handler_code(h, i), NULL);
@@ -1040,16 +996,11 @@ void __attribute__((noinline, cold)) vm_run_event_cold(Handler *h, int obj, Inst
 }
 
 /* one event for a list of instances of object obj (the instances a step runs it for) */
-extern int g_native_scan;
-void native_first_run(int ci);
-int native_seen(int ci);
 void vm_run_event(Handler *h, int obj, Instance **list, int n) {
     Instance *sv_self = g_self, *sv_other = g_other;
     RValue *sv_args = g_args;
     int sv_argc = g_argc;
     int so = g_event_obj, ss = g_event_slot, su = g_event_sub, i, j;
-    /* (natives3.c: an event's code is looked at for a translation when it first runs) */
-    if (g_native_scan && h->n == 1 && (unsigned)h->code < (unsigned)G.ncode && !native_seen(h->code)) native_first_run(h->code);
     g_args = NULL;
     g_argc = 0;
     g_event_obj = h->obj;
@@ -1108,9 +1059,12 @@ static void vm_exec(int ci, RValue *result) {
         return;
     }
     /* an event done by a C translation (natives.c) */
-    if (g_native && g_native[ci] && g_native[ci](g_self)) {
-        if (result) set_real_bits(result, 0);
-        return;
+    if (g_native) {
+        NativeFn fn = native_of(ci);
+        if (fn && fn(g_self)) {
+            if (result) set_real_bits(result, 0);
+            return;
+        }
     }
     if (depth0 >= DEPTH_MAX) fatal("VM recursion too deep in %s", code_name(ci));
     ce = &G.code[ci];
@@ -1715,8 +1669,8 @@ L_CALL_SCR: L_CALL_SCR_Z: {
     Frame *f;
     set_real_bits(ret, 0);
     if ((unsigned)ci2 >= (unsigned)G.ncode) goto call_returned;
-    /* a script done by a C translation (natives3.c; its result is 0, as a script's without return) */
-    if (g_native && g_native[ci2] && g_native[ci2](g_self)) goto call_returned;
+    /* a script done by a C translation (natives.c; its result is 0, as a script's without return) */
+    if (g_native) { NativeFn fn = native_of(ci2); if (fn && fn(g_self)) goto call_returned; }
     if (d >= DEPTH_MAX) fatal("VM recursion too deep in %s", code_name(ci2));
     ce2 = &G.code[ci2];
     f = &frames[d - 1];

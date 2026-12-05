@@ -263,8 +263,10 @@ double gm_random(double n) {
     } else u = k * (1.0 / 134217728.0);
     return u * n;
 }
-/* random(+0) is +0 for any draw: the generator moves as gm_random(0) moves it (natives2.c, the writers) */
+/* random(+0) is +0 for any draw: the generator moves as gm_random(0) moves it (natives.c, the writers) */
 void gm_random_skip(void) { (void)rng_next(); }
+/* the generator moved as n calls of random() move it (natives.c: a writer's kept letters) */
+void gm_random_skipn(unsigned n) { while (n--) (void)rng_next(); }
 uint32_t g_fixed_seed;
 void gm_randomize(void) {
     extern uint32_t plat_seed(void);

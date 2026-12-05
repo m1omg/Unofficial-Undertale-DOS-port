@@ -447,11 +447,11 @@ typedef struct Instance {
     int an_spr1, an_obj;
     uint32_t an_gen;
     int an_one;
-    /* natives.c ivar_n: three variables' entries kept per instance (slot 0 memorymode, 1 active, 2 size: the eye shots'),
-     * valid while the table (vars.e, vars.mask) is the same */
+    /* four variables' entries a handler family may keep per instance (natives.c nv_ok): valid while nv_e0 is the
+     * table and nv_tag the family and the table's number of entries */
     const struct RValue *nv_e0;
-    int nv_mask;
-    struct RValue *nv_v[3];
+    int nv_tag;
+    struct RValue *nv_v[4];
     VarMap vars;
     struct Instance *next, *prev;    /* global list, creation order */
     struct Instance *onext, *oprev;  /* object list */
@@ -787,6 +787,29 @@ static inline int inst_bbox_cached(Instance *in) {
         dbl_same(&in->bc_ang, &in->image_angle))
         return 1;
     return inst_bbox_update(in);
+}
+/* a parked eye shot of the Lite / Plain Flowey fight (natives.c, spec 070): left alone by the step */
+extern int g_park_obj;
+static inline int inst_parked(const Instance *in) { return in->obj == g_park_obj && !in->visible; }
+/* ---- a handler family's variables, kept per instance (natives.c).  nv_v holds the entries of up to four variables
+ * (NULL: the instance has none of that name) for the family `who`.  A table never loses an entry, and one that has
+ * gained an entry, or been made anew, has another count or address: the entries are good while both are the same. */
+enum { NV_KNIFE = 1, NV_SHOT = 2 };
+#define NV_TAG(who, in) ((who) << 20 | (in)->vars.n)
+static inline int nv_ok(const Instance *in, int who) { return in->nv_e0 == in->vars.e && in->nv_tag == NV_TAG(who, in); }
+/* the eye shots' (NV_SHOT): memorymode, size, active */
+void shot_nv_fill(Instance *in);
+static inline RValue **shot_nv(Instance *in) {
+    if (__builtin_expect(!nv_ok(in, NV_SHOT), 0)) shot_nv_fill(in);
+    return in->nv_v;
+}
+/* step.c, the outside pass: a parked shot whose test is left out - its memorymode is exactly 1: the event would only
+ * set active and visible to 0, as they are */
+static inline int inst_parked_out(Instance *in) {
+    const RValue *mm;
+    if (in->obj != g_park_obj || in->visible) return 0;
+    mm = shot_nv(in)[0];
+    return mm && mm->type == VT_REAL && DBL_HI(&mm->r) == 0x3FF00000u && !DBL_LO(&mm->r);
 }
 extern int g_next_inst_id;
 extern uint32_t g_spr_gen;           /* bumped when a sprite slot's frames change at run time (bi_draw.c) */

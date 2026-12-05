@@ -1,1456 +1,3187 @@
-/* natives.c: a few hot GML events translated by hand into C.
+/* natives.c: game events done in C ("handlers"), and what installs them.
  *
- * The three pipe rings of the last Flowey fight (obj_floweypipetest, _2, _3) draw 78 rotated
- * pieces a frame from Draw events that compute five sines and cosines and a dozen variables per
- * piece: in the VM that is two thirds of the fight's script time, on every frame, also on the
- * frames that are skipped (their Draw events run for their game logic).  Here the same event is
- * done by C code that performs the same operations in the same order on the same doubles: the
- * same builtins (sin and cos through the same memo, draw_sprite_ext through its builtin), the
- * same comparisons (GameMaker's 1e-5 tolerance), the same variables written with the same values.
+ * A handler takes the place of one object's event, or of one script, and does exactly what that event's byte code
+ * in GAME.DAT does: the same results (the same doubles), the same variables written, the same builtins called in
+ * the same order, the same random numbers drawn.  It is installed only when the event's byte code hashes (code_hash)
+ * to the value it was written for, so any other version of the game runs its own code in the VM.  A handler returns
+ * 1 when it has done the event, or 0 to let the VM run the event instead (it must not have changed anything then).
+ * -nonative installs none: every event runs in the VM, which is the reference behaviour.
  *
- * A translation is used only when the event's byte code in GAME.DAT is exactly the one it was
- * made from (a hash), and only for the common case: when a ring flashes (the soul segments) or
- * the debug keys are on, or a variable is missing or not a number, the VM runs the event as
- * before.  -nonative turns all of it off (for tests: the game must be the same either way).
+ * The tables in natives_init are empty in this tree: every event runs in the VM.  To add a handler, write its
+ * function and add a line to tab[] (an object's event) or stab[] (a script).  UT_NATIVE_HASH=1 prints the code
+ * entry and hash of every table entry found; UT_NATIVE_HASH=2 also installs entries whose hash differs (only for
+ * finding a hash: the game is then not the game).
  */
 #include "gm.h"
 #include "gfx.h"
 #include "bi.h"
-#include "fdsincos.h"
+#include "dr.h"
+#include "vmnum.h"
+#include "opcodes.h"
 
 typedef int (*NativeFn)(Instance *self);      /* 1 = done, 0 = let the VM run the event */
 NativeFn *g_native;                           /* per code entry; NULL: none (vm.c) */
 int g_native_off;                             /* -nonative */
-unsigned long g_st_native, g_st_native_vm;
-double gm_trig(int fn, double x);             /* bi_core.c: sin (0) / cos (1) through the memo */
-void bvar_get(Instance *in, int id, int idx, RValue *out);
-void bvar_set(Instance *in, int id, int idx, const RValue *v);
-BuiltinFn builtin_lookup(const char *name);
+unsigned long g_st_native, g_st_native_vm;    /* (-debug: events run in C, and left to the VM) */
 
-/* GameMaker's comparison of two reals: -1, 0 (within 1e-5), 1; NaN compares as 1 (vm.c cmp3_fpu) */
-static inline int cmp3(double a, double b) {
-    double d;
-    uint64_t bits;
-    uint32_t hi, lo, m;
-    /* (the same bits, not a NaN: equal - most compares here are of whole numbers that are equal, without the 387's
-     * subtraction, a store and a reload) */
-    memcpy(&bits, &a, 8);
-    {
-        uint64_t bb;
-        memcpy(&bb, &b, 8);
-        if (bits == bb && ((uint32_t)(bits >> 52) & 0x7FF) != 0x7FF) return 0;
-    }
-    d = a - b;
-    memcpy(&bits, &d, 8);
-    hi = (uint32_t)(bits >> 32);
-    lo = (uint32_t)bits;
-    m = hi & 0x7FFFFFFF;
-    if (m < 0x3EE4F8B5u || (m == 0x3EE4F8B5u && lo < 0x88E368F1u)) return 0;
-    if (m > 0x7FF00000u || (m == 0x7FF00000u && lo)) return 1;
-    return (int32_t)hi < 0 ? -1 : 1;
-}
-/* instance variable by key: the VM's lookup */
+/* an instance variable by key: the VM's lookup */
 static inline RValue *ivar(Instance *in, int key) {
     RValue *e = &in->vars.e[key & in->vars.mask];
     if (e->pad == key) return e;
     return e->pad ? varmap_probe(&in->vars, key) : NULL;
 }
-/* ivar through a small cache: a variable's entry stays where it is until the instance's table grows (and its mask
- * with it) - the eye shots' outside and collision tests look up memorymode and active for ~70 shots every step, many of
- * them past a collision in the table */
-typedef struct { Instance *in; const RValue *e0; int id, key, mask; RValue *v; } IVC;
-#define IVC_N 256
-static IVC ivc[IVC_N];
-static inline __attribute__((always_inline)) RValue *ivar_c(Instance *in, int key) {
-    IVC *c = &ivc[(unsigned)(((uintptr_t)in >> 4) ^ ((unsigned)key * 7u)) & (IVC_N - 1)];
-    RValue *v;
-    if (c->in == in && c->id == in->id && c->key == key && c->e0 == in->vars.e && c->mask == in->vars.mask) return c->v;
-    v = ivar(in, key);
-    if (v) { c->in = in; c->id = in->id; c->key = key; c->e0 = in->vars.e; c->mask = in->vars.mask; c->v = v; }
-    return v;
-}
-/* ivar through the instance's own three slots (gm.h nv_*): slot s always holds the same key */
-static inline __attribute__((always_inline)) RValue *ivar_n(Instance *in, int s, int key) {
-    RValue *v;
-    if (in->nv_e0 != in->vars.e || in->nv_mask != in->vars.mask) {
-        in->nv_e0 = in->vars.e; in->nv_mask = in->vars.mask;
-        in->nv_v[0] = in->nv_v[1] = in->nv_v[2] = NULL;
-    }
-    if ((v = in->nv_v[s]) != NULL) return v;
-    return in->nv_v[s] = ivar(in, key);
-}
-/* store a real as POPV does (the entry exists: checked before) */
-static inline void ivar_set(RValue *e, double v) {
-    if (e->type == VT_STR || e->type == VT_ARR) rv_release(e);
-    e->r = v;
-    e->type = VT_REAL;
-}
-
-static int k_siner, k_frozen, k_flash, k_op, k_blend2, k_i, k_offx, k_offy, k_offs, k_offx2, k_offy2, k_offs2, k_offv, k_offv2;
-static int k_mf1, k_mf2, k_mf3;
-static int s_soul_rescue, s_debug;
-static BuiltinFn f_dse;
-static int bv_x, bv_y, bv_spr, bv_img, bv_blend;
-
-/* draw_sprite_ext through its builtin.  On a frame that is not drawn (frame skipping) the call has
- * no effect at all (the builtin converts its arguments and returns), so it is left out: the
- * arguments that only matter for drawing are not even computed (the callers test g_null_render). */
-extern int g_null_render;
-static inline void draw_ext(double spr, double img, double x, double y, double xs, double ys, double rot, double col, double alpha) {
-    RValue a[9], ret;
-    a[0] = rv_real(spr); a[1] = rv_real(img); a[2] = rv_real(x); a[3] = rv_real(y); a[4] = rv_real(xs);
-    a[5] = rv_real(ys); a[6] = rv_real(rot); a[7] = rv_real(col); a[8] = rv_real(alpha);
-    ret = rv_real(0);
-    f_dse(&ret, 9, a);
-}
 static inline int real_var(Instance *in, int key, RValue **out) {
-    RValue *e = ivar(in, key);
+    RValue *e = key >= 0 ? ivar(in, key) : NULL;
     *out = e;
     return e && e->type == VT_REAL;
 }
+/* ---- variable names.  The names table of GAME.DAT (44 KB) is read when a name is looked up and dropped at the end of
+ * that frame (data.c): so every name the handlers use is looked up once, at start-up, in one pass over the table
+ * (vnames_init).  vnames: every name key_of and global_slot are asked for, in strcmp order.  A name that is missing
+ * here is still found, the slow way (UT_NATIVE_HASH=1 says which). */
+void game_var_slots(const char *const *names, int n, int (*slots)[3]);      /* data.c */
+static const char *const vnames[] = {
+    "a", "acon", "active", "angspeed", "anim", "animchoice", "animspeed", "animtimer", "b", "bb", "blend2", "blend3",
+    "bmenuno", "boff", "booky", "booky2", "c", "canquit", "cc", "charname", "cntr", "coff", "con",
+    "control_new_state", "control_pressed", "control_state", "counter", "d", "darkmode", "dcon", "dd", "debug",
+    "debug_r", "desperate", "dodraw", "down", "dr", "drawbinfo", "drawhp", "drawrect", "facechange", "facechoice",
+    "faceemotion", "factor", "flag", "flash", "fog_alpha", "fog_r", "frozen", "glove", "gloveang", "growth",
+    "growth2", "growth3", "h", "halt", "hh", "hp", "hpwrite", "htextscale", "i", "idealborder", "idle", "idle_time",
+    "inita", "introcon", "ioff", "j", "j_ch", "jt", "l", "language", "lastx", "laugh", "laughtimer", "left", "ll",
+    "loadtimer", "lv", "magicfactor", "magicfactor2", "magicfactor3", "maxhp", "maximum", "maxnum", "md", "mega",
+    "memorymode", "mnfight", "mode", "moveme", "moving", "msin", "msin2", "msin3", "my_hp", "my_inv", "mycolor",
+    "myfight", "myfont", "myinteract", "myx", "myy", "num", "offs", "offs2", "offv", "offv2", "offx", "offx2",
+    "offy", "offy2", "on", "onoff", "oo", "op", "originalstring", "osflavor", "ourang", "overnoiser", "paused", "pd",
+    "plot", "quit", "radius", "relx", "rely", "right", "rot", "rotbonus", "rotx", "roty", "s", "savetimer", "shake",
+    "shakeboy", "shudder", "siner", "siner2", "sinerfactor", "size", "slower", "snowx", "snowy", "soul_rescue",
+    "spacing", "spec", "spec_rtimer", "ss", "ssx", "ssx2", "ssx3", "ssy", "started", "starx", "stary", "stringpos",
+    "stsp", "t", "text_data_ja", "textspeed", "time", "try_down", "try_left", "try_right", "try_up", "tt",
+    "turntimer", "turnturn", "tvmode", "type", "typer", "up", "vspacing", "vtext", "vtextscale", "w", "width",
+    "word", "writingx", "writingxend", "writingy", "ww", "x1", "x2", "xbonus", "xox", "xr", "xx", "y1", "y2",
+    "ybonus", "yoy", "ysin", "ysin2", "ysin3", "yy",
+};
+#define NVNAMES ((int)(sizeof vnames / sizeof vnames[0]))
+static int vslots[NVNAMES][3];
+static int vnames_ok;
+static void vnames_init(void) {
+    int k;
+    if (vnames_ok) return;
+    for (k = 1; k < NVNAMES; k++)
+        if (strcmp(vnames[k - 1], vnames[k]) >= 0) fatal("natives.c vnames: %s is out of order", vnames[k]);
+    game_var_slots(vnames, NVNAMES, vslots);
+    vnames_ok = 1;
+}
+/* the slots of a name (up to three; -1: none), NULL if the name is not in vnames */
+static const int *vname_slots(const char *name) {
+    int lo = 0, hi = NVNAMES - 1;
+    if (!vnames_ok) vnames_init();
+    while (lo <= hi) {
+        int m = (lo + hi) >> 1, c = strcmp(name, vnames[m]);
+        if (!c) return vslots[m];
+        if (c < 0) hi = m - 1; else lo = m + 1;
+    }
+    if (getenv("UT_NATIVE_HASH")) fprintf(stderr, "[native] variable name %s is not in vnames\n", name);
+    return NULL;
+}
+/* the variable key of a game variable name (its first slot's), -1 if the game has none */
+static int key_of(const char *name) {
+    const int *v = vname_slots(name);
+    int s = v ? v[0] : game_var_slot(name);
+    return s < 0 ? -1 : VAR_KEY(s);
+}
+/* The slot of the global variable `name`, -1 if the game has none or it cannot be told yet.  A name the game uses both
+ * for a global and for an instance variable has a slot for each (charname, hp, lv ..): the global's is the one whose
+ * global holds a value.  (So: asked when the game runs, not at start-up.) */
+int game_var_slot_n(const char *name, int n);       /* data.c */
+static int global_slot(const char *name) {
+    const int *v = vname_slots(name);
+    int k, s, first = -1, found = -1, n = 0;
+    for (k = 0; k < 3 && (s = v ? v[k] : game_var_slot_n(name, k)) >= 0; k++) {
+        if (first < 0) first = s;
+        n++;
+        if (g_globals[s].type != VT_UNDEF) { if (found >= 0) return -1; found = s; }
+    }
+    return n == 1 ? first : found;
+}
 
-/* the part all three events start with:
- *   if (frozen == 0) siner = siner + 1;  if (flash == 0) { image_blend = c_white; blend2 = c_white; }
- *   if (flash == 1) ...; if (flash == 2) ...  (glowing rings: those two are left to the VM; 99, the
- *   black silhouettes of the intro, takes no branch)
- * Returns 0 (VM) when flash is 1 or 2, debug is 1, or a variable is missing or not a number. */
-typedef struct { RValue *siner, *op, *blend2, *i, *a, *b, *c, *a2, *b2, *c2, *v, *v2; double x, y, spr, img; } Ring;
-/* a builtin with up to 7 real arguments; its result */
-static BuiltinFn f_set_alpha, f_set_color, f_ellipse, f_rgb;
-static double call_bi(BuiltinFn f, int n, double a0, double a1, double a2, double a3, double a4, double a5, double a6) {
-    RValue a[7], ret;
-    a[0] = rv_real(a0); a[1] = rv_real(a1); a[2] = rv_real(a2); a[3] = rv_real(a3); a[4] = rv_real(a4); a[5] = rv_real(a5);
-    a[6] = rv_real(a6);
-    ret = rv_real(0);
-    f(&ret, n, a);
-    return ret.r;
+/* ------------------------------------------------------------ faster typing (an option, off by default)
+ * -fasttext N, set-up "Typing": when a writer's letter step (its Alarm 0) has run and set the next one textspeed
+ * steps away - no pause, no halt - the step is run again at once: once more (N = 1, two letters a tick) or until the
+ * page's end or a pause (N = 2, a page at once; at the end Alarm 0 returns without setting itself again).  The extra
+ * steps neither play nor stop a sound (bi_sys.c g_snd_mute), so the first letter's blip plays as before.  The game's
+ * timing changes (text done sooner): an option for slow PCs.  The writer's own event does the work. */
+int g_text_fast;
+extern int g_snd_mute;
+static int o_bwriter = -2, k_tspeed = -1, k_whalt = -1;
+void writer_more(Instance *in) {
+    int k, n = g_text_fast == 1 ? 1 : 2000;
+    if (o_bwriter == -2) { o_bwriter = find_object("obj_base_writer"); k_tspeed = key_of("textspeed"); k_whalt = key_of("halt"); }
+    if (o_bwriter < 0 || k_tspeed < 0 || k_whalt < 0 || !obj_is_a(in->obj, o_bwriter)) return;
+    for (k = 0; k < n && !in->marked; k++) {
+        RValue *ht, *ts;
+        if (!real_var(in, k_whalt, &ht) || !real_var(in, k_tspeed, &ts)) return;
+        if (ht->r != 0 || !(in->alarm_mask & 1) || in->alarm[0] != ts->r || !(ts->r > 0)) return;
+        /* (as do_alarms fires it) */
+        in->alarm[0] = -1;
+        in->alarm_mask &= ~1;
+        g_snd_mute++;
+        event_perform(in, in, EV_ALARM0, 0);
+        g_snd_mute--;
+    }
 }
-/* a ring that glows (flash 1: the left ring, 2: the right one; the soul segments): a translucent
- * ellipse behind it (drawn frames only: nothing on a skipped frame) and its colour from siner:
- *   ring 1: draw_set_color(65535) first; 1: ellipse (x - 70, y + 50, x + 30, y - 40, 16776960),
- *           image_blend = rgb(100 - sin(siner / 3) * 100, 230, 255); 2: ellipse ((x + op) + 70, y + 50,
- *           (x + op) - 30, y - 40, 4235519), blend2 = rgb(230, 180, 100 - sin(siner / 3) * 100)
- *   ring 2: 1: ellipse (x - 85, y + 40, x + 85, y - 40, 16711680), image_blend = rgb(120 - sin(siner / 3) / 2 * 100
- *           (twice), 255); 2: ellipse ((x - 105) + op, y + 40, (x + 85) + op, y - 40, 16711935),
- *           blend2 = rgb(230, 100 - sin(siner / 3) * 100, 200)
- *   ring 3: 1: ellipse (x - 45, y + 40, x + 45, y - 40, 32768), image_blend = rgb(100 - sin(siner / 3) * 100, 255,
- *           the same); 2: ellipse ((x - 45) + op, y + 40, (x + 45) + op, y - 40, 65535),
- *           blend2 = rgb(230, 230, 130 - sin(siner / 3) * 120)
- * each with draw_set_alpha(sin(siner / 3) / 2) before the ellipse and draw_set_alpha(1) after */
-static void ring_flash(Instance *in, Ring *R_, int ring, int which) {
-    double sn = R_->siner->r, x, y, op = R_->op->r, c;
-    RValue t;
-    bvar_get(in, bv_x, -1, &t); x = t.r;
-    bvar_get(in, bv_y, -1, &t); y = t.r;
-    if (ring == 1) call_bi(f_set_color, 1, 65535, 0, 0, 0, 0, 0, 0);
-    call_bi(f_set_alpha, 1, gm_trig(0, sn / 3) / 2, 0, 0, 0, 0, 0, 0);
+
+/* ------------------------------------------------------------ what the handlers share */
+/* (tests) -DUT_NATIVE_PLAIN: the handlers draw call by call - no ops of their own in the frame record, no row blits,
+ * nothing left out for being off the target: the pictures must be the same */
+#ifdef UT_NATIVE_PLAIN
+#define NATIVE_OPS 0
+#else
+#define NATIVE_OPS 1
+#endif
+int collide_inst_circle_p(Instance *a, double cx, double cy, double rad, int prec);    /* collide.c */
+int inst_far_apart(Instance *a, Instance *b);                                          /* collide.c */
+void vm_arr_set_real(RValue *c, int idx, double d);                                    /* vm.c */
+
+static const double d_zero = 0.0, d_one = 1.0;
+#define INL static inline __attribute__((always_inline))
+/* two numbers as the VM compares them */
+INL int num_eq(const double *v, const double *k) { return cmp3_d(v, k) == 0; }
+INL int num_gt(const double *v, const double *k) { return cmp3_d(v, k) > 0; }
+INL int num_lt(const double *v, const double *k) { return cmp3_d(v, k) < 0; }
+/* (double)n, from the bits when small (gm.h int_dbl): a conversion is a library call of the no-FPU program */
+#if UT_INT_DBLOPS
+INL double tx_dbl(int n) { return (unsigned)(n + SMALL_INT_MAX) <= 2u * SMALL_INT_MAX ? int_dbl(n) : (double)n; }
+#else
+INL double tx_dbl(int n) { return (double)n; }
+#endif
+/* v == 1 and v > 1 so: the exact 0 and 1, which most such variables hold, decided at once */
+INL int num_is1(const double *v) {
+    uint32_t hi = DBL_HI(v);
+    if (!DBL_LO(v)) { if (hi == 0x3FF00000u) return 1; if (!hi) return 0; }
+    return cmp3_d(v, &d_one) == 0;
+}
+INL int num_gt1(const double *v) {
+    uint32_t hi = DBL_HI(v);
+    if (!DBL_LO(v) && (hi == 0x3FF00000u || !hi)) return 0;
+    return cmp3_d(v, &d_one) > 0;
+}
+/* v == 0 so: the exact 0 and 1 decided at once */
+INL int num_is0(const double *v) {
+    uint32_t hi = DBL_HI(v);
+    if (!DBL_LO(v)) { if (!hi) return 1; if (hi == 0x3FF00000u) return 0; }
+    return cmp3_d(v, &d_zero) == 0;
+}
+/* the first instance of object obj (an index below G.nobj), as inst_resolve_first gives it: mostly the head of the
+ * object's own list */
+INL Instance *first_of(int obj) {
+    const Object *o = &G.obj[obj];
+    Instance *in = o->first;
+    if (o->pre == o->post && in && !in->marked && in->active) return in;
+    return inst_resolve_first(obj);
+}
+/* The instances a collision function tests for object obj, as inst_collect lists them.  Mostly an object has one
+ * instance and no child objects: then *one is that instance (NULL if it is destroyed or deactivated: nothing to
+ * test), the result is -1 and there is no list.  Else the result is inst_collect's count and *list its list (to be
+ * freed with inst_free_list). */
+static int coll_list(int obj, Instance **one, Instance ***list) {
+    const Object *o = &G.obj[obj];
+    *list = NULL;
+    if (o->pre == o->post && o->first == o->last) {
+        Instance *in = o->first;
+        *one = in && !in->marked && in->active ? in : NULL;
+        return -1;
+    }
+    *one = NULL;
+    return inst_collect(obj, list);
+}
+/* a variable's entry = the number d (what it held is released; its key stays) */
+static inline void var_num(RValue *e, double d) {
+    if (e->type != VT_REAL) { rv_release(e); e->type = VT_REAL; }
+    e->r = d;
+}
+
+/* a family's variables looked up for an instance (gm.h nv_ok): nk keys, -1 = the game has no such name */
+static void nv_fill(Instance *in, int who, const int *keys, int nk) {
+    int k;
+    for (k = 0; k < 4; k++) in->nv_v[k] = k < nk && keys[k] >= 0 ? ivar(in, keys[k]) : NULL;
+    in->nv_e0 = in->vars.e;
+    in->nv_tag = NV_TAG(who, in);
+}
+
+/* a loop "for (n = n0; n < lim; n += 1)" as the VM runs it: the first n for which n < lim is false (lim within
+ * +-1e6; the comparison's tolerance decides next to a whole number) */
+static int loop_end(int n0, double lim) {
+    int n = (int)ceil(lim);
+    for (;;) { double t = n; if (cmp3_d(&t, &lim) < 0) n++; else break; }
+    while (n > n0) { double t = n - 1; if (cmp3_d(&t, &lim) < 0) break; n--; }
+    return n < n0 ? n0 : n;
+}
+
+/* What a draw call can leave out: the room rectangle outside which something that reaches at most `reach` room units
+ * from a point draws nothing on the current target, with `margin` target pixels to spare (0: not known - the scale is
+ * not a plain positive one, or it is the Flowey fight, whose own picture follows every call).  A point with a NaN is in no rectangle's
+ * outside: the tests are written so that it is drawn. */
+extern int g_lcell_on, g_ffast_on, g_null_render;
+static int view_room_box(double margin, double reach, double *x0, double *y0, double *x1, double *y1) {
+#ifdef UT_NATIVE_PLAIN
+    return 0;
+#endif
+    if (g_lcell_on || g_ffast_on || !(g_xs > 0.01 && g_xs < 100 && g_ys > 0.01 && g_ys < 100)) return 0;
+    if (!(g_xo > -1e7 && g_xo < 1e7 && g_yo > -1e7 && g_yo < 1e7)) return 0;
+    *x0 = (-margin - g_xo) / g_xs - reach;
+    *x1 = (T.w + margin - g_xo) / g_xs + reach;
+    *y0 = (-margin - g_yo) / g_ys - reach;
+    *y1 = (T.h + margin - g_yo) / g_ys + reach;
+    return 1;
+}
+
+/* the variable with this key is an array of at least nr rows of nc numbers each, held by this variable alone: its
+ * rows (row[i] = the first index i), else 0 */
+static int num_rows(Instance *in, int key, int nr, int nc, RValue **row) {
+    RValue *e = key >= 0 ? ivar(in, key) : NULL;
+    GMArray *a;
+    int i, j, t = 0;
+    if (!e || e->type != VT_ARR) return 0;
+    a = e->a;
+    if (a->ref != 1 || a->nrows < nr) return 0;
+    for (i = 0; i < nr; i++) {
+        const RValue *v = a->rows[i].v;
+        if (a->rows[i].len < nc) return 0;
+        for (j = 0; j < nc; j++) t |= v[j].type;
+        row[i] = a->rows[i].v;
+    }
+    return t == VT_REAL;
+}
+
+/* ------------------------------------------------------------ spec 037: obj_snowfloor, Draw (the snow puzzle's dots)
+ * 25 dots a field: each drawn, tested against the player and, once hit, pushed away from the player for a few frames.
+ * The player's instances and boxes are the same for all 25 (nothing moves here); a dot wholly off the target, or on
+ * a skipped frame, draws nothing and gets no draw call.  With the simple snow (g_snow_simple) a field's dots are one
+ * prim_dots call. */
+static struct { int init, mainchara, snowx, snowy, dodraw, moveme, xx, yy, moving, flag; } sf;
+static int native_snowfloor_draw(Instance *self) {
+    RValue *sx[5], *sy[5], *dd[5], *mm[5], *xx, *yy, *mv, *fl, *f64;
+    Instance *pl, *one, **list;
+    double dots[50], bl = 0, br = 0, bt = 0, bb = 0, plx0 = 0, plx1 = 0, ply0 = 0, ply1 = 0;
+    double vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
+    int i, j, n, nd = 0, moving, simple = g_snow_simple, cull, draw = !g_null_render;
+    if (!sf.init) {
+        sf.init = 1;
+        sf.mainchara = find_object("obj_mainchara");
+        sf.snowx = key_of("snowx"); sf.snowy = key_of("snowy"); sf.dodraw = key_of("dodraw"); sf.moveme = key_of("moveme");
+        sf.xx = key_of("xx"); sf.yy = key_of("yy"); sf.moving = key_of("moving");
+        sf.flag = global_slot("flag");
+    }
+    if (sf.mainchara < 0 || sf.flag < 0 || sf.xx < 0 || sf.yy < 0) return 0;
+    if (!num_rows(self, sf.snowx, 5, 5, sx) || !num_rows(self, sf.snowy, 5, 5, sy) ||
+        !num_rows(self, sf.dodraw, 5, 5, dd) || !num_rows(self, sf.moveme, 5, 5, mm)) return 0;
+    xx = ivar(self, sf.xx); yy = ivar(self, sf.yy);
+    if (!xx || !yy) return 0;
+    pl = inst_resolve_first(sf.mainchara);
+    if (!pl || !real_var(pl, sf.moving, &mv)) return 0;
+    fl = &g_globals[sf.flag];
+    if (fl->type != VT_ARR || fl->a->nrows < 1 || fl->a->rows[0].len <= 64 || fl->a->rows[0].v[64].type != VT_REAL) return 0;
+    moving = num_is1(&mv->r);
+    if (moving) {
+        /* the player's box, as bbox_left .. bbox_bottom read it */
+        BBox b;
+        if (inst_bbox(pl, &b)) { bl = b.l; br = b.r; bt = b.t; bb = b.b; }
+        else { bl = br = pl->x; bt = bb = pl->y; }
+    }
+    /* collision_circle's instances: the same over the whole event (nothing is created or destroyed here) */
+    n = coll_list(sf.mainchara, &one, &list);
+    if (n < 0 && one && (one == self || !inst_bbox_cached(one))) one = NULL;      /* (not tested, or it has no box: no hit) */
+    if (one) {
+        /* one player with a box: a dot more than its radius and a pixel away from the box misses it */
+        plx0 = one->bc_l - 4; plx1 = one->bc_r + 5; ply0 = one->bc_t - 4; ply1 = one->bc_b + 5;
+    }
+
+    g_draw_color = 16777215u;
+    cull = view_room_box(8, 4, &vx0, &vy0, &vx1, &vy1);
+    for (j = 0; j < 5; j++)
+        for (i = 0; i < 5; i++) {
+            double *X = &sx[i][j].r, *Y = &sy[i][j].r, *M = &mm[i][j].r;
+            int hit = 0, k;
+            /* (a dot that is wholly off the target draws nothing: left out) */
+            if (draw && num_is1(&dd[i][j].r) && (!cull || !(*X < vx0 || *X > vx1 || *Y < vy0 || *Y > vy1))) {
+                if (simple) { dots[2 * nd] = *X; dots[2 * nd + 1] = *Y; nd++; }
+                else prim_circle(*X, *Y, 2.8, g_draw_color, g_draw_alpha, 0);
+            }
+            if (n < 0) {
+                if (one && *X > plx0 && *X < plx1 && *Y > ply0 && *Y < ply1) hit = collide_inst_circle_p(one, *X, *Y, 2, 0);
+            } else
+                for (k = 0; k < n && !hit; k++)
+                    if (list[k] != self) hit = collide_inst_circle_p(list[k], *X, *Y, 2, 0);
+            if (hit) *M = floor(gm_random(4)) + 2;
+            if (num_gt1(M)) {
+                if (moving) {
+                    double x = *X, y = *Y, m = *M, r;
+                    if (R.index == 57) {
+                        /* (global.flag is looked at again: the write below may have copied a shared array) */
+                        f64 = &fl->a->rows[0].v[64];
+                        if (f64->type == VT_REAL && num_eq(&f64->r, &d_zero)) vm_arr_set_real(fl, 64, -1);
+                    }
+                    if (num_gt(&bl, &x)) x = x - m;
+                    if (num_lt(&br, &x)) x = x + m;
+                    if (num_gt(&bt, &y)) y = y - m;
+                    if (num_lt(&bb, &y)) y = y + m;
+                    r = gm_random(m);
+                    x = x + ((r - (m / 2)) / 2);
+                    r = gm_random(m);
+                    y = y + ((r - (m / 2)) / 2);
+                    *X = x; *Y = y;
+                }
+                *M = *M - 1;
+            }
+        }
+    if (list) inst_free_list(list);
+    if (simple && nd) prim_dots(dots, nd, 2.8, g_draw_color, g_draw_alpha);
+    var_num(xx, 0);
+    var_num(yy, 5);
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 059: obj_fogmaker, Draw (the fog room), Scenery: Reduced
+ * The game's fog is 39 translucent pieces at a strength that follows the player's x: every pixel of the view blended
+ * anew on every frame of a walk.  With Scenery: Reduced the fog is shown at a strength in eighths and its texture stays
+ * while that strength stays: mostly a frame's fog is the last frame's.  The game's variables change as always. */
+extern int g_lite;
+static struct { int init, mainchara, dr, fog_r, fog_alpha, s, i, j, plot; int have, id, e; double r; } fg;
+static int native_fogmaker_draw(Instance *self) {
+    static const double d3 = 3, d80 = 80, d99 = 99;
+    RValue *dr, *fr, *fa, *sv, *vi, *vj, *plot;
+    Instance *pl = NULL;
+    double fog_r1;
+    int e, s0;
+    if (!g_lite) return 0;
+    if (!fg.init) {
+        fg.init = 1;
+        fg.mainchara = find_object("obj_mainchara");
+        fg.dr = key_of("dr"); fg.fog_r = key_of("fog_r"); fg.fog_alpha = key_of("fog_alpha"); fg.s = key_of("s");
+        fg.i = key_of("i"); fg.j = key_of("j");
+        fg.plot = global_slot("plot");
+    }
+    if (fg.mainchara < 0 || fg.plot < 0 || fg.i < 0 || fg.j < 0) return 0;
+    if (!real_var(self, fg.dr, &dr) || !real_var(self, fg.fog_r, &fr) || !real_var(self, fg.fog_alpha, &fa) ||
+        !real_var(self, fg.s, &sv)) return 0;
+    vi = ivar(self, fg.i); vj = ivar(self, fg.j);
+    plot = &g_globals[fg.plot];
+    if (!vi || !vj || plot->type != VT_REAL) return 0;
+    s0 = num_eq(&sv->r, &d_zero);
+    if (s0 && !(pl = inst_resolve_first(fg.mainchara))) return 0;
+
+    dr->r = dr->r + 1;
+    if (num_gt(&dr->r, &d3)) { fr->r = fr->r + 1; dr->r = 0; }
+    if (s0) fa->r = pl->x / 440;
+    if (num_gt(&fa->r, &d_one) && s0 && num_gt(&plot->r, &d99)) fa->r = 1 + (1 - fa->r);
+    fog_r1 = fr->r;
+
+    /* the strength in eighths, and the texture offset it keeps */
+    if (!(fa->r > 0)) e = 0;
+    else if (fa->r >= 1) e = 8;
+    else {
+        e = (int)floor(fa->r * 8 + 0.5);
+        if (e < 0) e = 0;
+        if (e > 8) e = 8;
+    }
+    if (!fg.have || fg.id != self->id || fg.e != e) { fg.have = 1; fg.id = self->id; fg.e = e; fg.r = fog_r1; }
+    if (e > 0 && !g_null_render) {
+        double alpha = e == 8 ? 1.0 : e * 0.125, vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
+        int ab = g_alphablend, i, j, cull = view_room_box(8, 0, &vx0, &vy0, &vx1, &vy1);
+        if (ab) g_alphablend = ab | 2;      /* blended, not dithered (gfx.h DITHER_ALPHA) */
+        for (j = 0; j < 3; j++) {
+            if (cull && (j * 80 + 80 < vy0 || j * 80 > vy1)) continue;      /* (a piece wholly off the target: nothing) */
+            for (i = 0; i < 13; i++) {
+                if (cull && (i * 80 + 80 < vx0 || i * 80 > vx1)) continue;
+                draw_sprite_general(2032, 0, fg.r, 0, 80, 80, i * 80, j * 80, fg.r, 0, 1, 1, 0, 0xFFFFFF, alpha);
+            }
+        }
+        g_alphablend = ab;
+    }
+    var_num(vi, 0);
+    var_num(vj, 3);
+    if (cmp3_d(&fr->r, &d80) >= 0) fr->r = fr->r - 80;
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 040: obj_hotlandparalava, Draw (Hotland's lava)
+ * Five rows of 20-pixel pieces across the whole room, each row moving at its own speed.  The rows' counters change as
+ * the event changes them; of the pieces only those that can reach the target are drawn, and while the frame is
+ * recorded a row is one op (dr.c dr_op_srow).  Scenery: Reduced: the rows are drawn where they were at the start of
+ * the second (the state is the same). */
+extern Instance *g_draw_inst;
+extern uint8_t *g_lite_alpha;
+/* (gfx.c draw_sprite_ext: -lite draws some objects' sprites at a steady alpha) */
+static inline int lite_alpha_plain(void) {
+    return !g_lite_alpha || !g_draw_inst || (unsigned)g_draw_inst->obj >= (unsigned)G.nobj || !g_lite_alpha[g_draw_inst->obj];
+}
+#define SPR_HOTLANDLAVA 1966
+static struct { int init, xx, maximum, i, lastx; } hl;
+static int native_paralava_draw(Instance *self) {
+    static const double spd[5] = {0.25, 0.5, 0.8, 0.9, 1}, dep[5] = {80, 68, 54, 38, 20}, d20 = 20;
+    RValue *xa, *vmax, *vi, *vlast, *xv;
+    double maximum, max1, lastx = 0, vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
+    int r, nend, cull, draw = !g_null_render && SPR_HOTLANDLAVA < G.nspr, rec, sw = 0, sh = 0, sox = 0, soy = 0;
+    if (!hl.init) {
+        hl.init = 1;
+        hl.xx = key_of("xx"); hl.maximum = key_of("maximum"); hl.i = key_of("i"); hl.lastx = key_of("lastx");
+    }
+    if (hl.xx < 0 || hl.maximum < 0 || hl.i < 0 || hl.lastx < 0) return 0;
+    vmax = ivar(self, hl.maximum); vi = ivar(self, hl.i); vlast = ivar(self, hl.lastx); xa = ivar(self, hl.xx);
+    if (!vmax || !vi || !vlast || !xa || xa->type != VT_ARR || xa->a->ref != 1 || xa->a->nrows < 1 || xa->a->rows[0].len < 5)
+        return 0;
+    xv = xa->a->rows[0].v;
+    if ((xv[0].type | xv[1].type | xv[2].type | xv[3].type | xv[4].type) != VT_REAL) return 0;
+    maximum = (double)R.w / 20;
+    if (!(maximum > -1e6 && maximum < 1e6)) return 0;
+
+    var_num(vmax, maximum);
+    max1 = maximum + 1;
+    /* the pieces are n = -1, 0, 1 .. while n < maximum + 1 as the VM compares: nend = the first n that is not */
+    nend = loop_end(-1, max1);
+    cull = draw && view_room_box(8, 0, &vx0, &vy0, &vx1, &vy1);
+    rec = NATIVE_OPS && dr_rec && T.pix == g_screen.pix && lite_alpha_plain();
+    if (draw) { const Sprite *sp = &G.spr[SPR_HOTLANDLAVA]; sw = sp->w; sh = sp->h; sox = sp->ox; soy = sp->oy; }
+    for (r = 0; r < 5; r++) {
+        RValue *x = &xv[4 - r];
+        double xk, y = (double)R.h - dep[r];
+        x->r = x->r + spd[r];
+        xk = x->r;
+        if (nend > -1) lastx = (double)(nend - 1) * 20 + xk;
+        if (draw && nend > -1 && !(cull && (y - soy + sh < vy0 || y - soy > vy1))) {
+            /* -lite: where the row was at the start of this second */
+            double xq = g_lite ? (double)((int)((g_frame / 30) * (uint32_t)(r + 1) % 20)) : xk;
+            double a = r == 0 ? 0.5 : r == 1 ? 0.75 : g_draw_alpha;
+            int na = -1, nb = nend, n;
+            if (cull) {
+                /* piece n's box is [n * 20 + xq - ox, .. + w): the n whose box can reach the target, one to spare */
+                double fa = (vx0 + sox - sw - xq) / 20, fb = (vx1 + sox - xq) / 20;
+                if (fa > -1e7 && fa < 1e7 && fb > -1e7 && fb < 1e7) {
+                    int ia = (int)floor(fa) - 1, ib = (int)floor(fb) + 2;
+                    if (ia > na) na = ia;
+                    if (ib < nb) nb = ib;
+                }
+            }
+            if (nb > na) {
+                if (rec) dr_op_srow(SPR_HOTLANDLAVA, 0, xq, na, nb - na, 20, y, 0xFFFFFF, a);
+                else for (n = na; n < nb; n++) draw_sprite_ext(SPR_HOTLANDLAVA, 0, (double)n * 20 + xq, y, 1, 1, 0, 0xFFFFFF, a);
+            }
+        }
+        if (cmp3_d(&x->r, &d20) >= 0) x->r = x->r - 20;
+    }
+    var_num(vi, (double)nend);
+    if (nend > -1) var_num(vlast, lastx);
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 054: obj_true_lavawaver, Draw, Scenery: Reduced
+ * Hotland's wavy lava: the sprite as 20 strips of 2 rows, each shifted by a sine and repeated in a 4 x 8 grid (640 sprite
+ * parts), and a shade over the view.  With Scenery: Reduced the waves stand still for 30 frames and the shade is
+ * steady; the 640 parts are one op of the frame record (dr.c dr_op_user), drawn again only when the waves move on or
+ * something crosses them. */
+double gm_trig(int fn, double x);                   /* bi_core.c: the builtins' sin (0) and cos (1) */
+static uint32_t code_hash(int ci);
+static int script_code(const char *name);
+static int script_is(const char *name, uint32_t hash) {
+    int ci = script_code(name);
+    return ci >= 0 && code_hash(ci) == hash;
+}
+typedef struct { int spr, pad; double sub, x, y, sw, A, boff, coff, P; } WaveKey;
+static void lavawaver_paint(const void *key) {
+    const WaveKey *k = (const WaveKey *)key;
+    const Sprite *sp;
+    double A = k->A, vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
+    int cull, fast = 0, iy = 0, ixo = 0, iyo = 0, isw, gid = -1, r, g, f;
+    if (g_null_render || k->spr < 0 || k->spr >= G.nspr) return;
+    sp = &G.spr[k->spr];
+    cull = view_room_box(8, 0, &vx0, &vy0, &vx1, &vy1);
+    /* whole pixels at view scale 1, opaque: a strip's four copies are one row of sprite copies (gfx.c blit_srow), the
+     * whole sprite cut to the strip's two rows */
+    if (UT_FIXED_PATHS && DBL_HI(&g_xs) == 0x3FF00000u && !DBL_LO(&g_xs) && DBL_HI(&g_ys) == 0x3FF00000u && !DBL_LO(&g_ys) &&
+        dbl_get_int(&g_xo, &ixo) && dbl_get_int(&g_yo, &iyo) && dbl_get_int(&k->y, &iy) && dbl_get_int(&k->sw, &isw) &&
+        isw == sp->w && DBL_HI(&k->P) == 0x3FF00000u && !DBL_LO(&k->P) && sp->nframes > 0 && k->sub >= 0 && k->sub < 1048576.0) {
+        gid = sp->frames[(int)floor(k->sub) % sp->nframes];
+        fast = gid >= 0;
+    }
+#ifdef UT_NATIVE_PLAIN
+    fast = 0;
+#endif
+    for (r = 0; r < 40; r += 2) {
+        double X, Xg, yy;
+        int ix;
+        A = A + 1;
+        X = k->x + gm_trig(0, A / k->boff) * k->coff;
+        if (fast && dbl_round_guard_any(&X, &ix) && ix > -100000 && ix < 100000) {
+            int ok = 1, sv_on = gc_on, sv_x0 = gc_x0, sv_y0 = gc_y0, sv_x1 = gc_x1, sv_y1 = gc_y1;
+            int cy0 = sv_on && sv_y0 > 0 ? sv_y0 : 0, cy1 = sv_on && sv_y1 < T.h ? sv_y1 : T.h;
+            if (!sv_on) { gc_x0 = 0; gc_x1 = T.w; }
+            gc_on = 1;
+            for (f = 0; f < 8 && ok; f++) {
+                int cy = iy + 40 * f + iyo, top = cy + r;
+                gc_y0 = top > cy0 ? top : cy0;
+                gc_y1 = top + 2 < cy1 ? top + 2 : cy1;
+                if (gc_y0 >= gc_y1) continue;
+                ok = blit_srow(k->spr, gid, ix + ixo, 100, 0, 4, cy, 256);
+            }
+            gc_on = sv_on; gc_x0 = sv_x0; gc_y0 = sv_y0; gc_x1 = sv_x1; gc_y1 = sv_y1;
+            if (ok) continue;
+            fast = 0;       /* (not a graphic blit_srow draws - it drew nothing: the parts one by one, from this strip on) */
+        }
+        for (g = 0, Xg = X; g < 4; g++, Xg = Xg + 100) {
+            if (cull && (Xg + k->sw < vx0 || Xg > vx1)) continue;
+            for (f = 0, yy = k->y + r; f < 8; f++, yy = yy + 40) {
+                if (cull && (yy + 2 < vy0 || yy > vy1)) continue;
+                draw_sprite_general(k->spr, k->sub, 0, r, k->sw, 2, Xg, yy, 0, r, 1, 1, 0, 0xFFFFFF, k->P);
+            }
+        }
+    }
+}
+static struct { int init, ok, siner, coff, boff, a; } lw;
+static int native_lavawaver_draw(Instance *self) {
+    RValue *siner, *coff, *boff, *av;
+    double A0, A, P = g_draw_alpha, vx, vy;
+    int n;
+    if (!g_lite) return 0;
+    if (!lw.init) {
+        lw.init = 1;
+        lw.siner = key_of("siner"); lw.coff = key_of("coff"); lw.boff = key_of("boff"); lw.a = key_of("a");
+        lw.ok = script_is("scr_true_lavawaver", 0x197B8EBFu) && script_is("ossafe_fill_rectangle", 0x35C38ABBu);
+    }
+    if (!lw.ok) return 0;
+    if (!real_var(self, lw.siner, &siner) || !real_var(self, lw.coff, &coff) || !real_var(self, lw.boff, &boff) ||
+        !real_var(self, lw.a, &av)) return 0;
+    if (!dbl_nonzero(&boff->r)) return 0;
+
+    siner->r = siner->r + 1;
+    A0 = av->r + 3;
+    av->r = A0;
+    for (n = 0; n < 20; n++) av->r = av->r + 1;
+    /* the phase drawn: held for 30 frames (it grows by 23 a frame) */
+    A = A0;
+    if (A0 >= -2147483648.0 && A0 <= 2147483647.0 && A0 == floor(A0)) {
+        int back = 23 * (int)(g_frame % 30);
+        if (A0 - back > -2000000) A = A0 + (double)(-back);
+    }
     if (!g_null_render) {
-        if (ring == 1 && which == 1) call_bi(f_ellipse, 7, x - 70, y + 50, x + 30, y - 40, 16776960, 0, 0);
-        if (ring == 1 && which == 2) call_bi(f_ellipse, 7, (x + op) + 70, y + 50, (x + op) - 30, y - 40, 4235519, 0, 0);
-        if (ring == 2 && which == 1) call_bi(f_ellipse, 7, x - 85, y + 40, x + 85, y - 40, 16711680, 0, 0);
-        if (ring == 2 && which == 2) call_bi(f_ellipse, 7, (x - 105) + op, y + 40, (x + 85) + op, y - 40, 16711935, 0, 0);
-        if (ring == 3 && which == 1) call_bi(f_ellipse, 7, x - 45, y + 40, x + 45, y - 40, 32768, 0, 0);
-        if (ring == 3 && which == 2) call_bi(f_ellipse, 7, (x - 45) + op, y + 40, (x + 45) + op, y - 40, 65535, 0, 0);
+        WaveKey k;
+        memset(&k, 0, sizeof k);
+        k.spr = self->sprite_index;
+        k.sub = self->image_index;
+        k.x = self->x; k.y = self->y;
+        {
+            RValue w = rv_real(0);
+            bvar_get(self, BV_sprite_width, -1, &w);
+            k.sw = w.r;
+        }
+        k.A = A; k.boff = boff->r; k.coff = coff->r; k.P = P;
+        if (NATIVE_OPS && dr_rec && T.pix == g_screen.pix && k.spr >= 0 && k.spr < G.nspr) {
+            double c = fabs(k.coff), bx0 = k.x - c, bx1 = k.x + c + 300 + fabs(k.sw), by1 = k.y + 320;
+            double vx0, vy0, vx1, vy1;
+            /* (wholly off the target: nothing to record) */
+            if (!(view_room_box(8, 0, &vx0, &vy0, &vx1, &vy1) && (bx1 < vx0 || bx0 > vx1 || by1 < vy0 || k.y > vy1)))
+                dr_op_user(lavawaver_paint, &k, (int)sizeof k, bx0, k.y, bx1, by1, DRU_CLIP | (P >= 1.0 ? 0 : DRU_BLEND));
+        } else lavawaver_paint(&k);
     }
-    call_bi(f_set_alpha, 1, 1, 0, 0, 0, 0, 0, 0);
-    if (which == 1) {
-        if (ring == 1) c = call_bi(f_rgb, 3, 100 - gm_trig(0, sn / 3) * 100, 230, 255, 0, 0, 0, 0);
-        else if (ring == 2) c = call_bi(f_rgb, 3, 120 - (gm_trig(0, sn / 3) / 2) * 100, 120 - (gm_trig(0, sn / 3) / 2) * 100, 255, 0, 0, 0, 0);
-        else c = call_bi(f_rgb, 3, 100 - gm_trig(0, sn / 3) * 100, 255, 100 - gm_trig(0, sn / 3) * 100, 0, 0, 0, 0);
-        t = rv_real(c);
-        bvar_set(in, bv_blend, -1, &t);
-    } else {
-        if (ring == 1) c = call_bi(f_rgb, 3, 230, 180, 100 - gm_trig(0, sn / 3) * 100, 0, 0, 0, 0);
-        else if (ring == 2) c = call_bi(f_rgb, 3, 230, 100 - gm_trig(0, sn / 3) * 100, 200, 0, 0, 0, 0);
-        else c = call_bi(f_rgb, 3, 230, 230, 130 - gm_trig(0, sn / 3) * 120, 0, 0, 0, 0);
-        ivar_set(R_->blend2, c);
-    }
+    /* the heat shade, steady */
+    vx = R.view[0].x; vy = R.view[0].y;
+    prim_rect(vx - 10, vy - 10, vx + 330, vy + 250, 0, 0.5, 0);
+    g_draw_alpha = 1;
+    g_draw_color = 0;
+    return 1;
 }
-static int ring_begin(Instance *in, Ring *R_, int has_debug, int has_v, int ring) {
-    RValue *frozen, *flash, *g;
-    RValue t;
-    if (!real_var(in, k_siner, &R_->siner) || !real_var(in, k_frozen, &frozen) || !real_var(in, k_flash, &flash) ||
-        !real_var(in, k_op, &R_->op) || !ivar(in, k_blend2) || !(R_->i = ivar(in, k_i)) || !(R_->a = ivar(in, k_offx)) ||
-        !(R_->b = ivar(in, k_offy)) || !(R_->c = ivar(in, k_offs)) || !(R_->a2 = ivar(in, k_offx2)) ||
-        !(R_->b2 = ivar(in, k_offy2)) || !(R_->c2 = ivar(in, k_offs2))) {
-        g_st_native_vm++;
+
+/* ------------------------------------------------------------ spec 055: obj_true_antiwaver, Draw, Scenery: Reduced
+ * The dark bands along Hotland's lava edges: eight translucent black rectangles an instance.  With Scenery: Reduced
+ * their strengths are steady (the game's change with siner), so a frame's bands are the last frame's. */
+static struct { int init, ok, siner, i; } aw;
+static int native_antiwaver_draw(Instance *self) {
+    RValue *siner, *vi;
+    double x1, x2, vx0, vy0, vx1, vy1;
+    int k;
+    if (!g_lite) return 0;
+    if (!aw.init) {
+        aw.init = 1;
+        aw.siner = key_of("siner"); aw.i = key_of("i");
+        aw.ok = script_is("scr_true_lavawaver", 0x197B8EBFu) && script_is("ossafe_fill_rectangle", 0x35C38ABBu);
+    }
+    if (!aw.ok || aw.i < 0) return 0;
+    if (!real_var(self, aw.siner, &siner) || !(vi = ivar(self, aw.i))) return 0;
+
+    siner->r = siner->r + 1;
+    var_num(vi, 8);
+    x1 = self->x;
+    x2 = self->x + 20 * self->image_xscale;
+    if (num_gt(&x1, &x2)) { double t = x1; x1 = x2; x2 = t; }
+    /* (an instance wholly off the target draws nothing) */
+    if (!g_null_render &&
+        !(view_room_box(8, 2, &vx0, &vy0, &vx1, &vy1) && (x2 < vx0 || x1 > vx1 || self->y + 20 < vy0 || self->y - 19 > vy1))) {
+        for (k = 0; k < 8; k++) {
+            double y1 = (self->y + 16) - 5 * k, y2 = (self->y + 20) - 5 * k;
+            if (num_gt(&y1, &y2)) { double t = y1; y1 = y2; y2 = t; }
+            prim_rect(x1, y1, x2, y2, 0, 0.5 * (8 - k) / 8, 0);
+        }
+    }
+    g_draw_color = 0;
+    g_draw_alpha = 1;
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 053: obj_hotlandrock_bg, Draw, Scenery: Reduced
+ * Hotland's dark shade over the rock: one black rectangle over the room and a band every 40 rows, each darker than the
+ * one above.  With Scenery: Reduced the first is a steady 0.3 (the game's pulses with siner), so the shade of a frame
+ * is the last frame's.  A band wholly off the target draws nothing. */
+static struct { int init, siner, maximum, i; } hr;
+static int native_hotlandrock_draw(Instance *self) {
+    RValue *siner, *vmax, *vi;
+    double maximum, vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0, w10;
+    int n, nend, cull;
+    if (!g_lite) return 0;
+    if (!hr.init) { hr.init = 1; hr.siner = key_of("siner"); hr.maximum = key_of("maximum"); hr.i = key_of("i"); }
+    if (hr.maximum < 0 || hr.i < 0) return 0;
+    if (!real_var(self, hr.siner, &siner) || !(vmax = ivar(self, hr.maximum)) || !(vi = ivar(self, hr.i))) return 0;
+    maximum = (double)R.h / 40;
+    if (!(maximum > -1e6 && maximum < 1e6)) return 0;
+
+    siner->r = siner->r + 1;
+    g_draw_color = 0;
+    var_num(vmax, maximum);
+    w10 = (double)R.w + 10;
+    g_draw_alpha = 0.3;
+    prim_rect(-10, -10, w10, (double)R.h + 10, g_draw_color, g_draw_alpha, 0);
+    nend = loop_end(0, maximum);
+    cull = !g_null_render && view_room_box(8, 2, &vx0, &vy0, &vx1, &vy1);
+    for (n = 0; n < nend; n++) {
+        double y1 = (double)n * 40, y2 = (double)n * 40 + 40;
+        g_draw_alpha = (double)n / maximum;
+        if (cull && (y2 < vy0 || y1 > vy1)) continue;
+        prim_rect(-10, y1, w10, y2, g_draw_color, g_draw_alpha, 0);
+    }
+    var_num(vi, (double)nend);
+    g_draw_alpha = 1;
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 035: obj_base_writer, Draw (every text box's letters)
+ * The event reads the writer's text up to the letter typed last, one code at a time: colours, the face, new lines,
+ * the end of a page - and each letter drawn where the pen is, shaken by two random numbers.
+ * The still text option (-stilltext, and Scenery: Reduced) draws the letters without the shake; the random numbers
+ * are drawn all the same, so the game goes on as before. */
+extern Instance *g_wr_still_inst;               /* bvars.c */
+void vm_still_motion(int on);                   /* vm.c */
+enum { W_VTEXT, W_WRITINGX, W_WRITINGY, W_WRITINGXEND, W_VSPACING, W_MYX, W_MYY, W_STRINGPOS, W_MYCOLOR, W_SHAKE,
+       W_MYFONT, W_HALT, W_HTEXTSCALE, W_VTEXTSCALE, W_SPACING, W_N };
+static struct { int init, ok, k[W_N], ostr, language, typer, faceemotion, facechoice, facechange; } wr;
+/* the still text option applies to a writer in this room */
+static int wr_still_opt(void) { return g_lite || g_text_still == 2 || (g_text_still == 1 && gfx_room_battle()); }
+static inline uint32_t wr_col(double v) { return (uint32_t)(int64_t)v & 0xFFFFFF; }     /* (draw_set_color's) */
+static void wr_global_num(int slot, double d) {
+    RValue t = rv_real(d);
+    rv_assign(&g_globals[slot], &t);
+}
+/* ---- kept letters.  A text that stands still records the same ops every frame.  When a writer's event has run twice
+ * with everything it reads the same (WrKey, the text), the ops of the second run are kept with the event's results;
+ * from then on, while all of it stays the same, they are appended again (dr.c dr_run_put), the generator moved by the
+ * calls the letters would make, and the results set.  Only when the frame is recorded plainly, and the letters land
+ * where later frames would put them too: drawn still, or shaken by at most half a pixel about whole pens at d = 1
+ * (the offsets then round away). */
+void gm_random_skipn(unsigned n);                       /* value.c */
+void gm_random_skip(void);
+typedef struct {
+    Instance *in; const uint8_t *tpix;
+    void (*drawfn)(double, double, const char *, double, double, double, uint32_t, double);
+    double writingx, writingy, vspacing, writingxend, mycolor, myfont, hts, vts, spacing, shake, alpha, d, xo, yo, xs, ys;
+    int id, P, len, papyrus, still, tw, th, ablend, dither, halign, valign, glyph, lrtext, thin, bubble, room;
+} WrKey;
+typedef struct {
+    int valid, saved;               /* a key is here; the run and the results are */
+    uint32_t used;                  /* the frame it was last looked at */
+    WrKey k;
+    unsigned char S[256];
+    DrRun *run;
+    int nletters, halt_set, fe_set, fc_set, font;
+    uint32_t col;
+    double myx, myy, mycolor, halt, fe, fc;
+} WrKeep;
+#define WR_KEEP 4
+static WrKeep wr_keep[WR_KEEP];
+extern int g_lr_text, g_thin_text, g_w200_glyph, g_dither_alpha;
+static WrKeep *wr_keep_find(Instance *in, int make) {
+    WrKeep *old = &wr_keep[0];
+    int i;
+    for (i = 0; i < WR_KEEP; i++) {
+        if (wr_keep[i].valid && wr_keep[i].k.in == in && wr_keep[i].k.id == in->id) return &wr_keep[i];
+        if (!wr_keep[i].valid || (old->valid && wr_keep[i].used < old->used)) old = &wr_keep[i];
+    }
+    if (!make) return NULL;
+    old->valid = old->saved = 0;
+    return old;
+}
+static int native_writer_draw(Instance *self) {
+    static const char *const nm[W_N] = {"vtext", "writingx", "writingy", "writingxend", "vspacing", "myx", "myy", "stringpos",
+        "mycolor", "shake", "myfont", "halt", "htextscale", "vtextscale", "spacing"};
+    static const double d38 = 38, d18 = 18, d8 = 8, d9 = 9;
+    RValue *v[W_N], *os, *lang, *typer;
+    const unsigned char *S;
+    double shake, d, vw, wx, wxe, vsp, spc, hts, vts;
+    int i, n, P, len, still, papyrus, font, keepable, landed = 1, nletters = 0, halt_set = 0, fe_set = 0, fc_set = 0, n0 = 0;
+    int dpow12;
+    double fe = 0, fc = 0;
+    uint32_t u0 = 0;
+    WrKey key;
+    WrKeep *kp = NULL;
+    if (g_wr_still_inst) { g_wr_still_inst = NULL; vm_still_motion(0); }
+    if (!wr.init) {
+        wr.init = 1;
+        wr.ok = script_is("SCR_NEWLINE", 0x0DD49B20u) && script_is("scr_setfont", 0xE4CC76D6u);
+        for (i = 0; i < W_N; i++) if ((wr.k[i] = key_of(nm[i])) < 0) wr.ok = 0;
+        wr.ostr = key_of("originalstring");
+        wr.language = global_slot("language"); wr.typer = global_slot("typer");
+        wr.faceemotion = global_slot("faceemotion"); wr.facechoice = global_slot("facechoice");
+        wr.facechange = global_slot("facechange");
+        if (wr.ostr < 0 || wr.language < 0 || wr.typer < 0 || wr.faceemotion < 0 || wr.facechoice < 0 || wr.facechange < 0) wr.ok = 0;
+    }
+    if (!wr.ok) return 0;
+    /* (the wobbling text without the still option: the VM's whatever the tests below say - found with one look-up) */
+    if (real_var(self, wr.k[W_SHAKE], &v[W_SHAKE]) && cmp3_d(&v[W_SHAKE]->r, &d38) > 0 && !wr_still_opt()) return 0;
+    for (i = 0; i < W_N; i++) if (!real_var(self, wr.k[i], &v[i])) return 0;
+    os = ivar(self, wr.ostr);
+    if (!os || os->type != VT_STR) return 0;
+    lang = &g_globals[wr.language];
+    if (lang->type != VT_STR || strcmp(lang->s->s, "en")) return 0;
+    if (dbl_gt_half(&v[W_VTEXT]->r)) return 0;
+    if (!dbl_get_int(&v[W_STRINGPOS]->r, &P)) return 0;
+    shake = v[W_SHAKE]->r;
+    if (cmp3_d(&shake, &d38) > 0) {
+        /* the wobbling text is the VM's; drawn still, its event reads the writer's motion as 0 (bvars.c) */
+        if (wr_still_opt()) { g_wr_still_inst = self; vm_still_motion(1); }
         return 0;
     }
-    if (has_v && (!(R_->v = ivar(in, k_offv)) || !(R_->v2 = ivar(in, k_offv2)))) return 0;
-    R_->blend2 = ivar(in, k_blend2);
-    if ((cmp3(flash->r, 1) == 0 || cmp3(flash->r, 2) == 0) && (!f_set_alpha || !f_set_color || !f_ellipse || !f_rgb)) return 0;
-    g = &g_globals[s_soul_rescue];
-    if (g->type != VT_REAL) return 0;
-    if (has_debug) {
-        g = &g_globals[s_debug];
-        if (g->type != VT_REAL || cmp3(g->r, 1) == 0) return 0;
-    }
-    /* from here on the event is done here */
-    if (cmp3(frozen->r, 0) == 0) R_->siner->r = R_->siner->r + 1.0;
-    if (cmp3(flash->r, 0) == 0) {
-        t = rv_real(16777215.0);
-        bvar_set(in, bv_blend, -1, &t);
-        ivar_set(R_->blend2, 16777215.0);
-    }
-    if (cmp3(flash->r, 1) == 0) ring_flash(in, R_, ring, 1);
-    if (cmp3(flash->r, 2) == 0) ring_flash(in, R_, ring, 2);
-    /* the builtin variables the loops read (Draw events do not move the instance meanwhile) */
-    bvar_get(in, bv_x, -1, &t); R_->x = t.r;
-    bvar_get(in, bv_y, -1, &t); R_->y = t.r;
-    bvar_get(in, bv_spr, -1, &t); R_->spr = t.r;
-    bvar_get(in, bv_img, -1, &t); R_->img = t.r;
-    return 1;
-}
-static inline double blend_now(Instance *in) { RValue t; bvar_get(in, bv_blend, -1, &t); return t.r; }
-/* The loops' counters and siner are whole numbers: sums and products of them are made as integers
- * and turned into doubles from their bits (int_dbl: without a co-processor every double operation is
- * a library call), and what depends on i alone, like sin((i - 34) / 3) * 45, is computed once per i
- * (the same function of the same doubles: the same results).  Any value that is not such a whole
- * number takes the plain double expression. */
-static inline int whole(double v, int *out) { return bits_get_int(DBL_HI(&v), DBL_LO(&v), out); }
-/* a + b, a * k + b for whole numbers (exact) */
-static inline double sum_d(double a, double b) {
-    int x, y;
-    if (whole(a, &x) && whole(b, &y) && x > -SMALL_INT_MAX / 2 && x < SMALL_INT_MAX / 2 && y > -SMALL_INT_MAX / 2 && y < SMALL_INT_MAX / 2)
-        return int_dbl(x + y);
-    return a + b;
-}
-static inline double lin_d(double i, int k, int b) {       /* i * k + b */
-    int x;
-    if (whole(i, &x) && x > -4096 && x < 4096) return int_dbl(x * k + b);
-    return i * k + b;
-}
-/* offs = sin((siner + i * 4) / 6) * 2; if (offs > 1) offs = (offs - 1) / 3; else offs = 0 */
-static inline double puff(RValue *c, double siner, double i) {
-    double offs = gm_trig(0, sum_d(siner, lin_d(i, 4, 0)) / 6) * 2;
-    ivar_set(c, offs);
-    if (cmp3(offs, 1) > 0) offs = (offs - 1) / 3;
-    else offs = 0;
-    ivar_set(c, offs);
-    return offs;
-}
-/* per-i constants: t[k] = fn(((k + sub) / div)) * mul for k = 0..n-1 */
-typedef struct { int ok; double v[16]; } ITab;
-static inline double itab(ITab *t, int n, double i, int fn, int sub, double div, double mul) {
-    int k;
-    if (!t->ok) {
-        for (k = 0; k < n; k++) t->v[k] = gm_trig(fn, ((double)k - sub) / div) * mul;
-        t->ok = 1;
-    }
-    if (whole(i, &k) && k >= 0 && k < n) return t->v[k];
-    return gm_trig(fn, (i - sub) / div) * mul;
-}
-static ITab t3a, t3b, t2a, t2b, t2c, t1a, t1b;
-/* where the loops over the pieces start.  A piece's variables (offx, offy, offs, ...) depend on its
- * i alone, each piece overwrites the previous one's, and only the drawing reads them in between: on
- * a frame that is not drawn, only the last piece's values are left at the end, so only the last
- * piece is computed (the same values: the same operations on the same doubles; i ends at n as
- * before) */
-static int no_draw;              /* this event's pieces are not drawn: a skipped frame */
-static inline double loop_start(int n) { return no_draw ? int_dbl(n - 1) : 0; }
-
-/* gml_Object_obj_floweypipetest_3_Draw_0: two rings of 16 */
-static int nat_pipe3(Instance *in) {
-    Ring q;
-    double i, offs, blend, sr;
-    if (!ring_begin(in, &q, 1, 0, 3)) return 0;
-    no_draw = g_null_render;
-    blend = blend_now(in);
-    sr = g_globals[s_soul_rescue].r;
-    ivar_set(q.i, loop_start(16));
-    for (i = q.i->r; cmp3(i, 16) < 0; i = q.i->r) {
-        /* offx = x + sin((i - 34) / 3) * 45; offy = (y + cos((i - 34) / 3) * 40) + cos((i + siner) / 6) * 8 */
-        double offx = q.x + itab(&t3a, 16, i, 0, 34, 3, 45);
-        double offy;
-        ivar_set(q.a, offx);
-        offy = (q.y + itab(&t3b, 16, i, 1, 34, 3, 40)) + gm_trig(1, sum_d(i, q.siner->r) / 6) * 8;
-        ivar_set(q.b, offy);
-        offs = puff(q.c, q.siner->r, i);
-        if (no_draw) ;
-        else if (cmp3(sr, 5) < 0) { double s1 = 1 + offs; draw_ext(q.spr, q.img, offx, offy, s1, s1, lin_d(i, 20, 50), blend, 1); }
-        else draw_ext(q.spr, q.img, offx, offy, 1, 1, lin_d(i, 20, 50), 8421504.0, 1);
-        ivar_set(q.i, sum_d(i, 1));
-    }
-    ivar_set(q.i, loop_start(16));
-    for (i = q.i->r; cmp3(i, 16) < 0; i = q.i->r) {
-        double offx2 = (q.x - itab(&t3a, 16, i, 0, 34, 3, 45)) + q.op->r;
-        double offy2;
-        ivar_set(q.a2, offx2);
-        offy2 = (q.y + itab(&t3b, 16, i, 1, 34, 3, 40)) + gm_trig(1, sum_d(i, q.siner->r) / 6) * 8;
-        ivar_set(q.b2, offy2);
-        offs = puff(q.c2, q.siner->r, i);
-        if (no_draw) ;
-        else if (cmp3(sr, 6) < 0) { double s1 = 1 + offs; draw_ext(q.spr, q.img, offx2, offy2, s1, s1, lin_d(i, -20, -50), q.blend2->r, 1); }
-        else draw_ext(q.spr, q.img, offx2, offy2, 1, 1, lin_d(i, -20, -50), 8421504.0, 1);
-        ivar_set(q.i, sum_d(i, 1));
-    }
-    g_st_native++;
-    return 1;
-}
-
-/* gml_Object_obj_floweypipetest_2_Draw_0: two rings of 13 */
-static int nat_pipe2(Instance *in) {
-    Ring q;
-    double i, offs, blend, sr, offv;
+    S = (const unsigned char *)os->s->s;
+    len = os->s->len;
     {
-        RValue *m;
-        if (!real_var(in, k_mf1, &m) || !real_var(in, k_mf2, &m) || !real_var(in, k_mf3, &m)) return 0;
+        unsigned hi = 0;
+        for (i = 0; i < len; i++) hi |= S[i];
+        if (hi & 0x80) return 0;
     }
-    if (!ring_begin(in, &q, 1, 1, 2)) return 0;
-    no_draw = g_null_render;
-    blend = blend_now(in);
-    sr = g_globals[s_soul_rescue].r;
-    ivar_set(q.i, loop_start(13));
-    for (i = q.i->r; cmp3(i, 13) < 0; i = q.i->r) {
-        /* offx = x + sin((i - 49) / 3) * 85; offy = (y + cos((i - 3) / 2.2) * 40) + cos((i + siner) / 6) * 8 */
-        double offx = q.x + itab(&t2a, 13, i, 0, 49, 3, 85);
-        double offy;
-        ivar_set(q.a, offx);
-        offy = (q.y + itab(&t2b, 13, i, 1, 3, 2.2, 40)) + gm_trig(1, sum_d(i, q.siner->r) / 6) * 8;
-        ivar_set(q.b, offy);
-        offs = puff(q.c, q.siner->r, i);
-        offv = lin_d(i, -12, -330);
-        ivar_set(q.v, offv);
-        if (cmp3(i, 5) > 0) { offv = lin_d(i, -20, -310); ivar_set(q.v, offv); }
-        if (cmp3(i, 7) > 0) { offv = lin_d(i, -22, -310); ivar_set(q.v, offv); }
-        /* ys = (1 + offs) - sin(i / 5) * 0.3 */
-        if (no_draw) ;
-        else if (cmp3(sr, 3) < 0) draw_ext(q.spr, q.img, offx, offy, 1 + offs, (1 + offs) - itab(&t2c, 13, i, 0, 0, 5, 0.3), offv, blend, 1);
-        else draw_ext(q.spr, q.img, offx, offy, 1, 1, offv, 8421504.0, 1);
-        ivar_set(q.i, sum_d(i, 1));
+#define SB(k) ((unsigned)((k) - 1) < (unsigned)len ? S[(k) - 1] : 0)
+    /* the codes this handler leaves to the VM, before anything is written */
+    for (n = 1; n <= P; ) {
+        int c = SB(n);
+        if (c == '^' && SB(n + 1) != '0') { n += 2; continue; }
+        if (c == '\\') {
+            int c1 = SB(n + 1);
+            if (c1 == 'C' || c1 == 'M' || c1 == 'T' || c1 == 'z' || c1 == '*' || c1 == '>') return 0;
+            n += c1 == 'E' || c1 == 'F' || c1 == 'S' ? 3 : 2;
+            continue;
+        }
+        if (c == '&') { n++; continue; }
+        if (c == '/') break;
+        if (c == '%') return 0;
+        n += c == '^' ? 2 : 1;
     }
-    ivar_set(q.i, loop_start(13));
-    for (i = q.i->r; cmp3(i, 13) < 0; i = q.i->r) {
-        double offx2 = (q.x - itab(&t2a, 13, i, 0, 49, 3, 85)) + q.op->r;
-        double offy2;
-        ivar_set(q.a2, offx2);
-        offy2 = (q.y + itab(&t2b, 13, i, 1, 3, 2.2, 40)) + gm_trig(1, sum_d(i, q.siner->r) / 6) * 8;
-        ivar_set(q.b2, offy2);
-        offs = puff(q.c2, q.siner->r, i);
-        /* offv2 = i * 12 + magicfactor; i > 5: i * 30 + magicfactor2; i > 7: i * 20 + magicfactor3 */
-        offv = sum_d(lin_d(i, 12, 0), ivar(in, k_mf1)->r);
-        ivar_set(q.v2, offv);
-        if (cmp3(i, 5) > 0) { offv = sum_d(lin_d(i, 30, 0), ivar(in, k_mf2)->r); ivar_set(q.v2, offv); }
-        if (cmp3(i, 7) > 0) { offv = sum_d(lin_d(i, 20, 0), ivar(in, k_mf3)->r); ivar_set(q.v2, offv); }
-        if (no_draw) ;
-        else if (cmp3(sr, 4) < 0) draw_ext(q.spr, q.img, offx2, offy2, -1 - offs, (1 + offs) - itab(&t2c, 13, i, 0, 0, 5, 0.3), offv, q.blend2->r, 1);
-        else draw_ext(q.spr, q.img, offx2, offy2, -1, 1, offv, 8421504.0, 1);
-        ivar_set(q.i, sum_d(i, 1));
-    }
-    g_st_native++;
-    return 1;
-}
 
-/* gml_Object_obj_floweypipetest_Draw_0: two rings of 10 (no debug keys in this one) */
-static int nat_pipe1(Instance *in) {
-    Ring q;
-    double i, offs, blend, sr;
-    if (!ring_begin(in, &q, 0, 0, 1)) return 0;
-    no_draw = g_null_render;
-    blend = blend_now(in);
-    sr = g_globals[s_soul_rescue].r;
-    ivar_set(q.i, loop_start(10));
-    for (i = q.i->r; cmp3(i, 10) < 0; i = q.i->r) {
-        /* offx = (x + sin((i - 45) / 3) * 60) - i * 2; offy = (y + cos((i - 45) / 3) * 50) + cos((i + siner) / 6) * 8 */
-        double offx = (q.x + itab(&t1a, 10, i, 0, 45, 3, 60)) - lin_d(i, 2, 0);
-        double offy;
-        ivar_set(q.a, offx);
-        offy = (q.y + itab(&t1b, 10, i, 1, 45, 3, 50)) + gm_trig(1, sum_d(i, q.siner->r) / 6) * 8;
-        ivar_set(q.b, offy);
-        offs = puff(q.c, q.siner->r, i);
-        if (no_draw) {
-            /* the else branch below also sets offy and offs */
-            if (cmp3(sr, 1) >= 0) {
-                offy = (q.y + itab(&t1b, 10, i, 1, 45, 3, 50)) + gm_trig(1, sum_d(i, q.siner->r) / 6) * 4;
-                ivar_set(q.b, offy);
-                ivar_set(q.c, 0);
+    typer = &g_globals[wr.typer];
+    papyrus = typer->type == VT_REAL && num_eq(&typer->r, &d18);
+    still = wr_still_opt() || !(DBL_HI(&shake) | DBL_LO(&shake));
+    wx = v[W_WRITINGX]->r; wxe = v[W_WRITINGXEND]->r; vsp = v[W_VSPACING]->r; spc = v[W_SPACING]->r;
+    hts = v[W_HTEXTSCALE]->r; vts = v[W_VTEXTSCALE]->r;
+    font = num_eq(&v[W_MYFONT]->r, &d8) ? 8 : num_eq(&v[W_MYFONT]->r, &d9) ? 9 : 0;
+    vw = R.view[g_view_current & 7].w;
+    d = dbl_nonzero(&vw) ? 640.0 / vw : 0;
+    dpow12 = d == 1.0 || d == 2.0;
+    /* kept letters: the same as the frame before? */
+    keepable = NATIVE_OPS && dr_rec == 1 && T.pix == g_screen.pix && !g_null_render && len < 256 &&
+               (still || (shake > 0 && shake <= 1)) &&
+               (g_draw_text == draw_text_plain || (g_draw_text == draw_text_w200 && (g_w200_glyph == 1 || g_w200_glyph == 2)));
+    if (keepable) {
+        memset(&key, 0, sizeof key);
+        key.in = self; key.tpix = T.pix; key.drawfn = g_draw_text;
+        key.writingx = wx; key.writingy = v[W_WRITINGY]->r; key.vspacing = vsp; key.writingxend = wxe;
+        key.mycolor = v[W_MYCOLOR]->r; key.myfont = v[W_MYFONT]->r; key.hts = hts; key.vts = vts; key.spacing = spc;
+        key.shake = shake; key.alpha = g_draw_alpha; key.d = d; key.xo = g_xo; key.yo = g_yo; key.xs = g_xs; key.ys = g_ys;
+        key.id = self->id; key.P = P; key.len = len; key.papyrus = papyrus; key.still = still; key.tw = T.w; key.th = T.h;
+        key.ablend = g_alphablend; key.dither = g_dither_alpha; key.halign = g_halign; key.valign = g_valign;
+        key.glyph = g_w200_glyph; key.lrtext = g_lr_text; key.thin = g_thin_text; key.bubble = g_lr_bubble; key.room = R.index;
+        kp = wr_keep_find(self, 1);
+        if (kp->valid && !memcmp(&kp->k, &key, sizeof key) && !memcmp(kp->S, S, (size_t)len)) {
+            kp->used = g_frame;
+            if (kp->saved && dr_run_put(kp->run)) {
+                gm_random_skipn(2u * (unsigned)kp->nletters);
+                v[W_MYX]->r = kp->myx; v[W_MYY]->r = kp->myy; v[W_MYCOLOR]->r = kp->mycolor;
+                if (kp->halt_set) v[W_HALT]->r = kp->halt;
+                if (kp->fe_set) wr_global_num(wr.faceemotion, kp->fe);
+                if (kp->fc_set) { wr_global_num(wr.facechoice, kp->fc); wr_global_num(wr.facechange, 1); }
+                if (kp->nletters) { g_draw_font = kp->font; g_draw_color = kp->col; }
+                return 1;
             }
-        } else if (cmp3(sr, 1) < 0) { double s1 = 1 + offs; draw_ext(q.spr, q.img, offx, offy, s1, s1, lin_d(i, 20, 30), blend, 1); }
-        else {
-            offy = (q.y + itab(&t1b, 10, i, 1, 45, 3, 50)) + gm_trig(1, sum_d(i, q.siner->r) / 6) * 4;
-            ivar_set(q.b, offy);
-            ivar_set(q.c, 0);
-            draw_ext(q.spr, q.img, offx, offy, 1 + q.c->r, 1 + q.c->r, lin_d(i, 20, 30), 8421504.0, 1);
+            /* the second run with this key: its ops are kept below */
+            dr_pos(&n0, &u0);
+        } else {
+            kp->valid = 1; kp->saved = 0; kp->used = g_frame;
+            memcpy(&kp->k, &key, sizeof key);
+            memcpy(kp->S, S, (size_t)len);
+            kp = NULL;
         }
-        ivar_set(q.i, sum_d(i, 1));
     }
-    ivar_set(q.i, loop_start(10));
-    for (i = q.i->r; cmp3(i, 10) < 0; i = q.i->r) {
-        double offx2 = ((q.x - itab(&t1a, 10, i, 0, 45, 3, 60)) + lin_d(i, 2, 0)) + q.op->r;
-        double offy2;
-        ivar_set(q.a2, offx2);
-        offy2 = (q.y + itab(&t1b, 10, i, 1, 45, 3, 50)) + gm_trig(1, sum_d(i, q.siner->r) / 6) * 8;
-        ivar_set(q.b2, offy2);
-        offs = puff(q.c2, q.siner->r, i);
-        if (no_draw) {
-            /* the else branch below also sets offy2 and offs2 */
-            if (cmp3(sr, 2) >= 0) {
-                offy2 = (q.y + itab(&t1b, 10, i, 1, 45, 3, 50)) + gm_trig(1, sum_d(i, q.siner->r) / 6) * 4;
-                ivar_set(q.b2, offy2);
-                ivar_set(q.c2, 0);
+    v[W_MYX]->r = wx;
+    v[W_MYY]->r = v[W_WRITINGY]->r;
+    for (n = 1; n <= P; ) {
+        int c = SB(n);
+        double lx, ox, oy, r1, r2, X, Y;
+        char ch[2];
+        if (c == '^' && SB(n + 1) != '0') { n += 2; continue; }
+        if (c == '\\') {
+            int c1 = SB(n + 1);
+            switch (c1) {
+            case 'R': v[W_MYCOLOR]->r = 255; break;
+            case 'G': v[W_MYCOLOR]->r = 65280; break;
+            case 'W': v[W_MYCOLOR]->r = 16777215; break;
+            case 'Y': v[W_MYCOLOR]->r = 65535; break;
+            case 'X': v[W_MYCOLOR]->r = 0; break;
+            case 'B': v[W_MYCOLOR]->r = 16711680; break;
+            case 'O': v[W_MYCOLOR]->r = 4235519; break;
+            case 'L': v[W_MYCOLOR]->r = 16629774; break;
+            case 'P': v[W_MYCOLOR]->r = 16711935; break;
+            case 'p': v[W_MYCOLOR]->r = 13941759; break;
+            case 'E': case 'F': {
+                /* real() of the one-character string after it */
+                char b[2], *end;
+                b[0] = (char)SB(n + 2); b[1] = 0;
+                if (c1 == 'E') { fe = strtod(b, &end); fe_set = 1; wr_global_num(wr.faceemotion, fe); }
+                else { fc = strtod(b, &end); fc_set = 1; wr_global_num(wr.facechoice, fc); wr_global_num(wr.facechange, 1); }
+                break;
             }
-        } else if (cmp3(sr, 2) < 0) { double s1 = 1 + offs; draw_ext(q.spr, q.img, offx2, offy2, s1, s1, lin_d(i, -20, 150), q.blend2->r, 1); }
-        else {
-            offy2 = (q.y + itab(&t1b, 10, i, 1, 45, 3, 50)) + gm_trig(1, sum_d(i, q.siner->r) / 6) * 4;
-            ivar_set(q.b2, offy2);
-            ivar_set(q.c2, 0);
-            draw_ext(q.spr, q.img, offx2, offy2, 1 + q.c2->r, 1 + q.c2->r, lin_d(i, -20, 150), 8421504.0, 1);
+            }
+            n += c1 == 'E' || c1 == 'F' || c1 == 'S' ? 3 : 2;
+            continue;
         }
-        ivar_set(q.i, sum_d(i, 1));
-    }
-    g_st_native++;
-    return 1;
-}
-
-/* gml_Object_obj_eyeshot_a_Step_0 (the 73 spinning eye shots of the finale):
- *   image_angle = image_angle + 10; if (size < 1) size = size + 0.1; image_xscale = size; image_yscale = size */
-static int k_size, k_memorymode, k_active, o_eyeshot = -1;
-/* Lite: an eye shot parked off the screen (memorymode 1: active 0, invisible) - its motion, turning and growth change
- * nothing that is read: a file load sets its position, speed, angle and size back from what it saved, a save
- * destroys it (saved_active 0), its collision and outside events do nothing while it is inactive.  So in Lite it is
- * left where it is (the eye shots keep accelerating once parked: ~70 of them in the eye attack, each a speed, a
- * direction's cosine and sine and a move every step) */
-extern int g_flowey_fast, g_flite_exact, g_flite_noapprox;
-/* (an eye shot is made invisible only by its outside event, in memorymode 1, together with active = 0; its save / load
- * events set both back together: so in the fight an invisible eye shot is a parked one.  g_flite_park: the eye shot's
- * object index while Lite leaves parked ones alone (ffast.c), else -1) */
-int g_flite_park = -1;
-static int nat_eyeshot_step(Instance *in) {
-    RValue *sz;
-    if (!in->visible && in->obj == g_flite_park) { g_st_native++; return 1; }
-    sz = ivar_n(in, 2, k_size);
-    if (!sz || sz->type != VT_REAL) { g_st_native_vm++; return 0; }
-    /* image_angle and the scales are plain fields (bvars.c bvar_field): the VM writes them so too */
-    in->image_angle = in->image_angle + 10.0;
-    if (cmp3(sz->r, 1) < 0) ivar_set(sz, sz->r + 0.1);
-    in->image_xscale = sz->r;
-    in->image_yscale = sz->r;
-    g_st_native++;
-    return 1;
-}
-/* gml_Object_obj_eyeshot_a_Other_0 (outside the room; fires every step for the shots kept far off):
- *   if (memorymode == 0) instance_destroy(); if (memorymode == 1) { active = 0; visible = 0 }
- * memorymode 0 goes to the VM (it destroys the instance) */
-static int nat_eyeshot_outside(Instance *in) {
-    RValue *mm = ivar(in, k_memorymode), *ac;
-    if (!mm || mm->type != VT_REAL || cmp3(mm->r, 0) == 0) { g_st_native_vm++; return 0; }
-    if (cmp3(mm->r, 1) == 0) {
-        ac = ivar(in, k_active);
-        if (!ac) { g_st_native_vm++; return 0; }
-        ivar_set(ac, 0);
-        in->visible = 0;                /* bvar_set of visible = 0 */
-    }
-    g_st_native++;
-    return 1;
-}
-
-/* ------------------------------------------------------------ the body's breathing layers
- * Their Draw events set a few variables from sines of siner (state: kept exactly, also on skipped
- * frames) and draw with them (drawn frames only).  The same operations on the same doubles as the
- * VM: x, y, image_xscale, image_index are plain fields (bvars.c bvar_field), sprite_index and
- * image_blend come through bvar_get, merge_color through its builtin. */
-static int k_growth, k_growth2, k_growth3, k_ssx, k_ssx2, k_ssx3, k_ssy, k_msin, k_msin2, k_msin3, k_ysin, k_ysin2,
-           k_ysin3, k_blend3, k_siner2, k_acon, k_desperate, k_xr;
-static int bv_bgalpha, bv_bgx;
-static BuiltinFn f_merge;
-static inline double bv_num(Instance *in, int bv) { RValue t; bvar_get(in, bv, -1, &t); return t.r; }
-
-/* gml_Object_obj_sidestalk_Draw_0:
- *   if (frozen == 0) siner += 1; growth = 1 + cos(siner / 5) * 0.01; ssx = sin(siner / 3) * 2 * image_xscale;
- *   ssy = cos(siner / 3) * 2; if (frozen != 0) image_speed = 1; if (frozen == 0) image_speed = 3;
- *   draw_sprite_ext(sprite_index, image_index, x - ssx, y + ssy, image_xscale, growth, 0, image_blend, 1) */
-static int nat_sidestalk(Instance *in) {
-    RValue *siner, *frozen, *growth, *ssx, *ssy;
-    int fz;
-    if (!real_var(in, k_siner, &siner) || !real_var(in, k_frozen, &frozen) || !(growth = ivar(in, k_growth)) ||
-        !(ssx = ivar(in, k_ssx)) || !(ssy = ivar(in, k_ssy))) { g_st_native_vm++; return 0; }
-    fz = cmp3(frozen->r, 0) == 0;
-    if (fz) siner->r = siner->r + 1.0;
-    ivar_set(growth, 1.0 + gm_trig(1, siner->r / 5.0) * 0.01);
-    ivar_set(ssx, gm_trig(0, siner->r / 3.0) * 2.0 * in->image_xscale);
-    ivar_set(ssy, gm_trig(1, siner->r / 3.0) * 2.0);
-    if (!fz) in->image_speed = 1.0;
-    else in->image_speed = 3.0;
-    if (!g_null_render)
-        draw_ext(bv_num(in, bv_spr), in->image_index, in->x - ssx->r, in->y + ssy->r, in->image_xscale, growth->r, 0,
-                 bv_num(in, bv_blend), 1);
-    g_st_native++;
-    return 1;
-}
-
-/* gml_Object_obj_bgpipe_Draw_0:
- *   if (frozen == 0) siner += 1; msin = sin(siner / 9) * 2; ysin = cos(siner / 8) * 1; growth = sin(siner / 7) * 0.012;
- *   msin2 = sin(siner / 10) * 1.5; ysin2 = cos(siner / 9) * 0.8; growth2 = sin(siner / 8) * 0.01;
- *   msin3 = sin(siner / 11) * 1; ysin3 = cos(siner / 10) * 0.5; growth3 = sin(siner / 9) * 0.005;
- *   blend3 = merge_color(image_blend, 0, 0.4); three draws (the pipes behind, darker) */
-static int nat_bgpipe(Instance *in) {
-    RValue *siner, *frozen, *msin, *ysin, *growth, *msin2, *ysin2, *growth2, *msin3, *ysin3, *growth3, *blend3, a[3], ret;
-    double sn;
-    if (!real_var(in, k_siner, &siner) || !real_var(in, k_frozen, &frozen) || !(msin = ivar(in, k_msin)) ||
-        !(ysin = ivar(in, k_ysin)) || !(growth = ivar(in, k_growth)) || !(msin2 = ivar(in, k_msin2)) ||
-        !(ysin2 = ivar(in, k_ysin2)) || !(growth2 = ivar(in, k_growth2)) || !(msin3 = ivar(in, k_msin3)) ||
-        !(ysin3 = ivar(in, k_ysin3)) || !(growth3 = ivar(in, k_growth3)) || !(blend3 = ivar(in, k_blend3))) {
-        g_st_native_vm++;
-        return 0;
-    }
-    if (cmp3(frozen->r, 0) == 0) siner->r = siner->r + 1.0;
-    sn = siner->r;
-    ivar_set(msin, gm_trig(0, sn / 9.0) * 2.0);
-    ivar_set(ysin, gm_trig(1, sn / 8.0) * 1.0);
-    ivar_set(growth, gm_trig(0, sn / 7.0) * 0.012);
-    ivar_set(msin2, gm_trig(0, sn / 10.0) * 1.5);
-    ivar_set(ysin2, gm_trig(1, sn / 9.0) * 0.8);
-    ivar_set(growth2, gm_trig(0, sn / 8.0) * 0.01);
-    ivar_set(msin3, gm_trig(0, sn / 11.0) * 1.0);
-    ivar_set(ysin3, gm_trig(1, sn / 10.0) * 0.5);
-    ivar_set(growth3, gm_trig(0, sn / 9.0) * 0.005);
-    a[0] = rv_real(bv_num(in, bv_blend)); a[1] = rv_real(0); a[2] = rv_real(0.4);
-    ret = rv_real(0);
-    f_merge(&ret, 3, a);
-    ivar_set(blend3, ret.r);
-    if (!g_null_render) {
-        double spr = bv_num(in, bv_spr), xs = in->image_xscale;
-        draw_ext(spr, in->image_index, in->x + (msin3->r - 60.0) * xs, (in->y + ysin3->r) - 20.0, growth3->r + xs, 1, 0, blend3->r, 1);
-        draw_ext(spr, in->image_index, in->x + (msin2->r - 40.0) * xs, (in->y + ysin2->r) - 10.0, growth2->r + xs, 1, 0, blend3->r, 1);
-        draw_ext(spr, in->image_index, in->x + msin->r * xs, in->y + ysin->r, growth->r + xs, 1, 0, bv_num(in, bv_blend), 1);
-    }
-    g_st_native++;
-    return 1;
-}
-
-/* gml_Object_obj_vines_flowey_Draw_0:
- *   if (frozen == 0) siner += 1; growth = 1 + sin(siner / 6) * 0.05; growth2 = 1 + cos(siner / 6) * 0.05;
- *   growth3 = 1 - sin(siner / 7) * 0.05; ssx = sin(siner / 4) * 2 * image_xscale; ssx2 = sin(siner / 5) * 1 * image_xscale;
- *   ssx3 = cos(siner / 6) * 0.5 * image_xscale; three draws (sprites 2298, 2297, 2296) */
-static int nat_vines(Instance *in) {
-    RValue *siner, *frozen, *growth, *growth2, *growth3, *ssx, *ssx2, *ssx3;
-    double sn, xs;
-    if (!real_var(in, k_siner, &siner) || !real_var(in, k_frozen, &frozen) || !(growth = ivar(in, k_growth)) ||
-        !(growth2 = ivar(in, k_growth2)) || !(growth3 = ivar(in, k_growth3)) || !(ssx = ivar(in, k_ssx)) ||
-        !(ssx2 = ivar(in, k_ssx2)) || !(ssx3 = ivar(in, k_ssx3))) {
-        g_st_native_vm++;
-        return 0;
-    }
-    if (cmp3(frozen->r, 0) == 0) siner->r = siner->r + 1.0;
-    sn = siner->r;
-    xs = in->image_xscale;
-    ivar_set(growth, 1.0 + gm_trig(0, sn / 6.0) * 0.05);
-    ivar_set(growth2, 1.0 + gm_trig(1, sn / 6.0) * 0.05);
-    ivar_set(growth3, 1.0 - gm_trig(0, sn / 7.0) * 0.05);
-    ivar_set(ssx, gm_trig(0, sn / 4.0) * 2.0 * xs);
-    ivar_set(ssx2, gm_trig(0, sn / 5.0) * 1.0 * xs);
-    ivar_set(ssx3, gm_trig(1, sn / 6.0) * 0.5 * xs);
-    if (!g_null_render) {
-        double img = in->image_index, bl = bv_num(in, bv_blend);
-        draw_ext(2298, img, (in->x - ssx3->r) + 20.0, in->y, xs, growth3->r, 0, bl, 1);
-        draw_ext(2297, img, (in->x - ssx2->r) - 20.0, in->y, xs, growth2->r, 0, bl, 1);
-        draw_ext(2296, img, in->x - ssx->r, in->y, xs, growth->r, 0, bl, 1);
-    }
-    g_st_native++;
-    return 1;
-}
-
-/* gml_Object_obj_flowey_bgdraw_Draw_0 (the moving background):
- *   for (i = 0; i < 8; i += 1) { siner2 = siner + i; background_alpha[i] = 0.5 + sin(siner2 / 8) * 0.4;
- *   background_x[i] = background_x[i] + sin(siner2 / 8) * 1 }  siner += 1
- * (the second sine is the first one's argument again: the same value) */
-static int nat_bgdraw(Instance *in) {
-    RValue *siner, *i, *siner2, t;
-    if (!real_var(in, k_siner, &siner) || !(i = ivar(in, k_i)) || !(siner2 = ivar(in, k_siner2))) { g_st_native_vm++; return 0; }
-    ivar_set(i, 0);
-    while (cmp3(i->r, 8) < 0) {
-        double sv;
-        int k = dbl_trunc(&i->r);
-        ivar_set(siner2, siner->r + i->r);
-        sv = gm_trig(0, siner2->r / 8.0);
-        t = rv_real(0.5 + sv * 0.4);
-        bvar_set(in, bv_bgalpha, k, &t);
-        bvar_get(in, bv_bgx, k, &t);
-        t = rv_real(t.r + sv * 1.0);
-        bvar_set(in, bv_bgx, k, &t);
-        ivar_set(i, i->r + 1.0);
-    }
-    siner->r = siner->r + 1.0;
-    g_st_native++;
-    return 1;
-}
-
-/* gml_Object_obj_floweyarm_Draw_0 while the arm rests (acon == 0; reaching and firing go to the VM):
- *   if (desperate == 0 && acon == 0) { if (frozen == 0) siner += 0.8; growth = 1 + cos(siner / 6) * 0.03;
- *       ssx = sin(siner / 3) * 4 * image_xscale; ssy = cos(siner / 3) * 4; draw (x - ssx, y + ssy) }
- *   if (desperate == 1 && acon == 0) { if (frozen == 0) siner += 1.2; growth = ...; ssx = sin(siner / 3) * 5 * image_xscale;
- *       ssy = cos(siner / 3) * 8; draw (x - ssx, y + ssy + 2) }
- *   xr = -image_xscale  (then the acon == 2 and acon == 1 parts, not taken) */
-static int nat_arm(Instance *in) {
-    RValue *siner, *frozen, *acon, *desp, *growth, *ssx, *ssy, *xr;
-    int d;
-    if (!real_var(in, k_siner, &siner) || !real_var(in, k_frozen, &frozen) || !real_var(in, k_acon, &acon) ||
-        !real_var(in, k_desperate, &desp) || !(growth = ivar(in, k_growth)) || !(ssx = ivar(in, k_ssx)) ||
-        !(ssy = ivar(in, k_ssy)) || !(xr = ivar(in, k_xr))) {
-        g_st_native_vm++;
-        return 0;
-    }
-    if (cmp3(acon->r, 0) != 0) return 0;            /* reaching out: the VM */
-    for (d = 0; d < 2; d++) {
-        if (cmp3(desp->r, d) != 0) continue;
-        if (cmp3(frozen->r, 0) == 0) siner->r = siner->r + (d ? 1.2 : 0.8);
-        if (g_null_render && g_flite_park >= 0) continue;   /* (Lite: growth, ssx, ssy only for its own picture) */
-        ivar_set(growth, 1.0 + gm_trig(1, siner->r / 6.0) * 0.03);
-        ivar_set(ssx, gm_trig(0, siner->r / 3.0) * (d ? 5.0 : 4.0) * in->image_xscale);
-        ivar_set(ssy, gm_trig(1, siner->r / 3.0) * (d ? 8.0 : 4.0));
-        if (!g_null_render)
-            draw_ext(bv_num(in, bv_spr), in->image_index, in->x - ssx->r, d ? (in->y + ssy->r) + 2.0 : in->y + ssy->r,
-                     in->image_xscale, growth->r, 0, bv_num(in, bv_blend), 1);
-    }
-    ivar_set(xr, -in->image_xscale);
-    g_st_native++;
-    return 1;
-}
-
-/* ------------------------------------------------------------ the eyes on a skipped frame
- * Long Draw events of the two eyes: a state machine (con), a few variables, two dozen draws.  On
- * a skipped frame in their usual state (con 0, debug keys off) only the variables change: done
- * here; everything else (drawn frames, the other states) goes to the VM. */
-static int k_con, k_md, k_rot, k_rotx, k_roty;
-double gm_random(double n);
-static int debug_on(void) { RValue *g = &g_globals[s_debug]; return g->type != VT_REAL || cmp3(g->r, 1) == 0; }
-
-/* gml_Object_obj_floweyx_lefteye_Draw_0:
- *   if (con == 0) { if (frozen == 0) { siner += 1; if (desperate == 1) siner += 0.1 }
- *                   else if (frozen != 4) x = (xstart + random(6)) - random(6) }
- *   (debug keys; con 1, 3, 4, 5, 6, 10: none in con 0)
- *   rot = sin(siner / 3) * 4; rotx = sin(siner / 4) * 3; roty = cos(siner / 4) * 3
- *   draws - the one for md == 0, desperate == 1 and frozen neither 0 nor 4 takes random(2), then random(3)
- *   (arguments are evaluated last first) - op = 250 between them */
-/* Lite, the eyes charging (con 3 or 10: siner2 += 1.2; md = 1; gr, grgr, grgrgr = colours from nine sines - only for
- * the eye's own picture, and a toggle of them when it fires): on a frame that is not drawn the colours are left out
- * (the eye is drawn again only when the body is: its Draw works them out then); with md 1 its draws take no random
- * numbers; rot, rotx, roty: as in Lite's con 0.  flip: the flipping eye's (desperate == 1 && frozen == 0: siner += 0.5,
- * op 126), else the left eye's (op 250) */
-static int k_siner2 = -1;
-static int eye_charging(Instance *in, int flip) {
-    RValue *con, *s2, *md, *op, *frozen, *siner, *desp;
-    int c3, c10;
-    if (g_flite_park < 0 || debug_on()) return 0;
-    if (!real_var(in, k_con, &con) || !real_var(in, k_siner2, &s2) || !(md = ivar(in, k_md)) || !(op = ivar(in, k_op)))
-        return 0;
-    c3 = cmp3(con->r, 3) == 0;
-    c10 = cmp3(con->r, 10) == 0;
-    if (!c3 && !c10) return 0;
-    if (flip && (!real_var(in, k_frozen, &frozen) || !real_var(in, k_siner, &siner) || !real_var(in, k_desperate, &desp)))
-        return 0;
-    ivar_set(s2, s2->r + 1.2);
-    ivar_set(md, 1.0);
-    if (flip && cmp3(desp->r, 1) == 0 && cmp3(frozen->r, 0) == 0) siner->r = siner->r + 0.5;
-    ivar_set(op, flip ? 126.0 : 250.0);
-    g_st_native++;
-    return 1;
-}
-static int nat_lefteye_null(Instance *in) {
-    RValue *con, *frozen, *siner, *desp, *md, *rot, *rotx, *roty, *op;
-    if (!g_null_render) return 0;
-    if (!real_var(in, k_con, &con) || !real_var(in, k_frozen, &frozen) || !real_var(in, k_siner, &siner) ||
-        !real_var(in, k_desperate, &desp) || !real_var(in, k_md, &md) || !(rot = ivar(in, k_rot)) ||
-        !(rotx = ivar(in, k_rotx)) || !(roty = ivar(in, k_roty)) || !(op = ivar(in, k_op)) || debug_on())
-        return 0;
-    if (cmp3(con->r, 0) != 0) return eye_charging(in, 0);
-    if (cmp3(frozen->r, 0) == 0) {
-        siner->r = siner->r + 1.0;
-        if (cmp3(desp->r, 1) == 0) siner->r = siner->r + 0.1;
-    } else if (cmp3(frozen->r, 4) != 0) {
-        double a = in->xstart + gm_random(6);
-        in->x = a - gm_random(6);
-    }
-    /* (Lite: rot, rotx, roty only place the eye's own picture, and its Draw works them out again when it draws - left
-     * out on the frames that are not drawn) */
-    if (g_flite_park < 0) {
-        ivar_set(rot, gm_trig(0, siner->r / 3.0) * 4.0);
-        ivar_set(rotx, gm_trig(0, siner->r / 4.0) * 3.0);
-        ivar_set(roty, gm_trig(1, siner->r / 4.0) * 3.0);
-    }
-    if (cmp3(md->r, 0) == 0 && cmp3(desp->r, 1) == 0 && cmp3(frozen->r, 0) != 0 && cmp3(frozen->r, 4) != 0) {
-        gm_random(2);
-        gm_random(3);
-    }
-    ivar_set(op, 250.0);
-    g_st_native++;
-    return 1;
-}
-
-/* gml_Object_obj_floweyx_flipeye_Draw_0:
- *   if (con == 0) { if (frozen == 0) siner += 1; else if (frozen != 4) y = (ystart + random(4)) - random(4) }
- *   (con 1, debug keys, con 3, 4, 5, 6, 10: none in con 0)
- *   if (desperate == 1 && frozen == 0) siner += 0.5
- *   draws (no random numbers), op = 126 between them */
-static int nat_flipeye_null(Instance *in) {
-    RValue *con, *frozen, *siner, *desp, *op;
-    if (!g_null_render) return 0;
-    if (!real_var(in, k_con, &con) || !real_var(in, k_frozen, &frozen) || !real_var(in, k_siner, &siner) ||
-        !real_var(in, k_desperate, &desp) || !(op = ivar(in, k_op)) || debug_on())
-        return 0;
-    if (cmp3(con->r, 0) != 0) return eye_charging(in, 1);
-    if (cmp3(frozen->r, 0) == 0) siner->r = siner->r + 1.0;
-    else if (cmp3(frozen->r, 4) != 0) {
-        double a = in->ystart + gm_random(4);
-        in->y = a - gm_random(4);
-    }
-    if (cmp3(desp->r, 1) == 0 && cmp3(frozen->r, 0) == 0) siner->r = siner->r + 0.5;
-    ivar_set(op, 126.0);
-    g_st_native++;
-    return 1;
-}
-
-/* gml_Object_obj_floweyx_tv_Draw_0 on a skipped frame in its usual mode (tvmode 0, no noise burst, no shudder):
- *   draw the static: four random numbers (its position and size jitter)
- *   anim += animspeed; if (anim > animchoice + 1) animspeed = -animspeed; if (anim < animchoice - 1) animspeed = -animspeed
- *   animtimer += 1; if (animtimer > 100) { the noise: five random numbers; animchoice = round(random(100));
- *       anim = animchoice; if (animtimer > 106) animtimer = 0 }
- *   draw the frame (no random numbers); siner += 1
- * (each random() draws one number from the generator whatever its argument; a skipped frame throws them away) */
-static int k_tvmode, k_anim, k_animspeed, k_animchoice, k_animtimer, k_overnoiser, k_shudder;
-static BuiltinFn f_round;
-/* Lite: on a drawn frame too, with the draws of the byte code (1.08):
- *   draw_sprite_ext(2310, anim, (x + 20) + r4, (y + 50) + r3, (size + 0.9) + r2, (size + r1) + 0.4, 0, 16777215, 1)
- *     (r1 .. r4 drawn in that order: the arguments are pushed last first: r1 = random(0.1), r2 = random(0.1),
- *     r3 = random(4), r4 = random(4))
- *   the noise (animtimer > 100): draw_sprite_ext(2309, random(3), (x + 20) + r4, (y + 50) + r3, (size + 0.8) + r2,
- *     (size + r1) + 0.4, 0, 16777215, 1) with r1 .. r4 drawn before the frame's random(3)
- *   draw_sprite(sprite_index, image_index, x, y + sin(siner / 3) * 1) */
-extern int g_flowey_fast, g_flite_exact;
-static BuiltinFn f_dspr;
-static int nat_tv_null(Instance *in) {
-    RValue *tvm, *anim, *asp, *ach, *atm, *siner, *ovn, *shu, *sz = NULL, a[1], ret;
-    double r1, r2, r3, r4;
-    int draw = !g_null_render;
-    if (draw && (g_flowey_fast < 2 || g_flite_exact || !f_dse || !f_dspr)) return 0;
-    if (!real_var(in, k_tvmode, &tvm) || !real_var(in, k_anim, &anim) || !real_var(in, k_animspeed, &asp) ||
-        !real_var(in, k_animchoice, &ach) || !real_var(in, k_animtimer, &atm) || !real_var(in, k_siner, &siner) ||
-        !real_var(in, k_overnoiser, &ovn) || !real_var(in, k_shudder, &shu) || !f_round)
-        return 0;
-    if (draw && !real_var(in, k_size, &sz)) return 0;
-    if (cmp3(tvm->r, 0) != 0 || cmp3(ovn->r, 0) > 0 || cmp3(shu->r, 0) > 0) return 0;
-    r1 = gm_random(0.1); r2 = gm_random(0.1); r3 = gm_random(4); r4 = gm_random(4);
-    if (draw) draw_ext(2310.0, anim->r, (in->x + 20.0) + r4, (in->y + 50.0) + r3, (sz->r + 0.9) + r2, (sz->r + r1) + 0.4, 0.0, 16777215.0, 1.0);
-    ivar_set(anim, anim->r + asp->r);
-    if (cmp3(anim->r, ach->r + 1.0) > 0) ivar_set(asp, -asp->r);
-    if (cmp3(anim->r, ach->r - 1.0) < 0) ivar_set(asp, -asp->r);
-    ivar_set(atm, atm->r + 1.0);
-    if (cmp3(atm->r, 100) > 0) {
-        double fr;
-        r1 = gm_random(0.1); r2 = gm_random(0.1); r3 = gm_random(4); r4 = gm_random(4); fr = gm_random(3);
-        if (draw) draw_ext(2309.0, fr, (in->x + 20.0) + r4, (in->y + 50.0) + r3, (sz->r + 0.8) + r2, (sz->r + r1) + 0.4, 0.0, 16777215.0, 1.0);
-        a[0] = rv_real(gm_random(100));
-        ret = rv_real(0);
-        f_round(&ret, 1, a);
-        ivar_set(ach, ret.r);
-        ivar_set(anim, ach->r);
-        if (cmp3(atm->r, 106) > 0) ivar_set(atm, 0);
-    }
-    if (draw) {
-        RValue av[4], rr;
-        av[0] = rv_real((double)in->sprite_index); av[1] = rv_real(in->image_index); av[2] = rv_real(in->x);
-        av[3] = rv_real(in->y + gm_trig(0, siner->r / 3.0) * 1.0);
-        rr = rv_real(0);
-        f_dspr(&rr, 4, av);
-    }
-    ivar_set(siner, siner->r + 1.0);
-    g_st_native++;
-    return 1;
-}
-
-/* gml_Object_obj_floweyx_mouth_Draw_0 on a skipped frame (con not 3, 5 or 7; debug keys off):
- *   onoff += 1; if (onoff > 3) onoff = 0; draw_set_color(0); (the black fills behind the mouth: nothing)
- *   if (con == 4) cntr += 1 (and a draw); if (frozen == 0) { siner += 1; if (desperate == 1) siner += 0.4; anim += 0.25 }
- *   op = 60; mode 0: rotbonus -= 5 (else 0), xbonus -= 2 (else 0), ybonus: 0;
- *   mode 1: ybonus -= 2 (above -4), xbonus += 2 (below 6), rotbonus += 5 (below 15);
- *   mode 2: ybonus -= 4 (above -8), xbonus += 2 (below 6), rotbonus += 8 (below 24); (the draws)
- *   laugh 1: siner = 0; laughtimer += 1; its pose (rotbonus, xbonus, ybonus) for laughtimer 1..7; 6 -> 1 */
-static int k_onoff, k_cntr, k_mode, k_rotbonus, k_xbonus, k_ybonus, k_laugh, k_laughtimer;
-static int nat_mouth_null(Instance *in) {
-    RValue *onoff, *con, *frozen, *siner, *desp, *anim, *op, *mode, *rb, *xb, *yb, *laugh, *lt, *cntr = NULL;
-    if (!g_null_render) return 0;
-    if (!real_var(in, k_onoff, &onoff) || !real_var(in, k_con, &con) || !real_var(in, k_frozen, &frozen) ||
-        !real_var(in, k_siner, &siner) || !real_var(in, k_desperate, &desp) || !real_var(in, k_anim, &anim) ||
-        !(op = ivar(in, k_op)) || !real_var(in, k_mode, &mode) || !real_var(in, k_rotbonus, &rb) ||
-        !real_var(in, k_xbonus, &xb) || !real_var(in, k_ybonus, &yb) || !real_var(in, k_laugh, &laugh) ||
-        !real_var(in, k_laughtimer, &lt) || debug_on() || !f_set_color ||
-        cmp3(con->r, 3) == 0 || cmp3(con->r, 5) == 0 || cmp3(con->r, 7) == 0)
-        return 0;
-    if (cmp3(con->r, 4) == 0 && !real_var(in, k_cntr, &cntr)) return 0;
-    ivar_set(onoff, onoff->r + 1.0);
-    if (cmp3(onoff->r, 3) > 0) ivar_set(onoff, 0);
-    call_bi(f_set_color, 1, 0, 0, 0, 0, 0, 0, 0);
-    if (cntr) ivar_set(cntr, cntr->r + 1.0);
-    if (cmp3(frozen->r, 0) == 0) {
-        siner->r = siner->r + 1.0;
-        if (cmp3(desp->r, 1) == 0) siner->r = siner->r + 0.4;
-        ivar_set(anim, anim->r + 0.25);
-    }
-    ivar_set(op, 60.0);
-    if (cmp3(mode->r, 0) == 0) {
-        if (cmp3(rb->r, 0) > 0) ivar_set(rb, rb->r - 5.0); else ivar_set(rb, 0);
-        if (cmp3(xb->r, 0) > 0) ivar_set(xb, xb->r - 2.0); else ivar_set(xb, 0);
-        if (cmp3(yb->r, 0) < 0) ivar_set(yb, yb->r + 2.0); else ivar_set(yb, 0);
-        ivar_set(yb, 0);
-    }
-    if (cmp3(mode->r, 1) == 0) {
-        if (cmp3(yb->r, -4) > 0) ivar_set(yb, yb->r - 2.0);
-        if (cmp3(xb->r, 6) < 0) ivar_set(xb, xb->r + 2.0);
-        if (cmp3(rb->r, 15) < 0) ivar_set(rb, rb->r + 5.0);
-    }
-    if (cmp3(mode->r, 2) == 0) {
-        if (cmp3(yb->r, -8) > 0) ivar_set(yb, yb->r - 4.0);
-        if (cmp3(xb->r, 6) < 0) ivar_set(xb, xb->r + 2.0);
-        if (cmp3(rb->r, 24) < 0) ivar_set(rb, rb->r + 8.0);
-    }
-    if (cmp3(laugh->r, 1) == 0) {
-        static const double pose[7][3] = {{-3, -1, 0}, {6, 2, -1}, {18, 4, -3}, {20, 6, -4}, {12, 4, -3}, {6, 2, -2}, {0, 0, 0}};
-        int t;
-        ivar_set(siner, 0);
-        ivar_set(lt, lt->r + 1.0);
-        for (t = 0; t < 7; t++)
-            if (cmp3(lt->r, t + 1) == 0) { ivar_set(rb, pose[t][0]); ivar_set(xb, pose[t][1]); ivar_set(yb, pose[t][2]); }
-        if (cmp3(lt->r, 6) == 0) ivar_set(lt, 1.0);
-    }
-    g_st_native++;
-    return 1;
-}
-
-/* gml_Object_obj_floweydmgwriter_Draw_0 (the damage number and HP bar) on a skipped frame:
- *   thisnum = dmg; if (thisnum >= 0) { place = 0; numadd = 10; while (thisnum >= numadd) { place += 1; numadd *= 10 } }
- *   else { thisnum = 0; place = 0 }; thisnum2 = thisnum; for (i = place; i >= 0; i -= 1) {
- *       numnum[i] = floor(thisnum2 / power(10, i)); thisnum2 = thisnum2 - numnum[i] * power(10, i) }
- *   draw_set_color(0), (bar), draw_set_color(4210752), (bar), draw_set_color(65280), (bar if apparenthp > 0)
- *   for (i = place; i >= 0; i -= 1) { draw_set_color(255); (digit) }
- *   if (y > ystart) { y = ystart; vspeed = 0; gravity = 0 }
- * (the bars are a script that sorts its corners into locals and fills: nothing on a skipped frame) */
-static int k_dmg, k_thisnum, k_place, k_numadd, k_thisnum2, k_numnum, bv_vspeed;
-static BuiltinFn f_floor, f_power;
-void vm_popa_v(Instance *in, int key, int idx, RValue *v);
-static int nat_dmgwriter_null(Instance *in) {
-    RValue *dmg, *tn, *place, *nadd, *tn2, *iv, a[2], ret, t;
-    if (!g_null_render || !f_floor || !f_power || !f_set_color || bv_vspeed < 0) return 0;
-    if (!real_var(in, k_dmg, &dmg) || !(tn = ivar(in, k_thisnum)) || !(place = ivar(in, k_place)) ||
-        !(nadd = ivar(in, k_numadd)) || !(tn2 = ivar(in, k_thisnum2)) || !(iv = ivar(in, k_i)))
-        return 0;
-    ivar_set(tn, dmg->r);
-    if (cmp3(tn->r, 0) >= 0) {
-        ivar_set(place, 0);
-        ivar_set(nadd, 10);
-        while (cmp3(tn->r, nadd->r) >= 0) {
-            ivar_set(place, place->r + 1.0);
-            ivar_set(nadd, nadd->r * 10.0);
+        if (c == '&') { v[W_MYX]->r = wx; v[W_MYY]->r = v[W_MYY]->r + vsp; n++; continue; }
+        if (c == '/') {
+            int c1 = SB(n + 1);
+            v[W_HALT]->r = 1;
+            if (c1 == '%') v[W_HALT]->r = 2;
+            else if (c1 == '^' && SB(n + 2) != '0') v[W_HALT]->r = 4;
+            else if (c1 == '*') v[W_HALT]->r = 6;
+            halt_set = 1;
+            break;
         }
+        /* a letter (the writer's myx and myy are the pen while it is drawn: gfx.c lr_bubble_letter reads them) */
+        if (num_gt(&v[W_MYX]->r, &wxe)) { v[W_MYX]->r = wx; v[W_MYY]->r = v[W_MYY]->r + vsp; }
+        lx = v[W_MYX]->r;
+        if (papyrus) {
+            if (c == 'l' || c == 'i' || c == 'I' || c == '!' || c == '.' || c == '?') lx = lx + 2;
+            else if (c == 'S' || c == 'D' || c == 'A' || c == '\'') lx = lx + 1;
+            v[W_MYX]->r = lx;
+        }
+        g_draw_font = dbl_trunc(&v[W_MYFONT]->r);
+        g_draw_color = wr_col(v[W_MYCOLOR]->r);
+        if (still) {
+            /* drawn still: the two numbers are not looked at - the generator moves as the two calls move it; a pen of
+             * whole numbers at d = 1 or 2 is on the display's grid already (round(v * d) / d is v) */
+            int t1, t2;
+            gm_random_skip();
+            gm_random_skip();
+            if (dpow12 && dbl_get_int(&lx, &t1) && dbl_get_int(&v[W_MYY]->r, &t2)) { X = lx; Y = v[W_MYY]->r; }
+            else if (dbl_nonzero(&d)) { X = floor((lx + 0.0) * d + 0.5) / d; Y = floor((v[W_MYY]->r + 0.0) * d + 0.5) / d; }
+            else X = Y = 0;
+        } else {
+            r1 = gm_random(shake);
+            r2 = gm_random(shake);
+            ox = 0 + (r1 - shake / 2); oy = 0 + (r2 - shake / 2);
+            if (dbl_nonzero(&d)) { X = floor((lx + ox) * d + 0.5) / d; Y = floor((v[W_MYY]->r + oy) * d + 0.5) / d; }
+            else X = Y = 0;
+        }
+        ch[0] = (char)c; ch[1] = 0;
+        draw_text_raw(X, Y, ch, hts, vts, 0, g_draw_color, g_draw_alpha);
+        nletters++;
+        if (kp && !still) {
+            /* shaken: on its pen, a whole number, where any other offsets would put it too? */
+            int t1, t2;
+            if (!(X == lx && Y == v[W_MYY]->r && dbl_get_int(&lx, &t1) && dbl_get_int(&v[W_MYY]->r, &t2) &&
+                  t1 > -(1 << 20) && t1 < (1 << 20) && t2 > -(1 << 20) && t2 < (1 << 20)))
+                landed = 0;
+        }
+        lx = lx + spc;
+        if (font == 8) {
+            if (c == 'w' || c == 'm') lx = lx + 2;
+            else if (c == 'i' || c == 'l') lx = lx - 2;
+            else if (c == 's' || c == 'j') lx = lx - 1;
+        } else if (font == 9) {
+            switch (c) {
+            case 'D': case 'M': case 'C': case 'A': case 'H': case 'B': case 'G': lx = lx + 1; break;
+            case 'Q': lx = lx + 3; break;
+            case 'L': case 'K': case 'T': case 'F': case 'J': lx = lx - 1; break;
+            case '.': case '!': case '?': lx = lx - 3; break;
+            case 'O': case 'W': lx = lx + 2; break;
+            case 'I': case '\'': lx = lx - 6; break;
+            case 'P': case 'R': lx = lx - 2; break;
+            }
+        }
+        v[W_MYX]->r = lx;
+        n += c == '^' ? 2 : 1;
+    }
+#undef SB
+    if (kp && dr_rec == 1 && landed && (still || d == 1.0)) {
+        kp->run = dr_run_save(kp->run, n0, u0);
+        kp->saved = 1;
+        kp->nletters = nletters; kp->halt_set = halt_set; kp->fe_set = fe_set; kp->fc_set = fc_set;
+        kp->fe = fe; kp->fc = fc;
+        kp->myx = v[W_MYX]->r; kp->myy = v[W_MYY]->r; kp->mycolor = v[W_MYCOLOR]->r; kp->halt = v[W_HALT]->r;
+        kp->font = g_draw_font; kp->col = g_draw_color;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 071: the speech-bubble layout's text (gfx.c lr_bubble_letter)
+ * gfx.c lays out a writer's letters a line at a time when it knows the writer's whole text: every letter with the pen
+ * the writer's Draw event will draw it at (WrText, gfx.h).  writer_text walks the text as that event does, to its
+ * end; two answers are kept with what they were made from, and an answer has a new serial exactly when it is made
+ * anew (gfx.c lays a text out again when the serial changes). */
+int writer_pen(Instance *in, double *x, double *y) {
+    static int kx = -2, ky;
+    RValue *mx, *my;
+    if (kx == -2) { kx = key_of("myx"); ky = key_of("myy"); }
+    if (!real_var(in, kx, &mx) || !real_var(in, ky, &my)) return 0;
+    *x = mx->r;
+    *y = my->r;
+    return 1;
+}
+typedef struct {
+    int have, null, id, len, papyrus;
+    unsigned long used;                 /* 0: never */
+    double in[7];                       /* writingxend, vspacing, writingx, writingy, spacing, myfont, shake */
+    unsigned char S[256];
+    WrText t;
+} WtKept;
+static WtKept wt_kept[2];
+static unsigned long wt_clock;
+static unsigned wt_serial;
+static struct { int have, id, len; uint32_t frame; const GMStr *str; const WrText *ans; } wt_last;
+const WrText *writer_text(Instance *in) {
+    static const double d18 = 18, d43 = 43, d8 = 8, d9 = 9;
+    static int init, o_bw, lang, typer, kv[8], kos;
+    static const char *const nm[8] = {"vtext", "writingxend", "vspacing", "writingx", "writingy", "spacing", "myfont", "shake"};
+    RValue *v[8], *os, *tv;
+    const unsigned char *S;
+    double inp[7], wxe, vsp, wx, spc, x, y;
+    int i, n, len, papyrus, line, font;
+    WtKept *k;
+    WrText *t;
+    if (!init) {
+        init = 1;
+        o_bw = find_object("obj_base_writer");
+        lang = global_slot("language"); typer = global_slot("typer");
+        for (i = 0; i < 8; i++) kv[i] = key_of(nm[i]);
+        kos = key_of("originalstring");
+    }
+    if (lang < 0 || typer < 0 || o_bw < 0 || !obj_is_a(in->obj, o_bw)) return NULL;
+    for (i = 0; i < 8; i++) if (!real_var(in, kv[i], &v[i])) return NULL;
+    os = kos >= 0 ? ivar(in, kos) : NULL;
+    if (!os || os->type != VT_STR) return NULL;
+    if (dbl_gt_half(&v[0]->r)) return NULL;
+    if (g_globals[lang].type != VT_STR || strcmp(g_globals[lang].s->s, "en")) return NULL;
+    len = os->s->len;
+    if (len >= 256) return NULL;
+    /* the same writer, frame and string as the call just before: its answer */
+    if (wt_last.have && wt_last.id == in->id && wt_last.frame == g_frame && wt_last.str == os->s && wt_last.len == len)
+        return wt_last.ans;
+    S = (const unsigned char *)os->s->s;
+    tv = &g_globals[typer];
+    papyrus = tv->type == VT_REAL && num_eq(&tv->r, &d18);
+    for (i = 0; i < 7; i++) inp[i] = v[i + 1]->r;
+    wt_last.have = 1; wt_last.id = in->id; wt_last.frame = g_frame; wt_last.str = os->s; wt_last.len = len;
+    for (i = 0; i < 2; i++) {
+        k = &wt_kept[i];
+        if (k->have && k->id == in->id && k->len == len && k->papyrus == papyrus && !memcmp(k->in, inp, sizeof inp) &&
+            !memcmp(k->S, S, (size_t)len)) {
+            k->used = ++wt_clock;
+            return wt_last.ans = k->null ? NULL : &k->t;
+        }
+    }
+    /* a new answer in place of the one used longer ago (the first while neither has been used) */
+    k = wt_kept[1].used < wt_kept[0].used ? &wt_kept[1] : &wt_kept[0];
+    k->have = 1; k->id = in->id; k->len = len; k->papyrus = papyrus;
+    memcpy(k->in, inp, sizeof inp);
+    memcpy(k->S, S, (size_t)len);
+    k->used = ++wt_clock;
+    k->null = 1;
+    wt_last.ans = NULL;
+    if (++wt_serial == 0) wt_serial = 1;
+    t = &k->t;
+    t->serial = wt_serial;
+    t->id = in->id;
+    t->n = 0;
+    t->nlines = 1;
+    wxe = inp[0]; vsp = inp[1]; wx = inp[2]; spc = inp[4];
+    t->spc = spc;
+    t->xoff = num_eq(&inp[6], &d43) ? 10 : 0;
+    font = num_eq(&inp[5], &d8) ? 8 : num_eq(&inp[5], &d9) ? 9 : 0;
+    for (i = 0; i < len; i++) if (S[i] & 0x80) return NULL;
+#define SB(q) ((unsigned)((q) - 1) < (unsigned)len ? S[(q) - 1] : 0)
+#define NEWLINE() do { x = wx; y = y + vsp; line++; } while (0)
+    x = wx; y = inp[3]; line = 0;
+    for (n = 1;;) {
+        int c, skip = 0;
+        if (SB(n) == '&') { NEWLINE(); n++; }
+        if (SB(n) == '^') { if (SB(n + 1) == '0') skip = 1; else n += 2; }
+        if (SB(n) == '\\') {
+            int c1 = SB(n + 1);
+            if (c1 == 'C' || c1 == 'M' || c1 == 'T' || c1 == 'z' || c1 == '*' || c1 == '>') return NULL;
+            n += c1 == 'E' || c1 == 'F' ? 3 : 2;
+        }
+        c = SB(n);
+        if (c == '/' || n > len) break;
+        if (c == '%') return NULL;
+        if (num_gt(&x, &wxe)) NEWLINE();
+        if (papyrus) {
+            if (c == 'l' || c == 'i' || c == 'I' || c == '!' || c == '.' || c == '?') x = x + 2;
+            else if (c == 'S' || c == 'D' || c == 'A' || c == '\'') x = x + 1;
+        }
+        if (t->n >= WT_MAX || line >= 255) return NULL;
+        t->ch[t->n] = (unsigned char)c;
+        t->line[t->n] = (unsigned char)line;
+        t->x[t->n] = x;
+        t->y[t->n] = y;
+        t->n++;
+        x = x + spc;
+        if (font == 8) {
+            if (c == 'w' || c == 'm') x = x + 2;
+            else if (c == 'i' || c == 'l') x = x - 2;
+            else if (c == 's' || c == 'j') x = x - 1;
+        } else if (font == 9) {
+            switch (c) {
+            case 'D': case 'M': case 'C': case 'A': case 'H': case 'B': case 'G': x = x + 1; break;
+            case 'Q': x = x + 3; break;
+            case 'L': case 'K': case 'T': case 'F': case 'J': x = x - 1; break;
+            case '.': case '!': case '?': x = x - 3; break;
+            case 'O': case 'W': x = x + 2; break;
+            case 'I': case '\'': x = x - 6; break;
+            case 'P': case 'R': x = x - 2; break;
+            }
+        }
+        n += 1 + skip;
+    }
+#undef SB
+#undef NEWLINE
+    t->nlines = line + 1;
+    k->null = 0;
+    return wt_last.ans = t;
+}
+
+/* ------------------------------------------------------------ spec 038: obj_waterfall_waterfall, Draw (Waterfall's falls)
+ * A fall is a grid of 20 x 20 animated pieces: a top row, middle rows and a bottom row, each with its left, middle and
+ * right piece.  All pieces show the same frame, which moves on every fifth step: while the frame is recorded the whole
+ * fall is one op (dr.c dr_op_user), drawn again only when its frame changes or something crosses it; where the places
+ * are whole pixels a row's equal pieces are one row of sprite copies (gfx.c blit_srow).  Scenery: Reduced: the water
+ * moves on once a second. */
+typedef struct { double x, y, sub, alpha; int W, H; } FallKey;
+static struct { int init, siner, i, j, l, r, t, b; } wf;
+/* one run of a fall's pieces: n copies of sprite spr from column c0 on (right: the right piece's place) in row row
+ * (last: the last row's place) */
+static void fall_run(const FallKey *k, int fast, int ix, int iy, int spr, int c0, int n, int right, int row, int last) {
+    const Sprite *sp;
+    double x, y;
+    int c;
+    if (n <= 0 || spr >= G.nspr) return;
+    sp = &G.spr[spr];
+    if (fast && sp->nframes > 0) {
+        int gid = sp->frames[(int)k->sub % sp->nframes];
+        int cx = right ? ix + k->W * 20 - 20 : ix, cy = last ? iy + k->H * 20 - 20 : iy + row * 20;
+        if (gid >= 0 && blit_srow(spr, gid, cx, 20, right ? 0 : c0, right ? 1 : c0 + n, cy, 256)) return;
+    }
+    y = last ? (k->y + (double)k->H * 20) - 20 : k->y + (double)row * 20;
+    for (c = c0; c < c0 + n; c++) {
+        x = right ? (k->x + (double)k->W * 20) - 20 : k->x + (double)c * 20;
+        if (gc_on) {
+            /* (drawn again within a rectangle: a piece that cannot reach it is left out) */
+            double tx = (x - sp->ox) * g_xs + g_xo, ty = (y - sp->oy) * g_ys + g_yo;
+            if (tx > gc_x1 + 2 || tx + sp->w * g_xs < gc_x0 - 2 || ty > gc_y1 + 2 || ty + sp->h * g_ys < gc_y0 - 2) continue;
+        }
+        draw_sprite_ext(spr, k->sub, x, y, 1, 1, 0, 0xFFFFFF, k->alpha);
+    }
+}
+static void waterfall_paint(const void *key) {
+    const FallKey *k = (const FallKey *)key;
+    int W = k->W, H = k->H, fast, ix = 0, iy = 0, ixo = 0, iyo = 0, r;
+    if (g_null_render) return;
+    /* whole pixels at view scale 1, opaque, a frame that is a whole number: rows of copies */
+    fast = DBL_HI(&g_xs) == 0x3FF00000u && !DBL_LO(&g_xs) && DBL_HI(&g_ys) == 0x3FF00000u && !DBL_LO(&g_ys) &&
+           dbl_get_int(&g_xo, &ixo) && dbl_get_int(&g_yo, &iyo) && dbl_get_int(&k->x, &ix) && dbl_get_int(&k->y, &iy) &&
+           ix > -100000 && ix < 100000 && iy > -100000 && iy < 100000 && DBL_HI(&k->alpha) == 0x3FF00000u && !DBL_LO(&k->alpha) &&
+           k->sub >= 0 && k->sub < 1048576.0 && k->sub == floor(k->sub);
+#ifdef UT_NATIVE_PLAIN
+    fast = 0;
+#endif
+    ix += ixo; iy += iyo;
+    if (W == 1) fall_run(k, fast, ix, iy, 1034, 0, 1, 0, 0, 0);
+    else {
+        fall_run(k, fast, ix, iy, 1033, 0, 1, 0, 0, 0);
+        fall_run(k, fast, ix, iy, 1032, 1, W - 1, 0, 0, 0);
+        fall_run(k, fast, ix, iy, 1035, 0, 1, 1, 0, 0);
+    }
+    if (H > 1 && W == 1)
+        for (r = 1; r <= H; r++) fall_run(k, fast, ix, iy, 1030, 0, 1, 0, r, 0);
+    if (H > 1 && W > 1)
+        for (r = 1; r <= H; r++) {
+            if (r < H) {
+                fall_run(k, fast, ix, iy, 1029, 0, 1, 0, r, 0);
+                fall_run(k, fast, ix, iy, 1030, 1, W - 1, 0, r, 0);
+                fall_run(k, fast, ix, iy, 1031, 0, 1, 1, r, 0);
+            } else {
+                fall_run(k, fast, ix, iy, 1026, 0, 1, 0, r, 1);
+                fall_run(k, fast, ix, iy, 1027, 1, W - 1, 0, r, 1);
+                fall_run(k, fast, ix, iy, 1028, 0, 1, 1, r, 1);
+            }
+        }
+}
+static int native_waterfall_draw(Instance *self) {
+    RValue *siner, *vi, *vj;
+    double sub;
+    int W, H;
+    if (!wf.init) {
+        int q;
+        wf.init = 1;
+        wf.siner = key_of("siner"); wf.i = key_of("i"); wf.j = key_of("j");
+        /* how far a piece reaches from its place (the sprites are 20 x 20 with their origin at 0, 0) */
+        for (q = 1026; q <= 1035 && q < G.nspr; q++) {
+            const Sprite *sp = &G.spr[q];
+            if (sp->ox > wf.l) wf.l = sp->ox;
+            if (sp->w - sp->ox > wf.r) wf.r = sp->w - sp->ox;
+            if (sp->oy > wf.t) wf.t = sp->oy;
+            if (sp->h - sp->oy > wf.b) wf.b = sp->h - sp->oy;
+        }
+    }
+    if (!real_var(self, wf.siner, &siner) || !real_var(self, wf.i, &vi) || !real_var(self, wf.j, &vj)) return 0;
+    if (!dbl_get_int(&self->image_xscale, &W) || !dbl_get_int(&self->image_yscale, &H) || W < 1 || W > 64 || H < 1 || H > 64)
+        return 0;
+
+    siner->r = siner->r + 1;
+    sub = siner->r / 5;
+    if (g_lite && !(sub < 0)) sub = floor(siner->r / 30) * 6;       /* the water moves on once a second */
+    if (!g_null_render) {
+        FallKey k;
+        memset(&k, 0, sizeof k);
+        /* (draw_sprite: a subimage below 0 is the instance's image_index) */
+        if ((DBL_HI(&sub) >> 31) && dbl_nonzero(&sub) && sub == sub) sub = self->image_index;
+        /* every piece shows frame floor(sub) of its sprite */
+        k.sub = sub >= 0 && sub < 1048576.0 ? floor(sub) : sub;
+        k.x = self->x; k.y = self->y; k.alpha = g_draw_alpha; k.W = W; k.H = H;
+        if (NATIVE_OPS && dr_rec && T.pix == g_screen.pix && lite_alpha_plain()) {
+            double bx0 = k.x - wf.l, bx1 = k.x + 20.0 * W + wf.r, by0 = k.y - wf.t, by1 = k.y + 20.0 * H + wf.b;
+            double vx0, vy0, vx1, vy1;
+            /* (wholly off the target: nothing to record) */
+            if (!(view_room_box(8, 0, &vx0, &vy0, &vx1, &vy1) && (bx1 < vx0 || bx0 > vx1 || by1 < vy0 || by0 > vy1)))
+                dr_op_user(waterfall_paint, &k, (int)sizeof k, bx0, by0, bx1, by1, DRU_CLIP | (k.alpha >= 1.0 ? 0 : DRU_BLEND));
+        } else waterfall_paint(&k);
+    }
+    if (W > 1 && H == 1) vi->r = W;
+    else if (W == 1 && H > 1) vi->r = H + 1;
+    else if (W > 1 && H > 1) { vi->r = W + 1; vj->r = H + 1; }
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 024: obj_6glove_boss, Step (the Flowey fight's rings of gloves)
+ * A ring boss turns its gloves round itself every step: two sines for the ring, a sine and a cosine a glove. */
+static struct { int init, angspeed, radius, siner, i, maxnum, glove, gloveang, ourang, slower, spec; } gb;
+/* *p a whole number from INST_ID_BASE to below 2e9 (p >= INST_ID_BASE && p < 2e9 && p == floor(p)), read from its bits:
+ * *out = it.  (The double way is two comparisons, a floor and a third comparison, and the (int) later: library calls of
+ * the no-FPU program, for each glove of each ring every step) */
+static inline int dbl_inst_id(const double *p, int *out) {
+    uint32_t hi = DBL_HI(p), lo = DBL_LO(p), mh, v;
+    int e = (int)(hi >> 20) - 1023;            /* (the sign bit makes it negative: rejected) */
+    if (e < 16 || e > 30) return 0;            /* below 65536 (< INST_ID_BASE), 2^31 or more, NaN, inf, negative */
+    mh = (hi & 0xFFFFFu) | 0x100000u;
+    if (e <= 20) {
+        if (lo || (mh & ((1u << (20 - e)) - 1))) return 0;
+        v = mh >> (20 - e);
     } else {
-        ivar_set(tn, 0);
-        ivar_set(place, 0);
+        if (lo & ((1u << (52 - e)) - 1)) return 0;
+        v = (mh << (e - 20)) | (lo >> (52 - e));
     }
-    ivar_set(tn2, tn->r);
-    ivar_set(iv, place->r);
-    while (cmp3(iv->r, 0) >= 0) {
-        double p, q, d;
-        int idx = dbl_trunc(&iv->r);
-        a[0] = rv_real(10); a[1] = rv_real(iv->r); ret = rv_real(0);
-        f_power(&ret, 2, a);
-        p = ret.r;                                        /* (power has no side effects: the second call is this value) */
-        q = (DBL_LO(&p) | (DBL_HI(&p) << 1)) ? tn2->r / p : 0.0;      /* DIV: a divisor of +-0 gives 0 */
-        a[0] = rv_real(q); ret = rv_real(0);
-        f_floor(&ret, 1, a);
-        d = ret.r;
-        vm_popa_v(in, k_numnum, idx, &ret);              /* numnum[i] = ...; read back below: the same real */
-        ivar_set(tn2, tn2->r - d * p);
-        ivar_set(iv, iv->r - 1.0);
-    }
-    call_bi(f_set_color, 1, 0, 0, 0, 0, 0, 0, 0);
-    call_bi(f_set_color, 1, 4210752, 0, 0, 0, 0, 0, 0);
-    call_bi(f_set_color, 1, 65280, 0, 0, 0, 0, 0, 0);
-    ivar_set(iv, place->r);
-    while (cmp3(iv->r, 0) >= 0) {
-        call_bi(f_set_color, 1, 255, 0, 0, 0, 0, 0, 0);
-        ivar_set(iv, iv->r - 1.0);
-    }
-    if (cmp3(in->y, in->ystart) > 0) {
-        in->y = in->ystart;
-        t = rv_real(0);
-        bvar_set(in, bv_vspeed, -1, &t);
-        in->gravity = 0.0;
-    }
-    g_st_native++;
+    if (v < INST_ID_BASE || v >= 2000000000u) return 0;
+    *out = (int)v;
     return 1;
 }
-
-/* ------------------------------------------------------------ the frying pan (soul 5)
- * gml_Object_obj_6pan_fire_Step_0 (its ~40 flames): if (vspeed > 0) depth = -13; visible = 1;
- *   if (y > room_height) instance_destroy()  - the last one goes to the VM (the whole event there) */
-static int nat_6panfire_step(Instance *in) {
-    if (cmp3(in->y, (double)R.h) > 0) { g_st_native_vm++; return 0; }
-    if (cmp3(in->vspeed, 0) > 0) in->depth = -13.0;      /* (depth, vspeed: plain fields, as POPB / PUSHB) */
-    in->visible = 1;                                     /* bvar_set of visible = 1 */
-    g_st_native++;
-    return 1;
-}
-/* obj_6knife Step (the knife soul's segment: 42 knives, every one moved each step after the act's place and angle; the
- * byte code was ~11 ms of a 386DX-40's step there - rig 2026-12-03):
- *   if (type == 0 || type == 2) {
- *       if (instance_exists(obj_6knife_act)) { x = relx + obj_6knife_act.x; y = rely + obj_6knife_act.y;
- *                                              image_angle = obj_6knife_act.image_angle + inita; }
- *       if (y > room_height + 60) { y -= sprite_width * 6; rely -= sprite_width * 6; }
- *       if (y < -60) { y += sprite_width * 6; rely += sprite_width * 6; }
- *       if (x > room_width + 60) { x -= sprite_width * 7; relx -= sprite_width * 7; }
- *       if (x < -60) { x += sprite_width * 7; relx += sprite_width * 7; }
- *       if (type == 2) (the shake: random numbers - left to the VM) }
- *   if (type == 1) (homing on the heart: the VM)
- * Here type 0 with relx, rely, inita reals and a sprite (sprite_width as the builtin: its width times image_xscale). */
-static int k_relx, k_rely, k_inita, k_ktype, o_knife_act = -1;
-/* (6.24: the compares that are clearly false - a knife on the screen - as one 387 compare each, not cmp3's subtraction,
- * store and reload: ~0.6 ms of a 386DX-40's step with 41 knives; type 0 read off its bits) */
-static inline int near0_bits(const double *v) {
-    uint32_t hi, lo, m;
-    memcpy(&lo, v, 4);
-    memcpy(&hi, (const char *)v + 4, 4);
-    m = hi & 0x7FFFFFFFu;                                 /* |v| < 0.00001 (3EE4F8B5 88E368F1): cmp3(v, 0) == 0 */
-    return m < 0x3EE4F8B5u || (m == 0x3EE4F8B5u && lo < 0x88E368F1u);
-}
-static int nat_6knife_step(Instance *in) {
-    RValue *type, *relx, *rely, *inita;
-    Instance *act;
-    double rh = (double)R.h, rw = (double)R.w;
-#define KSW (G.spr[in->sprite_index].w * in->image_xscale)
-    if (o_knife_act < 0 || !real_var(in, k_ktype, &type) || !near0_bits(&type->r)) { g_st_native_vm++; return 0; }
-    if (!real_var(in, k_relx, &relx) || !real_var(in, k_rely, &rely) || !real_var(in, k_inita, &inita) ||
-        in->sprite_index < 0 || in->sprite_index >= G.nspr) { g_st_native_vm++; return 0; }
-    if ((act = inst_resolve_first(o_knife_act)) != NULL) {
-        in->x = relx->r + act->x;
-        in->y = rely->r + act->y;
-        in->image_angle = act->image_angle + inita->r;
+/* The 386 picture level (g_flowey_fast 3; not with -liteexact or -litenoapprox): spec 024's "Plain and Lite fight" way
+ * of turning the gloves - steps 1 to 4 with cheaper numbers.  The game state the tests compare (frame, room, random
+ * numbers, globals, instance count) stays the exact game's; the gloves sit within 2^-15 pixel of their exact place.
+ * The sines of siner / 6 and siner / 12 from tables by whole siner 0..1023 (the same values); the first existing glove's
+ * sine and cosine from a table of 2048 steps a turn, linear between steps; every other glove's the first's turned by
+ * its angle's difference d (whose sine and cosine are kept per k mod 32 while d stays within 1e-7 degree); with the
+ * radius and the boss's place within +-16000, the other gloves' places in fixed point. */
+extern int g_flite_noapprox, g_flowey_fast, g_flite_exact;
+static double gl_s6[1024], gl_s12[1024], gl_tab[2049];
+static int gl_init;
+static struct { int ok; double d, cd, sd; int64_t icd, isd; } gl_kd[32];
+static inline int64_t gl_round(double v) { return (int64_t)floor(v + 0.5); }
+static void gloves_cheap(Instance *self, RValue *radius, RValue *siner, RValue *angspeed, RValue *ourang, RValue *ga,
+                         const int *ids, int n) {
+    double as, A0 = 0, c0 = 1, s0 = 0;
+    int k, si, first = 1, fixok = 0;
+    int64_t rc = 0, rs = 0, bx = 0, by = 0;
+    if (!gl_init) {
+        gl_init = 1;
+        for (k = 0; k < 1024; k++) { gl_s6[k] = gm_trig(0, (double)k / 6); gl_s12[k] = gm_trig(0, (double)k / 12); }
+        for (k = 0; k <= 2048; k++) gl_tab[k] = sin(k * 2 * M_PI / 2048);
     }
-    /* (y < rh + 59: cmp3(y, rh + 60) is -1; y > -59: cmp3(y, -60) is 1; the same for x) */
-    if (!(in->y < rh + 59.0) && cmp3(in->y, rh + 60) > 0) { double sw = KSW; in->y = in->y - sw * 6; rely->r = rely->r - sw * 6; }
-    if (!(in->y > -59.0) && cmp3(in->y, -60) < 0) { double sw = KSW; in->y = in->y + sw * 6; rely->r = rely->r + sw * 6; }
-    if (!(in->x < rw + 59.0) && cmp3(in->x, rw + 60) > 0) { double sw = KSW; in->x = in->x - sw * 7; relx->r = relx->r - sw * 7; }
-    if (!(in->x > -59.0) && cmp3(in->x, -60) < 0) { double sw = KSW; in->x = in->x + sw * 7; relx->r = relx->r + sw * 7; }
-#undef KSW
-    g_st_native++;
-    return 1;
-}
-/* gml_Object_obj_6book_wordbullet_Draw_0 (the book soul's flying words; its byte code, a word, ~0.4 ms of a 386DX-40's
- * skipped frame - six or so words), the byte code's order kept:
- *   counter += 1; scr_setfont(2) (language not "ja": draw_set_font(2)); width = string_width(word);
- *   factor = 100 / width; draw_set_color(image_blend); draw_text_transformed(x, y, word, factor, 4.2, 0);
- *   if (hspeed > 0 && x > 405) instance_destroy(); if (hspeed < 0 && x < 120) instance_destroy();
- *   if (type == 2) { shake += 0.2; x += random(shake) - random(shake); y += random(shake) - random(shake) }
- * (instance_destroy as from the byte code: its Destroy event now, the event goes on.)  counter, width, factor, type,
- * shake reals and word a string (width and factor are made by the first draw: the VM's), else the VM. */
-static int k_wcounter = -2, k_wword, k_wwidth, k_wfactor, k_wtype, k_wshake;
-static int s_language;                       /* (defined below, with the master's Draw) */
-static int key_of(const char *name);
-static BuiltinFn f_setfont, f_idestroy;
-static int nat_wordbullet_draw(Instance *in) {
-    RValue *cnt, *word, *width, *factor, *type, *shake, *lang, ret, t, bl;
-    double w;
-    if (k_wcounter == -2) {
-        k_wcounter = key_of("counter"); k_wword = key_of("word"); k_wwidth = key_of("width"); k_wfactor = key_of("factor");
-        k_wtype = key_of("type"); k_wshake = key_of("shake");
-    }
-    if (s_language < 0 || !f_setfont || !f_set_color || !f_idestroy || bv_blend < 0) return 0;
-    if (!real_var(in, k_wcounter, &cnt) || !(word = ivar(in, k_wword)) || word->type != VT_STR || !word->s ||
-        !real_var(in, k_wwidth, &width) || !real_var(in, k_wfactor, &factor) || !real_var(in, k_wtype, &type) ||
-        !real_var(in, k_wshake, &shake))
-        return 0;
-    lang = &g_globals[s_language];
-    if (lang->type != VT_STR || !lang->s || (lang->s->len == 2 && lang->s->s[0] == 'j' && lang->s->s[1] == 'a')) return 0;
-    cnt->r = cnt->r + 1.0;
-    call_bi(f_setfont, 1, 2.0, 0, 0, 0, 0, 0, 0);
-    w = text_width(word->s->s);
-    width->r = w;
-    factor->r = 100.0 / width->r;
-    bvar_get(in, bv_blend, -1, &bl);
-    call_bi(f_set_color, 1, bl.r, 0, 0, 0, 0, 0, 0);
-    if (!g_null_render) draw_text_raw(in->x, in->y, word->s->s, factor->r, 4.2, 0, g_draw_color, g_draw_alpha);
-    if (cmp3(in->hspeed, 0) > 0 && cmp3(in->x, 405) > 0) { ret = rv_real(0); f_idestroy(&ret, 0, &t); }
-    if (cmp3(in->hspeed, 0) < 0 && cmp3(in->x, 120) < 0) { ret = rv_real(0); f_idestroy(&ret, 0, &t); }
-    if (cmp3(type->r, 2) == 0) {
-        double r1, r2;
-        shake->r = shake->r + 0.2;
-        r1 = gm_random(shake->r);
-        r2 = gm_random(shake->r);
-        in->x = in->x + (r1 - r2);
-        r1 = gm_random(shake->r);
-        r2 = gm_random(shake->r);
-        in->y = in->y + (r1 - r2);
-    }
-    g_st_native++;
-    return 1;
-}
-/* gml_Object_obj_6book_master_Draw_0 (the book soul's two scrolling columns of pages) with con 0:
- *   i = 0; while (i < 6) { draw_sprite_ext(spr_6book (2329), image_index, 100, -170 + 170 * i + booky, 2, 2, 0, c_white, 1);
- *                          draw_sprite_ext(2329, image_index, 540, 170 * i + booky2, -2, -2, 0, c_white, 1); i += 1 }
- *   booky += 4; booky2 -= 4; if (booky > 170) booky -= 170; if (booky2 < -170) booky2 += 170;
- *   (con 0: none of its sequences)  obj_vsflowey_heart kept in x 245 .. 382, y >= 138 (its first instance read; here
- *   already within: else the VM, decided before anything is written).  i, booky, booky2, con reals, else the VM. */
-static int k_booky = -2, k_booky2, k_bcon, o_bheart = -2;
-static int nat_book_master_draw(Instance *in) {
-    RValue *iv, *by, *by2, *con;
-    Instance *h;
-    int k;
-    /* (find_object once: it is a search by name through ~1700 objects - ~4 ms of a 386's frame, rig 2026-12-03) */
-    if (k_booky == -2) { k_booky = key_of("booky"); k_booky2 = key_of("booky2"); k_bcon = key_of("con"); o_bheart = find_object("obj_vsflowey_heart"); }
-    if (!f_dse || !(iv = ivar(in, k_i)) || iv->type != VT_REAL || !real_var(in, k_booky, &by) ||
-        !real_var(in, k_booky2, &by2) || !real_var(in, k_bcon, &con) || cmp3(con->r, 0) != 0)
-        return 0;
-    if (o_bheart != 1587 || !(h = inst_resolve_first(1587)) ||
-        cmp3(h->x, 245) < 0 || cmp3(h->x, 382) > 0 || cmp3(h->y, 138) < 0)
-        return 0;
-    if (!g_null_render)
-        for (k = 0; k < 6; k++) {
-            draw_ext(2329, in->image_index, 100, (-170.0 + 170.0 * k) + by->r, 2, 2, 0, 16777215, 1);
-            draw_ext(2329, in->image_index, 540, 170.0 * k + by2->r, -2, -2, 0, 16777215, 1);
-        }
-    iv->r = 6.0;
-    by->r = by->r + 4.0;
-    by2->r = by2->r - 4.0;
-    if (cmp3(by->r, 170) > 0) by->r = by->r - 170.0;
-    if (cmp3(by2->r, -170) < 0) by2->r = by2->r + 170.0;
-    g_st_native++;
-    return 1;
-}
-/* obj_6shoe_musicnote Step (the shoe soul's ~30 notes): siner++; x += sin(siner / 3); y += cos(siner / 3).  The two
- * library calls of one argument (a new one every step: the memo finds none) from one reduction, fd_sincos - the same
- * bits; ~270 us a note on a 386DX-40 with the byte code (rig 2026-12-03).  siner a real, else the VM. */
-static int nat_musicnote_step(Instance *in) {
-    RValue *siner;
-    double a, sn, cs;
-    if (!real_var(in, k_siner, &siner)) { g_st_native_vm++; return 0; }
-    siner->r = siner->r + 1.0;
-    a = siner->r / 3.0;
-    fd_sincos(a, &sn, &cs);
-    in->x = in->x + sn;
-    in->y = in->y + cs;
-    g_st_native++;
-    return 1;
-}
-/* obj_mouthball_s Step (the trail of the flytrap attack's mouth balls: 30 of them, 5 behind each ball; their byte code was
- * the largest part of that attack's step on a 386DX-40 once its pictures were cheap - rig 2026-12-03), the byte code's
- * order kept:
- *   if (nowsize < size) nowsize += 0.1;  if (nowsize > size) nowsize = size;
- *   image_xscale = nowsize + sin(siner / 6) * 0.1;  image_yscale = (the same);
- *   if (dont == 0) { xprev4 = xprev3; yprev4 = yprev3; xprev3 = xprev2; yprev3 = yprev2; xprev2 = xprevious;
- *                    yprev2 = yprevious; x = parent.xprev4; y = parent.yprev4; }
- *   if (dont == 1) instance_destroy();          (that step: the VM)
- *   siner += 1;
- * Here every named value a real, dont 0 or another value than 1, parent a whole number naming an instance (inst_by_id,
- * as the VM's resolve_target) whose xprev4 and yprev4 are reals. */
-static int k_nowsize, k_dont, k_xp2, k_xp3, k_xp4, k_yp2, k_yp3, k_yp4, k_mbparent;
-static int nat_mouthball_s_step(Instance *in) {
-    RValue *nowsize, *size, *siner, *dont, *xp2, *xp3, *xp4, *yp2, *yp3, *yp4, *par, *pxp4 = NULL, *pyp4 = NULL;
-    Instance *p = NULL;
-    double sc;
-    int dz;
-    if (!real_var(in, k_nowsize, &nowsize) || !real_var(in, k_size, &size) || !real_var(in, k_siner, &siner) ||
-        !real_var(in, k_dont, &dont) || cmp3(dont->r, 1) == 0) { g_st_native_vm++; return 0; }
-    dz = cmp3(dont->r, 0) == 0;
-    if (dz) {
-        int pid;
-        if (!real_var(in, k_xp2, &xp2) || !real_var(in, k_xp3, &xp3) || !real_var(in, k_xp4, &xp4) || !real_var(in, k_yp2, &yp2) ||
-            !real_var(in, k_yp3, &yp3) || !real_var(in, k_yp4, &yp4) || !real_var(in, k_mbparent, &par) ||
-            !(par->r >= -2147483647.0 && par->r <= 2147483647.0) || (double)(pid = (int)par->r) != par->r ||
-            pid < INST_ID_BASE || !(p = inst_by_id(pid)) || !real_var(p, k_xp4, &pxp4) || !real_var(p, k_yp4, &pyp4))
-            { g_st_native_vm++; return 0; }
-    }
-    if (cmp3(nowsize->r, size->r) < 0) nowsize->r = nowsize->r + 0.1;
-    if (cmp3(nowsize->r, size->r) > 0) nowsize->r = size->r;
-    sc = nowsize->r + gm_trig(0, siner->r / 6) * 0.1;
-    in->image_xscale = sc;
-    in->image_yscale = nowsize->r + gm_trig(0, siner->r / 6) * 0.1;
-    if (dz) {
-        double px = pxp4->r, py = pyp4->r;      /* (read before this instance's own writes: p may be this one) */
-        xp4->r = xp3->r; yp4->r = yp3->r;
-        xp3->r = xp2->r; yp3->r = yp2->r;
-        xp2->r = in->xprevious; yp2->r = in->yprevious;
-        in->x = p == in ? xp4->r : px;
-        in->y = p == in ? yp4->r : py;
+    if (dbl_get_int(&siner->r, &si) && si >= 0 && si < 1024) {
+        as = 1.1 + gl_s6[si] * 0.5;
+        var_num(angspeed, as);
+        radius->r = radius->r + gl_s12[si] * 3;
+    } else {
+        as = 1.1 + gm_trig(0, siner->r / 6) * 0.5;
+        var_num(angspeed, as);
+        radius->r = radius->r + gm_trig(0, siner->r / 12) * 3;
     }
     siner->r = siner->r + 1;
-    g_st_native++;
-    return 1;
-}
-/* gml_Object_obj_6pan_Draw_0 (the three pans) on a skipped frame, away from the moment it throws its flames:
- *   siner += 1; draw_set_color(0); xox = lengthdir_x(220, rot + 180); yoy = lengthdir_y(220, rot + 180); (triangle)
- *   if (ss == 1) { x += sin(siner / 3) * 5; y += cos(siner / 2) * 2 }; (the pan); counter += 1;
- *   57 < counter < 60: rot += 2; (60 < counter < 62: the flames - the VM); 63 <= counter < 67: rot -= 3;
- *   63 <= counter < 72: ss = 0; 70 < counter < 72: rot += 6;
- *   counter >= 72: image_index = 0; rot += 5; if (rot > 3) { ss = 1; rot = 0; counter = 50; if (num == 12) counter = -20 } */
-static int k_xox, k_yoy, k_ss, k_counter, k_num;
-static BuiltinFn f_ldx, f_ldy;
-static int nat_6pan_null(Instance *in) {
-    RValue *siner, *xox, *yoy, *ss, *rot, *counter, *num, a[2], ret;
-    double c;
-    if (!g_null_render || !f_ldx || !f_ldy || !f_set_color) return 0;
-    if (!real_var(in, k_siner, &siner) || !(xox = ivar(in, k_xox)) || !(yoy = ivar(in, k_yoy)) || !real_var(in, k_ss, &ss) ||
-        !real_var(in, k_rot, &rot) || !real_var(in, k_counter, &counter) || !real_var(in, k_num, &num))
-        return 0;
-    c = counter->r + 1.0;
-    if (cmp3(c, 60) > 0 && cmp3(c, 62) < 0) return 0;       /* the flames: the VM */
-    siner->r = siner->r + 1.0;
-    call_bi(f_set_color, 1, 0, 0, 0, 0, 0, 0, 0);
-    a[0] = rv_real(220); a[1] = rv_real(rot->r + 180.0); ret = rv_real(0);
-    f_ldx(&ret, 2, a);
-    ivar_set(xox, ret.r);
-    a[0] = rv_real(220); a[1] = rv_real(rot->r + 180.0); ret = rv_real(0);
-    f_ldy(&ret, 2, a);
-    ivar_set(yoy, ret.r);
-    if (cmp3(ss->r, 1) == 0) {
-        in->x = in->x + gm_trig(0, siner->r / 3.0) * 5.0;
-        in->y = in->y + gm_trig(1, siner->r / 2.0) * 2.0;
+    for (k = 0; k < n; k++) {
+        Instance *g = inst_by_id(ids[k]);
+        double A;
+        if (!g) continue;
+        ga[k].r = ga[k].r + as;
+        A = ga[k].r + ourang->r;
+        if (first) {
+            /* the first glove: the table, linear between its steps (outside +-1e9 steps: the library) */
+            double t = A * 2048 / 360;
+            first = 0;
+            A0 = A;
+            if (t > -1e9 && t < 1e9) {
+                double f = floor(t), u = t - f;
+                int nn = (int)((int64_t)f % 2048), m;
+                if (nn < 0) nn += 2048;
+                m = (nn + 512) & 2047;
+                s0 = gl_tab[nn] + (gl_tab[nn + 1] - gl_tab[nn]) * u;
+                c0 = gl_tab[m] + (gl_tab[m + 1] - gl_tab[m]) * u;
+            } else {
+                double rad = A * M_PI / 180.0;
+                c0 = cos(rad);
+                s0 = sin(rad);
+            }
+            g->x = self->x + radius->r * c0;
+            g->y = self->y + -radius->r * s0;
+            fixok = radius->r > -16000 && radius->r < 16000 && self->x > -16000 && self->x < 16000 && self->y > -16000 &&
+                    self->y < 16000;
+            if (fixok) {
+                rc = gl_round(radius->r * c0 * 65536);
+                rs = gl_round(radius->r * s0 * 65536);
+                bx = gl_round(self->x * 65536);
+                by = gl_round(self->y * 65536);
+            }
+        } else {
+            /* another glove: the first's sine and cosine turned by d */
+            double d = A - A0;
+            int j = k & 31;
+            if (!(gl_kd[j].ok && fabs(d - gl_kd[j].d) < 1e-7)) {
+                double rad = d * M_PI / 180.0;
+                gl_kd[j].ok = 1;
+                gl_kd[j].d = d;
+                gl_kd[j].cd = cos(rad);
+                gl_kd[j].sd = sin(rad);
+                gl_kd[j].icd = gl_round(gl_kd[j].cd * 1073741824.0);
+                gl_kd[j].isd = gl_round(gl_kd[j].sd * 1073741824.0);
+            }
+            if (fixok) {
+                int64_t px = rc * gl_kd[j].icd - rs * gl_kd[j].isd, py = rs * gl_kd[j].icd + rc * gl_kd[j].isd;
+                g->x = (double)(bx + (px >> 30)) / 65536;
+                g->y = (double)(by - (py >> 30)) / 65536;
+            } else {
+                double ck = c0 * gl_kd[j].cd - s0 * gl_kd[j].sd, sk = s0 * gl_kd[j].cd + c0 * gl_kd[j].sd;
+                g->x = self->x + radius->r * ck;
+                g->y = self->y + -radius->r * sk;
+            }
+        }
+        g->image_angle = A;
     }
-    counter->r = c;
-    if (cmp3(c, 57) > 0 && cmp3(c, 60) < 0) rot->r = rot->r + 2.0;
-    if (cmp3(c, 63) >= 0 && cmp3(c, 67) < 0) rot->r = rot->r - 3.0;
-    if (cmp3(c, 63) >= 0 && cmp3(c, 72) < 0) ivar_set(ss, 0);
-    if (cmp3(c, 70) > 0 && cmp3(c, 72) < 0) rot->r = rot->r + 6.0;
-    if (cmp3(c, 72) >= 0) {
-        in->image_index = 0.0;
-        rot->r = rot->r + 5.0;
-        if (cmp3(rot->r, 3) > 0) {
-            ivar_set(ss, 1.0);
-            ivar_set(rot, 0);
-            ivar_set(counter, 50.0);
-            if (cmp3(num->r, 12) == 0) ivar_set(counter, -20.0);
+}
+static int native_gloveboss_step(Instance *self) {
+    static const double d1000 = 1000;
+    RValue *angspeed, *radius, *siner, *vi, *maxnum, *glove, *gloveang, *ourang, *slower, *spec, *gv = NULL, *ga = NULL;
+    double as, rw, rh;
+    int n, k, ids[64];
+    if (!gb.init) {
+        gb.init = 1;
+        gb.angspeed = key_of("angspeed"); gb.radius = key_of("radius"); gb.siner = key_of("siner"); gb.i = key_of("i");
+        gb.maxnum = key_of("maxnum"); gb.glove = key_of("glove"); gb.gloveang = key_of("gloveang");
+        gb.ourang = key_of("ourang"); gb.slower = key_of("slower"); gb.spec = key_of("spec");
+    }
+    if (gb.angspeed < 0 || gb.i < 0 || gb.glove < 0 || gb.gloveang < 0) return 0;
+    if (!real_var(self, gb.radius, &radius) || !real_var(self, gb.siner, &siner) || !real_var(self, gb.maxnum, &maxnum) ||
+        !real_var(self, gb.ourang, &ourang) || !real_var(self, gb.slower, &slower) || !real_var(self, gb.spec, &spec))
+        return 0;
+    angspeed = ivar(self, gb.angspeed); vi = ivar(self, gb.i); glove = ivar(self, gb.glove); gloveang = ivar(self, gb.gloveang);
+    if (!angspeed || !vi || !glove || !gloveang || glove->type != VT_ARR || gloveang->type != VT_ARR || gloveang->a->ref != 1)
+        return 0;
+    if (!dbl_get_int(&maxnum->r, &n) || n < 0 || n > 64) return 0;
+    if (n) {
+        if (glove->a->nrows < 1 || glove->a->rows[0].len < n || gloveang->a->nrows < 1 || gloveang->a->rows[0].len < n) return 0;
+        gv = glove->a->rows[0].v;
+        ga = gloveang->a->rows[0].v;
+        for (k = 0; k < n; k++) {
+            /* (an instance id: a whole number from INST_ID_BASE on) */
+            if (gv[k].type != VT_REAL || ga[k].type != VT_REAL) return 0;
+#if UT_INT_DBLOPS
+            if (!dbl_inst_id(&gv[k].r, &ids[k])) return 0;
+#else
+            if (!(gv[k].r >= INST_ID_BASE && gv[k].r < 2e9) || gv[k].r != floor(gv[k].r)) return 0;
+            ids[k] = (int)gv[k].r;
+#endif
         }
     }
-    g_st_native++;
+    rw = tx_dbl(R.w); rh = tx_dbl(R.h);
+    /* (the special boss turning at an edge: the VM's) */
+    if (num_is1(&spec->r) && (num_gt(&self->y, &rh) || num_lt(&self->y, &d_zero))) return 0;
+
+    if (g_flowey_fast == 3 && !g_flite_exact && !g_flite_noapprox) {
+        gloves_cheap(self, radius, siner, angspeed, ourang, ga, ids, n);
+        goto turned;
+    }
+    as = 1.1 + gm_trig(0, siner->r / 6) * 0.5;
+    var_num(angspeed, as);
+    radius->r = radius->r + gm_trig(0, siner->r / 12) * 3;
+    siner->r = siner->r + 1;
+    for (k = 0; k < n; k++) {
+        Instance *g = inst_by_id(ids[k]);
+        double A, rad;
+        if (!g) continue;
+        ga[k].r = ga[k].r + as;
+        A = ga[k].r + ourang->r;
+        rad = A * M_PI / 180.0;
+        g->x = self->x + radius->r * cos(rad);
+        g->y = self->y + -radius->r * sin(rad);
+        g->image_angle = A;
+    }
+turned:
+    var_num(vi, maxnum->r);
+    if (num_lt(&self->x, &d_zero)) inst_set_hspeed(self, -self->hspeed);
+    if (num_gt(&self->x, &rw)) inst_set_hspeed(self, -self->hspeed);
+    if (num_is1(&slower->r)) {
+        double sp = *inst_speed(self);
+        inst_set_speed(self, num_gt(&sp, &d_zero) ? sp - 0.05 : 0);
+    }
+    if (num_gt(&self->y, &d1000) && num_eq(&spec->r, &d_zero)) inst_destroy(self, 1);
     return 1;
 }
 
-/* ------------------------------------------------------------ the glove soul's ring bosses
- * gml_Object_obj_6glove_boss_Step_0 (a dozen bosses with 7 gloves going round each):
- *   angspeed = 1.1 + sin(siner / 6) * 0.5; radius += sin(siner / 12) * 3; siner += 1;
- *   for (i = 0; i < maxnum; i += 1) if (instance_exists(glove[i])) { gloveang[i] += angspeed;
- *       glove[i].x = x + lengthdir_x(radius, gloveang[i] + ourang); glove[i].y = y + lengthdir_y(radius, gloveang[i] + ourang);
- *       glove[i].image_angle = gloveang[i] + ourang }
- *   if (x < 0) hspeed = -hspeed; if (x > room_width) hspeed = -hspeed; if (slower == 1) { if (speed > 0) speed -= 0.05; else speed = 0 }
- *   if (y > 1000 && spec == 0) instance_destroy(); if (y > room_height && spec == 1 && vspeed > 0)
- *   obj_6glove_boss.vspeed = -abs(vspeed); if (y < 0 && spec == 1 && vspeed < 0) obj_6glove_boss.vspeed = abs(vspeed)
- *   (the boss's y does not change in the event: the last two are left to the VM).  The gloves must be
- *   instance ids and their angles numbers, looked at first, else the VM. */
-static int k_angspeed, k_radius, k_maxnum, k_glove, k_gloveang, k_ourang, k_slower, k_spec;
-static int bv_hspeed, bv_speed;
-static BuiltinFn f_idestroy;
-extern int g_flowey_fast, g_flite_exact;
-#define GL_TAB 1024
-#define GL_ND 32
-static double gl_d[GL_ND], gl_sd[GL_ND], gl_cd[GL_ND];
-/* (Lite: sin(siner / 6) and sin(siner / 12) by a whole siner - made at the first use, 6.24: the fight's only, 17 KB an
- * 8 MB PC keeps for the rest of the game) */
-static struct GlTab { double s6[GL_TAB], s12[GL_TAB]; uint8_t ok[GL_TAB]; } *gl_t;
-static uint8_t gl_dok[GL_ND];
-static int32_t gl_icd[GL_ND], gl_isd[GL_ND];   /* (the same in 2.30 fixed point) */
-/* Lite: sin and cos of an angle in degrees from a table (2048 steps a turn, linear between them: within ~1.2e-6, a
- * glove ~2e-4 pixel from where the library's would put it) - fd_sincos is ~86 us on a 386DX-40, a ring's first glove
- * needed it every step */
-#define GLT 2048
-static double *glt_s;             /* [GLT + 1], made at the first use (6.24: 16 KB an 8 MB PC keeps elsewhere) */
-static void gl_sincos(double deg, double *sn, double *cs) {
-    double t, f;
-    int i, ic;
-    if (!glt_s) {
-        if (!(glt_s = (double *)malloc(sizeof(double) * (GLT + 1)))) { fd_sincos(deg * M_PI / 180.0, sn, cs); return; }
-        for (i = 0; i <= GLT; i++) glt_s[i] = sin(i * (2 * M_PI / GLT));
-    }
-    t = deg * (GLT / 360.0);
-    if (!(t > -1e9 && t < 1e9)) { fd_sincos(deg * M_PI / 180.0, sn, cs); return; }
-    f = floor(t);
-    i = (int)(f - floor(f / GLT) * GLT);
-    if (i < 0) i += GLT;
-    if (i >= GLT) i -= GLT;
-    t -= f;                                     /* 0 <= t < 1 */
-    *sn = glt_s[i] + (glt_s[i + 1] - glt_s[i]) * t;
-    ic = i + GLT / 4;                           /* cos x = sin(x + 90 degrees) */
-    if (ic >= GLT) ic -= GLT;
-    *cs = glt_s[ic] + (glt_s[ic + 1] - glt_s[ic]) * t;
+/* ------------------------------------------------------------ spec 034: obj_memoryhead_body, Draw (the Memoryheads' glitch)
+ * A glitching head is drawn a row at a time, each row a sprite part of a height and a shift that follow two sines. */
+static struct { int init, ok, bb, cc, dd, on, mega, a, b, c, d, i; } mh;
+/* a variable's entry, made (undefined) if it is missing: other entries of the instance may move */
+static RValue *ivar_make(Instance *in, int key) {
+    RValue *e = ivar(in, key);
+    return e ? e : varmap_add(&in->vars, key);
 }
-int g_flite_noapprox;           /* -litenoapprox (test): Lite without its numeric shortcuts (the gloves' turning) */
-static int nat_glove_boss_step(Instance *in) {
-    RValue *angspeed, *radius, *siner, *iv, *maxnum, *glove, *gloveang, *ourang, *slower, *spec, *gl, *ga, ret, t;
-    int n, k, k0, lite = g_flowey_fast >= 2 && !g_flite_exact && !g_flite_noapprox, fx = 0;
-    double a0 = 0, s0 = 0, c0 = 1;
-    int32_t rc = 0, rs = 0, bx = 0, by = 0;
-    if (!(angspeed = ivar(in, k_angspeed)) || !real_var(in, k_radius, &radius) || !real_var(in, k_siner, &siner) ||
-        !(iv = ivar(in, k_i)) || !real_var(in, k_maxnum, &maxnum) || !(glove = ivar(in, k_glove)) ||
-        !(gloveang = ivar(in, k_gloveang)) || !real_var(in, k_ourang, &ourang) || !real_var(in, k_slower, &slower) ||
-        !real_var(in, k_spec, &spec) || glove->type != VT_ARR || gloveang->type != VT_ARR || !f_idestroy ||
-        bv_hspeed < 0 || bv_speed < 0)
-        return 0;
-    /* the special boss turning round at an edge (the test input never gets there): the VM */
-    if (cmp3(spec->r, 1) == 0 && (cmp3(in->y, (double)R.h) > 0 || cmp3(in->y, 0) < 0)) return 0;
-    /* the gloves: maxnum a small whole number, glove[0 .. maxnum - 1] instance ids, gloveang[..] numbers in an
-     * array of its own (written in place: what the VM's element store does then) */
-    if (!whole(maxnum->r, &n) || n < 0 || n > 64) return 0;
-    if (glove->a->nrows < 1 || glove->a->rows[0].len < n || gloveang->a->nrows < 1 || gloveang->a->rows[0].len < n ||
-        gloveang->a->ref != 1)
-        return 0;
-    gl = glove->a->rows[0].v;
-    ga = gloveang->a->rows[0].v;
-    for (k = 0; k < n; k++) {
-        int id;
-        if (gl[k].type != VT_REAL || ga[k].type != VT_REAL || !dbl_get_int(&gl[k].r, &id) || id < INST_ID_BASE) return 0;
+static int native_memoryhead_draw(Instance *self) {
+    RValue *bb, *cc, *dd, *on, *mega, *av, w;
+    double sw, sh;
+    if (!mh.init) {
+        mh.init = 1;
+        mh.bb = key_of("bb"); mh.cc = key_of("cc"); mh.dd = key_of("dd"); mh.on = key_of("on"); mh.mega = key_of("mega");
+        mh.a = key_of("a"); mh.b = key_of("b"); mh.c = key_of("c"); mh.d = key_of("d"); mh.i = key_of("i");
+        mh.ok = script_is("scr_fx_waver_scanline", 0x1A78925Bu) && mh.b >= 0 && mh.c >= 0 && mh.d >= 0 && mh.i >= 0;
+    }
+    if (!mh.ok) return 0;
+    if (!real_var(self, mh.bb, &bb) || !real_var(self, mh.cc, &cc) || !real_var(self, mh.dd, &dd) ||
+        !real_var(self, mh.on, &on) || !real_var(self, mh.mega, &mega) || !real_var(self, mh.a, &av)) return 0;
+    w = rv_real(0); bvar_get(self, BV_sprite_width, -1, &w); sw = w.r;
+    w = rv_real(0); bvar_get(self, BV_sprite_height, -1, &w); sh = w.r;
+    if (!(sh > -1e6 && sh < 1e6)) return 0;
+
+    if (num_eq(&bb->r, &d_zero)) bb->r = 1;
+    if (num_eq(&cc->r, &d_zero)) cc->r = 1;
+    if (num_eq(&dd->r, &d_zero)) dd->r = 1;
+    if (num_is1(&on->r)) {
+        double B = bb->r, C = cc->r, D = dd->r, a;
+        int n, nend = loop_end(0, sh), draw = !g_null_render;
+        RValue *vi;
+        var_num(ivar_make(self, mh.b), B);
+        var_num(ivar_make(self, mh.c), C);
+        var_num(ivar_make(self, mh.d), D);
+        av = ivar(self, mh.a);                  /* (the table may have grown) */
+        a = av->r + 1;
+        vi = ivar_make(self, mh.i);
+        for (n = 0; n < nend; n++) {
+            a = a + 1;
+            if (draw)
+                draw_sprite_general(self->sprite_index, self->image_index, 0, n, sw, gm_trig(0, a) * D,
+                                    self->x + gm_trig(0, dbl_nonzero(&B) ? a / B : 0) * C, self->y + (double)n * 2, 0, n, 2, 2, 0,
+                                    0xFFFFFF, self->image_alpha);
+        }
+        var_num(vi, (double)nend);
+        ivar(self, mh.a)->r = a;
+        bb = ivar(self, mh.bb); cc = ivar(self, mh.cc); on = ivar(self, mh.on); mega = ivar(self, mh.mega);
+    } else if (!g_null_render) draw_sprite_ext(self->sprite_index, self->image_index, self->x, self->y, 2, 2, 0, 0xFFFFFF, 1);
+    if (num_is1(&mega->r)) {
+        cc->r = cc->r + 1;
+        self->image_alpha = self->image_alpha - 0.03;
+        if (cmp3_d(&self->image_alpha, &d_zero) <= 0) mega->r = 4;
     }
     {
-        /* Lite: sin(siner / 6) and sin(siner / 12) for a whole siner from a table (the same values: made by gm_trig
-         * of the same doubles the first time) */
-        int si;
-        if (lite && whole(siner->r, &si) && si >= 0 && si < GL_TAB &&
-            (gl_t || (gl_t = (struct GlTab *)calloc(1, sizeof *gl_t)) != NULL)) {
-            if (!gl_t->ok[si]) { gl_t->s6[si] = gm_trig(0, siner->r / 6.0); gl_t->s12[si] = gm_trig(0, siner->r / 12.0); gl_t->ok[si] = 1; }
-            ivar_set(angspeed, 1.1 + gl_t->s6[si] * 0.5);
-            radius->r = radius->r + gl_t->s12[si] * 3.0;
-        } else {
-            ivar_set(angspeed, 1.1 + gm_trig(0, siner->r / 6.0) * 0.5);
-            radius->r = radius->r + gm_trig(0, siner->r / 12.0) * 3.0;
+        static const double d2 = 2;
+        if (num_eq(&mega->r, &d2)) {
+            if (num_gt1(&cc->r)) cc->r = cc->r - 1;
+            if (num_lt(&self->image_alpha, &d_one)) self->image_alpha = self->image_alpha + 0.03;
+            if (cmp3_d(&cc->r, &d_one) <= 0) {
+                RValue t;
+                mega->r = 0;
+                on->r = 0;
+                t = rv_real(-1); bvar_set(self, BV_alarm, 2, &t);
+                t = rv_real(90); bvar_set(self, BV_alarm, 1, &t);
+            }
         }
     }
-    siner->r = siner->r + 1.0;
-    k0 = -1;
-    for (k = 0; k < n; k++) {                             /* i = 0 .. maxnum - 1 */
-        int tg;
-        double ang, sn, cs;
-        Instance *gi;
-        dbl_get_int(&gl[k].r, &tg);           /* (from memory: no 387 load and store of the id) */
-        if (!(gi = inst_by_id(tg))) continue;             /* instance_exists(glove[i]) */
-        ga[k].r = ga[k].r + angspeed->r;
-        ang = ga[k].r + ourang->r;                        /* gloveang[i] (as just set) + ourang */
-        /* lengthdir_x (bi_core.c): radius * cos(ang * pi / 180), lengthdir_y: -radius * sin(...): both from one
-         * reduction (fdsincos.h); the gloves' x, y and image_angle set as a pop to the instance does (vm.c,
-         * bvars.c: plain stores) */
-        if (lite && k0 >= 0) {
-            /* Lite: the gloves of a ring keep their angles apart (all turn by angspeed): this one's sine and cosine
-             * from the first glove's, turned by the difference (whose sine and cosine are kept: 7 differences in the
-             * fight).  Within ~1e-15 of the library's: a glove sits ~1e-13 pixel from where it would */
-            double d = ang - a0, cd, sd, e;
-            int q;
-            /* (the differences drift in their last bits as each glove's angle adds angspeed with its own rounding: a
-             * difference within 1e-7 degree of a kept one takes its sine and cosine - 1e-7 pixel at the ring's radius) */
-            /* (kept per glove index: the rings' gloves keep the same differences, k * 360 / 7) */
-            q = k & (GL_ND - 1);
-            e = gl_d[q] - d;
-            if (!gl_dok[q] || !(e < 1e-7 && e > -1e-7)) {
-                fd_sincos(d * M_PI / 180.0, &gl_sd[q], &gl_cd[q]);
-                gl_d[q] = d;
-                gl_dok[q] = 1;
-                gl_icd[q] = (int32_t)floor(gl_cd[q] * 1073741824.0 + 0.5);
-                gl_isd[q] = (int32_t)floor(gl_sd[q] * 1073741824.0 + 0.5);
-            }
-            if (fx) {
-                /* (the ring's other gloves in 16.16 fixed point from the first one's radius vector: the 387 work of a
-                 * glove a third of what it was - ~60 us a glove on a 386DX-40, 56 of them every step; within 2^-15
-                 * pixel) */
-                int64_t px = (int64_t)rc * gl_icd[q] - (int64_t)rs * gl_isd[q];
-                int64_t py = (int64_t)rs * gl_icd[q] + (int64_t)rc * gl_isd[q];
-                gi->x = (double)(bx + (int32_t)(px >> 30)) * (1.0 / 65536.0);
-                gi->y = (double)(by - (int32_t)(py >> 30)) * (1.0 / 65536.0);
-                gi->image_angle = ang;
-                continue;
-            }
-            if (q >= 0) {
-                cd = gl_cd[q]; sd = gl_sd[q];
-                cs = c0 * cd - s0 * sd;
-                sn = s0 * cd + c0 * sd;
-            } else fd_sincos(ang * M_PI / 180.0, &sn, &cs);
+    return 1;
+}
+
+/* ------------------------------------------------------------ specs 001, 002, 003: obj_floweypipetest, _2, _3, Draw
+ * The three layers of pipe rings on Flowey's body: each two rings of 10, 13 or 16 pipes that sway and puff with siner,
+ * and a glow while a soul is called.  ring: 1, 2, 3 (the spec's R). */
+static struct { int init, siner, frozen, flash, op, blend2, i, offx, offy, offs, offx2, offy2, offs2, offv, offv2, mf[3],
+                soul_rescue, debug; } pk;
+static inline uint32_t rgb_of(double r, double g, double b) {      /* make_color_rgb */
+    return (uint32_t)((dbl_trunc(&r) & 255) | ((dbl_trunc(&g) & 255) << 8) | ((dbl_trunc(&b) & 255) << 16));
+}
+static int pipes_draw(Instance *self, int ring) {
+    static const int npc[4] = {0, 10, 13, 16};
+    static const double d2 = 2, d5 = 5, d7 = 7;
+    /* what depends on the piece alone, per ring: the sway's sine and cosine (times their sizes), made once */
+    static double ksin[4][16], kcos[4][16], ks5[16];
+    static int kinit;
+    RValue *siner, *frozen, *flash, *op, *blend2, *vi, *offx, *offy, *offs, *offx2, *offy2, *offs2, *offv = NULL, *offv2 = NULL;
+    RValue *mf[3] = {NULL, NULL, NULL}, *sr, *dbg;
+    double X, Y, sub, SR, sn, opv, th1, th2, F[16], cw[16];
+    uint32_t B, B2;
+    int N = npc[ring], i, i0, W, spr, lit1, lit2, draw = !g_null_render;
+    if (!pk.init) {
+        pk.init = 1;
+        pk.siner = key_of("siner"); pk.frozen = key_of("frozen"); pk.flash = key_of("flash"); pk.op = key_of("op");
+        pk.blend2 = key_of("blend2"); pk.i = key_of("i"); pk.offx = key_of("offx"); pk.offy = key_of("offy");
+        pk.offs = key_of("offs"); pk.offx2 = key_of("offx2"); pk.offy2 = key_of("offy2"); pk.offs2 = key_of("offs2");
+        pk.offv = key_of("offv"); pk.offv2 = key_of("offv2");
+        pk.mf[0] = key_of("magicfactor"); pk.mf[1] = key_of("magicfactor2"); pk.mf[2] = key_of("magicfactor3");
+        pk.soul_rescue = global_slot("soul_rescue"); pk.debug = global_slot("debug");
+    }
+    if (pk.soul_rescue < 0 || pk.debug < 0 || pk.blend2 < 0 || pk.i < 0 || pk.offx < 0 || pk.offy < 0 || pk.offs < 0 ||
+        pk.offx2 < 0 || pk.offy2 < 0 || pk.offs2 < 0) return 0;
+    if (!real_var(self, pk.siner, &siner) || !real_var(self, pk.frozen, &frozen) || !real_var(self, pk.flash, &flash) ||
+        !real_var(self, pk.op, &op)) return 0;
+    blend2 = ivar(self, pk.blend2); vi = ivar(self, pk.i); offx = ivar(self, pk.offx); offy = ivar(self, pk.offy);
+    offs = ivar(self, pk.offs); offx2 = ivar(self, pk.offx2); offy2 = ivar(self, pk.offy2); offs2 = ivar(self, pk.offs2);
+    if (!blend2 || !vi || !offx || !offy || !offs || !offx2 || !offy2 || !offs2) return 0;
+    if (ring == 2) {
+        for (i = 0; i < 3; i++) if (!real_var(self, pk.mf[i], &mf[i])) return 0;
+        if (pk.offv < 0 || pk.offv2 < 0 || !(offv = ivar(self, pk.offv)) || !(offv2 = ivar(self, pk.offv2))) return 0;
+    }
+    sr = &g_globals[pk.soul_rescue];
+    if (sr->type != VT_REAL) return 0;
+    if (ring != 1) {
+        dbg = &g_globals[pk.debug];
+        if (dbg->type != VT_REAL || num_is1(&dbg->r)) return 0;    /* (the event's debug keys: the VM's) */
+    }
+    if (!kinit) {
+        kinit = 1;
+        for (i = 0; i < 16; i++) {
+            ksin[1][i] = gm_trig(0, (double)(i - 45) / 3) * 60; kcos[1][i] = gm_trig(1, (double)(i - 45) / 3) * 50;
+            ksin[2][i] = gm_trig(0, (double)(i - 49) / 3) * 85; kcos[2][i] = gm_trig(1, (double)(i - 3) / 2.2) * 40;
+            ksin[3][i] = gm_trig(0, (double)(i - 34) / 3) * 45; kcos[3][i] = gm_trig(1, (double)(i - 34) / 3) * 40;
+            ks5[i] = gm_trig(0, (double)i / 5) * 0.3;
+        }
+    }
+
+    /* the start: siner, the colours, the glow of a called soul */
+    if (num_eq(&frozen->r, &d_zero)) siner->r = siner->r + 1;
+    if (num_eq(&flash->r, &d_zero)) { self->image_blend = 16777215; var_num(blend2, 16777215); }
+    W = num_is1(&flash->r) ? 1 : num_eq(&flash->r, &d2) ? 2 : 0;
+    opv = op->r;
+    if (W) {
+        double sv = gm_trig(0, siner->r / 3), x = self->x, y = self->y, x1, y1, x2, y2;
+        uint32_t C;
+        if (ring == 1) g_draw_color = 65535;
+        g_draw_alpha = sv / 2;
+        if (ring == 1 && W == 1) { x1 = x - 70; y1 = y + 50; x2 = x + 30; y2 = y - 40; C = 16776960; }
+        else if (ring == 1) { x1 = (x + opv) + 70; y1 = y + 50; x2 = (x + opv) - 30; y2 = y - 40; C = 4235519; }
+        else if (ring == 2 && W == 1) { x1 = x - 85; y1 = y + 40; x2 = x + 85; y2 = y - 40; C = 16711680; }
+        else if (ring == 2) { x1 = (x - 105) + opv; y1 = y + 40; x2 = (x + 85) + opv; y2 = y - 40; C = 16711935; }
+        else if (W == 1) { x1 = x - 45; y1 = y + 40; x2 = x + 45; y2 = y - 40; C = 32768; }
+        else { x1 = (x - 45) + opv; y1 = y + 40; x2 = (x + 45) + opv; y2 = y - 40; C = 65535; }
+        prim_ellipse(x1, y1, x2, y2, C, g_draw_alpha, 0);
+        g_draw_alpha = 1;
+        if (W == 1) {
+            if (ring == 1) self->image_blend = (int)rgb_of(100 - sv * 100, 230, 255);
+            else if (ring == 2) { double q = 120 - (sv / 2) * 100; self->image_blend = (int)rgb_of(q, q, 255); }
+            else self->image_blend = (int)rgb_of(100 - sv * 100, 255, 100 - sv * 100);
         } else {
-            if (lite) gl_sincos(ang, &sn, &cs);
-            else fd_sincos(ang * M_PI / 180.0, &sn, &cs);
-            if (lite) {
-                double r = radius->r;
-                k0 = k; a0 = ang; s0 = sn; c0 = cs;
-                /* (fixed point for the others when the ring and its radius are within +-16000 pixels: the sums stay
-                 * within 32000) */
-                fx = r > -16000.0 && r < 16000.0 && in->x > -16000.0 && in->x < 16000.0 && in->y > -16000.0 && in->y < 16000.0;
-                if (fx) {
-                    rc = (int32_t)floor(r * cs * 65536.0 + 0.5);
-                    rs = (int32_t)floor(r * sn * 65536.0 + 0.5);
-                    bx = (int32_t)floor(in->x * 65536.0 + 0.5);
-                    by = (int32_t)floor(in->y * 65536.0 + 0.5);
+            if (ring == 1) var_num(blend2, rgb_of(230, 180, 100 - sv * 100));
+            else if (ring == 2) var_num(blend2, rgb_of(230, 100 - sv * 100, 200));
+            else var_num(blend2, rgb_of(230, 230, 130 - sv * 120));
+        }
+    }
+    X = self->x; Y = self->y; spr = self->sprite_index; sub = self->image_index;
+    B = (uint32_t)self->image_blend & 0xFFFFFF;
+    B2 = wr_col(rv_num(blend2));
+    SR = sr->r; sn = siner->r;
+    th1 = 2 * ring - 1; th2 = 2 * ring;
+    lit1 = num_lt(&SR, &th1);
+    lit2 = num_lt(&SR, &th2);
+    /* (a frame that is not drawn: every piece overwrites the variables of the one before - the last one's suffice) */
+    i0 = draw ? 0 : N - 1;
+    for (i = i0; i < N; i++) {
+        double t = gm_trig(0, (sn + (double)(i * 4)) / 6) * 2;
+        F[i] = num_gt1(&t) ? (t - 1) / 3 : 0;
+        cw[i] = gm_trig(1, ((double)i + sn) / 6);
+    }
+    for (i = i0; i < N; i++) {
+        double ox, oy, os = F[i], f1 = 1 + F[i];
+        if (ring == 1) ox = (X + ksin[1][i]) - (double)(i * 2);
+        else ox = X + ksin[ring][i];
+        oy = (Y + kcos[ring][i]) + cw[i] * 8;
+        if (ring == 1) {
+            if (lit1) { if (draw) draw_sprite_ext(spr, sub, ox, oy, f1, f1, i * 20 + 30, B, 1); }
+            else {
+                oy = (Y + kcos[1][i]) + cw[i] * 4;
+                os = 0;
+                if (draw) draw_sprite_ext(spr, sub, ox, oy, 1 + os, 1 + os, i * 20 + 30, 8421504, 1);
+            }
+        } else if (ring == 2) {
+            double v = (double)(i * -12 - 330);
+            double di = i;
+            if (num_gt(&di, &d5)) v = (double)(i * -20 - 310);
+            if (num_gt(&di, &d7)) v = (double)(i * -22 - 310);
+            if (i == N - 1) var_num(offv, v);
+            if (draw) {
+                if (lit1) draw_sprite_ext(spr, sub, ox, oy, f1, f1 - ks5[i], v, B, 1);
+                else draw_sprite_ext(spr, sub, ox, oy, 1, 1, v, 8421504, 1);
+            }
+        } else if (draw) {
+            if (lit1) draw_sprite_ext(spr, sub, ox, oy, f1, f1, i * 20 + 50, B, 1);
+            else draw_sprite_ext(spr, sub, ox, oy, 1, 1, i * 20 + 50, 8421504, 1);
+        }
+        if (i == N - 1) { var_num(offx, ox); var_num(offy, oy); var_num(offs, os); }
+    }
+    for (i = i0; i < N; i++) {
+        double ox, oy, os = F[i], f1 = 1 + F[i];
+        if (ring == 1) ox = ((X - ksin[1][i]) + (double)(i * 2)) + opv;
+        else ox = (X - ksin[ring][i]) + opv;
+        oy = (Y + kcos[ring][i]) + cw[i] * 8;
+        if (ring == 1) {
+            if (lit2) { if (draw) draw_sprite_ext(spr, sub, ox, oy, f1, f1, i * -20 + 150, B2, 1); }
+            else {
+                oy = (Y + kcos[1][i]) + cw[i] * 4;
+                os = 0;
+                if (draw) draw_sprite_ext(spr, sub, ox, oy, 1 + os, 1 + os, i * -20 + 150, 8421504, 1);
+            }
+        } else if (ring == 2) {
+            double v = (double)(i * 12) + mf[0]->r;
+            double di = i;
+            if (num_gt(&di, &d5)) v = (double)(i * 30) + mf[1]->r;
+            if (num_gt(&di, &d7)) v = (double)(i * 20) + mf[2]->r;
+            if (i == N - 1) var_num(offv2, v);
+            if (draw) {
+                if (lit2) draw_sprite_ext(spr, sub, ox, oy, -1 - F[i], f1 - ks5[i], v, B2, 1);
+                else draw_sprite_ext(spr, sub, ox, oy, -1, 1, v, 8421504, 1);
+            }
+        } else if (draw) {
+            if (lit2) draw_sprite_ext(spr, sub, ox, oy, f1, f1, i * -20 - 50, B2, 1);
+            else draw_sprite_ext(spr, sub, ox, oy, 1, 1, i * -20 - 50, 8421504, 1);
+        }
+        if (i == N - 1) { var_num(offx2, ox); var_num(offy2, oy); var_num(offs2, os); }
+    }
+    var_num(vi, (double)N);
+    return 1;
+}
+static int native_pipes1_draw(Instance *self) { return pipes_draw(self, 1); }
+static int native_pipes2_draw(Instance *self) { return pipes_draw(self, 2); }
+static int native_pipes3_draw(Instance *self) { return pipes_draw(self, 3); }
+
+/* ------------------------------------------------------------ specs 051, 052: obj_strangetangle, Draw and Alarm 0
+ * A swarm of thirty squares (battle 88): drawn every frame, and given 120 new random corners every fourth. */
+static struct { int init, ok, active, i, oo, w, h, siner, x1, x2, y1, y2; } tg;
+static void tangle_init(void) {
+    tg.init = 1;
+    tg.active = key_of("active"); tg.i = key_of("i"); tg.oo = key_of("oo"); tg.w = key_of("w"); tg.h = key_of("h");
+    tg.siner = key_of("siner"); tg.x1 = key_of("x1"); tg.x2 = key_of("x2"); tg.y1 = key_of("y1"); tg.y2 = key_of("y2");
+    tg.ok = script_is("ossafe_fill_rectangle", 0x35C38ABBu);
+}
+/* entries 0 .. n - 1 of row 0 of the array in the variable with this key, all numbers (own: held by this variable
+ * alone), else NULL */
+static RValue *num_row0(Instance *in, int key, int n, int own) {
+    RValue *e = key >= 0 ? ivar(in, key) : NULL, *v;
+    int k, t = 0;
+    if (!e || e->type != VT_ARR || (own && e->a->ref != 1) || e->a->nrows < 1 || e->a->rows[0].len < n) return NULL;
+    v = e->a->rows[0].v;
+    for (k = 0; k < n; k++) t |= v[k].type;
+    return t == VT_REAL ? v : NULL;
+}
+static int native_tangle_draw(Instance *self) {
+    RValue *active, *vi, *oo, *w, *h, *siner, *x1, *y1;
+    double sv;
+    int n;
+    if (!tg.init) tangle_init();
+    if (!tg.ok) return 0;
+    if (!real_var(self, tg.active, &active) || !real_var(self, tg.i, &vi) || !real_var(self, tg.oo, &oo) ||
+        !real_var(self, tg.w, &w) || !real_var(self, tg.h, &h) || !real_var(self, tg.siner, &siner)) return 0;
+    if (!(x1 = num_row0(self, tg.x1, 30, 0)) || !(y1 = num_row0(self, tg.y1, 30, 0))) return 0;
+    if (num_is1(&active->r)) {
+        g_draw_alpha = self->image_alpha;
+        oo->r = 0;
+        for (n = 0; n < 30; n++) {
+            double xa = x1[n].r, ya = y1[n].r, xb = xa + 16, yb = ya + 16;
+            int was0 = num_eq(&oo->r, &d_zero);
+            if (was0) g_draw_color = 16777215;
+            if (num_gt(&xa, &xb)) { double t = xa; xa = xb; xb = t; }
+            if (num_gt(&ya, &yb)) { double t = ya; ya = yb; yb = t; }
+            prim_rect(xa, ya, xb, yb, g_draw_color, g_draw_alpha, 0);
+            oo->r = was0 ? 1 : 0;
+        }
+        vi->r = 30;
+        g_draw_alpha = 1;
+    }
+    siner->r = siner->r + 1;
+    sv = gm_trig(0, siner->r / 5) * 2;
+    w->r = w->r + sv;
+    h->r = h->r + sv;
+    return 1;
+}
+static int native_tangle_alarm0(Instance *self) {
+    RValue *active, *vi, *w, *h, *x1, *x2, *y1, *y2, t;
+    double wv, hv;
+    int n;
+    if (!tg.init) tangle_init();
+    if (!tg.ok) return 0;
+    if (!real_var(self, tg.active, &active) || !real_var(self, tg.i, &vi) || !real_var(self, tg.w, &w) ||
+        !real_var(self, tg.h, &h)) return 0;
+    if (!(x1 = num_row0(self, tg.x1, 30, 1)) || !(x2 = num_row0(self, tg.x2, 30, 1)) || !(y1 = num_row0(self, tg.y1, 30, 1)) ||
+        !(y2 = num_row0(self, tg.y2, 30, 1))) return 0;
+    active->r = 1;
+    wv = w->r; hv = h->r;
+    for (n = 0; n < 30; n++) {
+        double r1 = gm_random(wv), r2 = gm_random(wv);
+        x1[n].r = (self->x + r1) - r2;
+        r1 = gm_random(wv); r2 = gm_random(wv);
+        x2[n].r = (self->x + r1) - r2;
+        r1 = gm_random(hv); r2 = gm_random(hv);
+        y1[n].r = (self->y + r1) - r2;
+        r1 = gm_random(hv); r2 = gm_random(hv);
+        y2[n].r = (self->y + r1) - r2;
+    }
+    vi->r = 30;
+    t = rv_real(4);
+    bvar_set(self, BV_alarm, 0, &t);
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 017: obj_6knife, Step (the Flowey fight's knives)
+ * A plain knife (type 0) follows the attack object's place and angle and wraps round the room's edges.  Nearly every
+ * knife of a step is inside the room's wide frame, where the four edge tests are false: the VM's "greater" is never
+ * true where the plain one is false (its tolerance only makes more pairs equal; a NaN, which it calls greater, fails
+ * the plain tests below and goes to knife_wrap).  The sprite's width is only read where a knife wraps. */
+static struct { int ok, init, act, k[4]; } kn;       /* k: type, relx, rely, inita */
+static __attribute__((noinline)) void knife_wrap(Instance *self, RValue *relx, RValue *rely, double limx, double limy) {
+    static const double dm60 = -60;
+    RValue w = rv_real(0);
+    double W;
+    bvar_get(self, BV_sprite_width, -1, &w);
+    W = w.r;
+    if (num_gt(&self->y, &limy)) { self->y = self->y - W * 6; rely->r = rely->r - W * 6; }
+    if (num_lt(&self->y, &dm60)) { self->y = self->y + W * 6; rely->r = rely->r + W * 6; }
+    if (num_gt(&self->x, &limx)) { self->x = self->x - W * 7; relx->r = relx->r - W * 7; }
+    if (num_lt(&self->x, &dm60)) { self->x = self->x + W * 7; relx->r = relx->r + W * 7; }
+}
+/* the whole event; fast: the caller has the variables' entries in nv_v */
+static __attribute__((noinline)) int knife_step_slow(Instance *self) {
+    RValue *type, *relx, *rely, *inita;
+    Instance *act;
+    double limx, limy;
+    if (!kn.init) {
+        kn.init = 1;
+        kn.act = find_object("obj_6knife_act");
+        kn.k[0] = key_of("type"); kn.k[1] = key_of("relx"); kn.k[2] = key_of("rely"); kn.k[3] = key_of("inita");
+        kn.ok = kn.act >= 0 && kn.k[0] >= 0 && kn.k[1] >= 0 && kn.k[2] >= 0 && kn.k[3] >= 0;
+    }
+    if (!kn.ok) return 0;
+    if (!nv_ok(self, NV_KNIFE)) nv_fill(self, NV_KNIFE, kn.k, 4);
+    type = self->nv_v[0]; relx = self->nv_v[1]; rely = self->nv_v[2]; inita = self->nv_v[3];
+    if (!type || type->type != VT_REAL || !num_is0(&type->r)) return 0;
+    if (!relx || !rely || !inita || (relx->type | rely->type | inita->type) != VT_REAL) return 0;
+    if ((unsigned)self->sprite_index >= (unsigned)G.nspr) return 0;
+    act = inst_resolve_first(kn.act);
+    if (act) {
+        self->x = relx->r + act->x;
+        self->y = rely->r + act->y;
+        self->image_angle = act->image_angle + inita->r;
+    }
+    limy = (double)R.h + 60;
+    limx = (double)R.w + 60;
+    knife_wrap(self, relx, rely, limx, limy);
+    return 1;
+}
+static int native_knife_step(Instance *self) {
+    RValue *type, *relx, *rely, *inita;
+    const Object *ao;
+    Instance *act;
+    double x, y;
+    /* the usual knife: its four variables numbers (found before: nv_v), type exactly 0, the attack object's first
+     * instance the head of its list, and the knife inside the room's wide frame once it is placed */
+    if (__builtin_expect(!kn.ok || !nv_ok(self, NV_KNIFE), 0)) return knife_step_slow(self);
+    type = self->nv_v[0]; relx = self->nv_v[1]; rely = self->nv_v[2]; inita = self->nv_v[3];
+    if (__builtin_expect(!type || !relx || !rely || !inita, 0)) return knife_step_slow(self);
+    if (__builtin_expect((type->type | relx->type | rely->type | inita->type) != VT_REAL || (DBL_HI(&type->r) | DBL_LO(&type->r)) ||
+                         (unsigned)self->sprite_index >= (unsigned)G.nspr, 0))
+        return knife_step_slow(self);
+    ao = &G.obj[kn.act];
+    act = ao->first;
+    if (__builtin_expect(ao->pre != ao->post || !act || act->marked || !act->active, 0)) return knife_step_slow(self);
+    x = relx->r + act->x;
+    y = rely->r + act->y;
+#if UT_INT_DBLOPS
+    {
+        /* (decided on the high words where they differ from the bounds' - then the values differ the same way; NaNs
+         * and infinities fail it - without the two conversions and four comparisons, library calls of the no-FPU
+         * program for each knife every step; the bounds' words made again when the room's size changes) */
+        static int rh = -1, rw = -1;
+        static int32_t khy, khx, k60;
+        int32_t ky = hkey(DBL_HI(&y)), kx = hkey(DBL_HI(&x));
+        if (__builtin_expect(R.h != rh || R.w != rw, 0)) {
+            double by = R.h + 60, bx = R.w + 60, b60 = -60.0;
+            rh = R.h; rw = R.w;
+            khy = hkey(DBL_HI(&by)); khx = hkey(DBL_HI(&bx)); k60 = hkey(DBL_HI(&b60));
+        }
+        if (__builtin_expect(!(ky < khy && ky > k60 && kx < khx && kx > k60), 0) &&
+            !(y <= (double)(R.h + 60) && y >= -60.0 && x <= (double)(R.w + 60) && x >= -60.0))
+            return knife_step_slow(self);
+    }
+#else
+    if (__builtin_expect(!(y <= (double)(R.h + 60) && y >= -60.0 && x <= (double)(R.w + 60) && x >= -60.0), 0))
+        return knife_step_slow(self);
+#endif
+    self->x = x;
+    self->y = y;
+    self->image_angle = act->image_angle + inita->r;
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 067: the script draw_self_border
+ * A battle bullet draws the part of its sprite that lies inside the bullet board. */
+enum { DB_L, DB_T, DB_W, DB_H, DB_OFFX, DB_OFFY, DB_LL, DB_TT, DB_WW, DB_HH, DB_N };
+static struct { int init, k[DB_N], idealborder, lborder, rborder; } db;
+static inline double vm_round(double v) { return floor(v + 0.5); }     /* the builtin round */
+static int native_draw_self_border(Instance *self) {
+    static const char *const nm[DB_N] = {"l", "t", "w", "h", "offx", "offy", "ll", "tt", "ww", "hh"};
+    RValue *v[DB_N], *ib, *g, tmp;
+    Instance *lb, *rb;
+    double Wb, Hb, ll, tt, ww, hh, l, t, w, h, x, y, s;
+    int i;
+    if (!self) return 0;
+    if (!db.init) {
+        db.init = 1;
+        for (i = 0; i < DB_N; i++) db.k[i] = key_of(nm[i]);
+        db.idealborder = global_slot("idealborder");
+        db.lborder = find_object("obj_lborder"); db.rborder = find_object("obj_rborder");
+    }
+    if (db.idealborder < 0 || db.lborder < 0 || db.rborder < 0) return 0;
+    for (i = 0; i < DB_N; i++) if (!real_var(self, db.k[i], &v[i])) return 0;
+    ib = &g_globals[db.idealborder];
+    if (ib->type != VT_ARR || ib->a->nrows < 1 || ib->a->rows[0].len < 4) return 0;
+    g = ib->a->rows[0].v;
+    if ((g[0].type | g[1].type | g[2].type | g[3].type) != VT_REAL) return 0;
+    if (!(lb = inst_resolve_first(db.lborder)) || !(rb = inst_resolve_first(db.rborder))) return 0;
+
+    x = self->x; y = self->y;
+    tmp = rv_real(0); bvar_get(self, BV_sprite_width, -1, &tmp); Wb = tmp.r;
+    tmp = rv_real(0); bvar_get(self, BV_sprite_height, -1, &tmp); Hb = tmp.r;
+    ll = ((lb->x - x) + 1) - 0.0;
+    tt = ((g[2].r - y) + 1) - 0.0;
+    ww = ((x + Wb) - rb->x) - 1;
+    hh = ((y + Hb) - g[3].r) - 1;
+    l = vm_round(num_gt(&ll, &d_zero) ? 0.0 + ll : 0.0);
+    t = vm_round(num_gt(&tt, &d_zero) ? 0.0 + tt : 0.0);
+    w = vm_round(num_gt(&ww, &d_zero) ? Wb - ww : Wb);
+    h = vm_round(num_gt(&hh, &d_zero) ? Hb - hh : Hb);
+    v[DB_LL]->r = ll; v[DB_TT]->r = tt; v[DB_WW]->r = ww; v[DB_HH]->r = hh;
+    v[DB_L]->r = l; v[DB_T]->r = t; v[DB_W]->r = w; v[DB_H]->r = h;
+    v[DB_OFFX]->r = 0; v[DB_OFFY]->r = 0;
+    s = w + 0.0;
+    if (!num_gt(&s, &d_zero)) return 1;
+    s = h + 0.0;
+    if (!num_gt(&s, &d_zero) || !num_lt(&l, &w) || !num_lt(&t, &h)) return 1;
+    /* draw_sprite_part (a subimage below 0 is the instance's image_index: the same number here) */
+    draw_sprite_general(self->sprite_index, self->image_index, l, t, (w - l) + 0.0, (h - t) + 0.0, (x + l) - 0.0, (y + t) - 0.0,
+                        l, t, 1, 1, 0, 0xFFFFFF, g_draw_alpha);
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 045: obj_battlecontroller, Draw
+ * Every fight, every frame: the black board, and the line with the name, LV and the HP bar and numbers. */
+static struct { int init, ok, retry, turntimer, bmenuno, myfight, mnfight, language, hp, maxhp, lv, charname, flag,
+                drawrect, drawbinfo, hpwrite; } bc;
+static int obj_named(int idx, const char *name) { return idx < G.nobj && G.obj[idx].name && !strcmp(G.obj[idx].name->s, name); }
+/* a filled rectangle as the script ossafe_fill_rectangle draws it: the corners ordered, then draw_rectangle */
+static void fill_rect_ordered(double x1, double y1, double x2, double y2) {
+    if (num_gt(&x1, &x2)) { double t = x1; x1 = x2; x2 = t; }
+    if (num_gt(&y1, &y2)) { double t = y1; y1 = y2; y2 = t; }
+    prim_rect(x1, y1, x2, y2, g_draw_color, g_draw_alpha, 0);
+}
+/* ---- kept ops (as the writer's kept letters).  A fight's board and info line record the same ops for many frames.
+ * When the event has run twice with everything its draw calls and their recording read the same (BcKey), the ops of
+ * the second run are kept; while all of it stays the same they are appended again (dr.c dr_run_put) in place of the
+ * calls.  Only where the calls do nothing but record: the frame recorded plainly, no 320x200 mode (win200.c looks at
+ * fills and glyphs as they are drawn), no Lite cells, and a name that is not one letter (gfx.c may lay one out).
+ * The info line's texts are kept with the numbers they were made from (bc_tx). */
+typedef struct {
+    const uint8_t *tpix;
+    void (*drawfn)(double, double, const char *, double, double, double, uint32_t, double);
+    double xo, yo, xs, ys, alpha, ux, uy, rx, dy, hp, maxhp, lv, nw;
+    int tw, th, ablend, dither, halign, valign, glyph, lrtext, thin, bubble, room, rect, info, nlen;
+    char N[64];
+} BcKey;
+static struct { int valid, saved; BcKey k; DrRun *run; } bc_keep;
+static struct { int ok, hwlen; double lv, hp, maxhp; char lvt[48], hw[72], hpt[72]; } bc_tx;
+/* the info line's texts for these numbers, as the VM turns numbers into strings (0: too long - the VM's) */
+static __attribute__((noinline)) int bc_texts(const double *lv, const double *hp, const double *maxhp) {
+    static const double d10 = 10;
+    char num[330], hw[340];
+    size_t n, m;
+    bc_tx.ok = 0;
+    real_to_string(*lv, num);
+    n = strlen(num);
+    if (n + 6 > 39) return 0;
+    memcpy(bc_tx.lvt, "   LV ", 6);
+    memcpy(bc_tx.lvt + 6, num, n + 1);
+    real_to_string(*hp, num);
+    n = strlen(num);
+    m = 0;
+    if (num_lt(hp, &d10)) hw[m++] = '0';
+    memcpy(hw + m, num, n + 1);
+    m += n;
+    real_to_string(*maxhp, num);
+    n = strlen(num);
+    if (m + 3 + n > 63) return 0;
+    memcpy(bc_tx.hw, hw, m + 1);
+    bc_tx.hwlen = (int)m;
+    memcpy(bc_tx.hpt, hw, m);
+    memcpy(bc_tx.hpt + m, " / ", 3);
+    memcpy(bc_tx.hpt + m + 3, num, n + 1);
+    bc_tx.lv = *lv; bc_tx.hp = *hp; bc_tx.maxhp = *maxhp;
+    bc_tx.ok = 1;
+    return 1;
+}
+static int native_battlecontroller_draw(Instance *self) {
+    static const double dwhite = 16777215;
+    static int check = -1;          /* (test) UT_BC_CHECK=1: kept ops are recorded anew and compared */
+    enum { O_UBORDER = 760, O_RBORDER = 761, O_DBORDER = 762 };
+    RValue *tt, *bm, *mf, *mn, *lang, *drawrect, *drawbinfo, *hpw = NULL, *hp = NULL, *maxhp = NULL, *lv, *cn;
+    Instance *U, *Rb = NULL, *D = NULL;
+    char name[330];
+    const char *N = name;
+    double bg, nw = 0, bar;
+    int rect, info, nlen = 0, keep, n0 = 0, same = 0;
+    uint32_t u0 = 0;
+    if (!bc.init || (!bc.ok && bc.retry && --bc.retry == 0)) {
+        int scripts = G.nscripts > 170 && G.script_names[170] && !strcmp(G.script_names[170]->s, "scr_binfowrite") &&
+                      script_is("scr_binfowrite", 0xB0B95EE7u) && script_is("scr_draw_name_curs", 0xF8DA50FFu) &&
+                      script_is("ossafe_fill_rectangle", 0x35C38ABBu) && obj_named(O_UBORDER, "obj_uborder") &&
+                      obj_named(O_RBORDER, "obj_rborder") && obj_named(O_DBORDER, "obj_dborder");
+        bc.init = 1;
+        bc.turntimer = global_slot("turntimer"); bc.bmenuno = global_slot("bmenuno"); bc.myfight = global_slot("myfight");
+        bc.mnfight = global_slot("mnfight"); bc.language = global_slot("language"); bc.hp = global_slot("hp");
+        bc.maxhp = global_slot("maxhp"); bc.lv = global_slot("lv"); bc.charname = global_slot("charname");
+        bc.flag = global_slot("flag");
+        bc.drawrect = key_of("drawrect"); bc.drawbinfo = key_of("drawbinfo"); bc.hpwrite = key_of("hpwrite");
+        bc.ok = scripts && bc.turntimer >= 0 && bc.bmenuno >= 0 && bc.myfight >= 0 && bc.mnfight >= 0 && bc.language >= 0 &&
+                bc.hp >= 0 && bc.maxhp >= 0 && bc.lv >= 0 && bc.charname >= 0 && bc.flag >= 0 && bc.hpwrite >= 0;
+        bc.retry = scripts && !bc.ok ? 64 : 0;       /* (a global not set yet: asked again later) */
+    }
+    if (!bc.ok) return 0;
+    tt = &g_globals[bc.turntimer]; bm = &g_globals[bc.bmenuno]; mf = &g_globals[bc.myfight]; mn = &g_globals[bc.mnfight];
+    lang = &g_globals[bc.language];
+    if ((tt->type | bm->type | mf->type | mn->type) != VT_REAL) return 0;
+    if (lang->type != VT_STR || (lang->s->s[0] == 'j' && lang->s->s[1] == 'a' && !lang->s->s[2])) return 0;
+    if (!real_var(self, bc.drawrect, &drawrect) || !real_var(self, bc.drawbinfo, &drawbinfo)) return 0;
+    /* (the target menu: the VM's) */
+    if (num_is1(&bm->r) && num_is0(&mf->r) && num_is0(&mn->r)) return 0;
+    U = first_of(O_UBORDER);
+    rect = U && num_is1(&drawrect->r);
+    if (rect && (!(Rb = first_of(O_RBORDER)) || !(D = first_of(O_DBORDER)))) return 0;
+    bg = R.bgcolor;
+    info = !num_eq(&bg, &dwhite) && num_is1(&drawbinfo->r);
+    if (info) {
+        RValue *fl = &g_globals[bc.flag], *f;
+        int k;
+        if (fl->type != VT_ARR || fl->a->nrows < 1 || fl->a->rows[0].len <= 509) return 0;
+        f = fl->a->rows[0].v;
+        if (f[271].type != VT_REAL || !num_is0(&f[271].r) || f[509].type != VT_REAL || !num_is0(&f[509].r)) return 0;
+        hp = &g_globals[bc.hp]; maxhp = &g_globals[bc.maxhp]; lv = &g_globals[bc.lv]; cn = &g_globals[bc.charname];
+        if ((hp->type | maxhp->type | lv->type) != VT_REAL || num_lt(&hp->r, &d_zero)) return 0;
+        if (!(hpw = ivar(self, bc.hpwrite))) return 0;
+        if (cn->type == VT_STR) {
+            unsigned hi = 0;
+            nlen = cn->s->len;
+            for (k = 0; k < nlen; k++) hi |= (unsigned char)cn->s->s[k];
+            if (hi & 0x80) return 0;
+            N = cn->s->s;
+        } else if (cn->type == VT_REAL) { real_to_string(cn->r, name); nlen = (int)strlen(name); }
+        else return 0;
+        /* the texts: the last ones, when the numbers are the same bits */
+        if (!(bc_tx.ok && !memcmp(&bc_tx.lv, &lv->r, 8) && !memcmp(&bc_tx.hp, &hp->r, 8) && !memcmp(&bc_tx.maxhp, &maxhp->r, 8)) &&
+            !bc_texts(&lv->r, &hp->r, &maxhp->r)) return 0;
+    }
+
+    if (num_gt(&tt->r, &d_zero)) {
+        inst_set_depth(self, -1000);
+        g_draw_color = 255;
+        tt->r = tt->r - 1;
+    }
+    if (U) {
+        inst_set_depth(self, 5);
+        g_draw_color = 0;
+    }
+    if (info) {
+        g_draw_font = 7;
+        nw = text_width(N);
+    }
+    /* kept ops: the same as the frame before? */
+    keep = NATIVE_OPS && (rect || info) && dr_rec == 1 && T.pix == g_screen.pix && !g_null_render && !g_w200 && !g_lcell_on &&
+           !g_ffast_on && g_draw_text == draw_text_plain && (!info || (nlen != 1 && nlen < 64 && (int)strlen(N) == nlen));
+    if (keep) {
+        BcKey key;
+        memset(&key, 0, sizeof key);
+        key.tpix = T.pix; key.drawfn = g_draw_text;
+        key.xo = g_xo; key.yo = g_yo; key.xs = g_xs; key.ys = g_ys; key.alpha = g_draw_alpha;
+        key.tw = T.w; key.th = T.h; key.ablend = g_alphablend; key.dither = g_dither_alpha; key.halign = g_halign;
+        key.valign = g_valign; key.glyph = g_w200_glyph; key.lrtext = g_lr_text; key.thin = g_thin_text;
+        key.bubble = g_lr_bubble; key.room = R.index; key.rect = rect; key.info = info;
+        if (rect) { key.ux = U->x; key.uy = U->y; key.rx = Rb->x; key.dy = D->y; }
+        if (info) {
+            key.hp = hp->r; key.maxhp = maxhp->r; key.lv = lv->r; key.nw = nw; key.nlen = nlen;
+            memcpy(key.N, N, (size_t)nlen);
+        }
+        if (bc_keep.valid && !memcmp(&bc_keep.k, &key, sizeof key)) {
+            same = 1;
+            if (__builtin_expect(check < 0, 0)) { const char *e = getenv("UT_BC_CHECK"); check = e && e[0] == '1'; }
+            if (bc_keep.saved && !check && dr_run_put(bc_keep.run)) goto drawn;
+            /* the second run with this key: its ops are kept below */
+            dr_pos(&n0, &u0);
+        } else {
+            bc_keep.valid = 1; bc_keep.saved = 0;
+            memcpy(&bc_keep.k, &key, sizeof key);
+        }
+    }
+    if (rect) fill_rect_ordered(U->x + 5, U->y + 5, Rb->x, D->y);
+    if (info) {
+        g_draw_color = 16777215;
+        g_draw_font = 7;
+        draw_text_raw(30, 400, N, 1, 1, 0, g_draw_color, g_draw_alpha);
+        g_draw_font = 7;
+        draw_text_raw(30 + nw, 400, bc_tx.lvt, 1, 1, 0, g_draw_color, g_draw_alpha);
+        g_draw_color = 255;
+        bar = maxhp->r * 1.2;
+        fill_rect_ordered(275, 400, 275 + bar, 420);
+        g_draw_color = 65535;
+        fill_rect_ordered(275, 400, 275 + hp->r * 1.2, 420);
+        g_draw_color = 16777215;
+        g_draw_font = 7;
+        draw_text_raw(290 + bar, 400, bc_tx.hpt, 1, 1, 0, g_draw_color, g_draw_alpha);
+    }
+    if (same && dr_rec == 1) {
+        if (check && bc_keep.saved && !dr_run_same(bc_keep.run, n0, u0)) fprintf(stderr, "[bc] the kept ops differ, frame %u\n", (unsigned)g_frame);
+        bc_keep.run = dr_run_save(bc_keep.run, n0, u0);
+        bc_keep.saved = 1;
+    }
+drawn:
+    if (info) {
+        /* the draw state the calls leave, and hpwrite (a string of these bytes that is no literal of the game's
+         * code is the value already) */
+        g_draw_color = 16777215;
+        g_draw_font = 7;
+        if (!(hpw->type == VT_STR && !hpw->s->src && hpw->s->len == bc_tx.hwlen && !memcmp(hpw->s->s, bc_tx.hw, (size_t)bc_tx.hwlen))) {
+            RValue t = rv_str(str_new(bc_tx.hw, bc_tx.hwlen));
+            var_set(hpw, &t);
+            rv_release(&t);
+        }
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ specs 057, 058: obj_hotland_rededge, _x, Draw, Scenery: Reduced
+ * Hotland's glowing red walls: a column of pieces 40 rows apart (058: swaying).  With Scenery: Reduced the engine
+ * holds these objects' pictures (draw.c) and draws them at a steady alpha: mostly the event runs for siner and i. */
+static struct { int init, siner, i; } re;
+static int rededge_draw(Instance *self, int sway) {
+    RValue *siner, *vi;
+    double H = self->image_yscale;
+    int n, nend;
+    if (!g_lite) return 0;
+    if (!re.init) { re.init = 1; re.siner = key_of("siner"); re.i = key_of("i"); }
+    if (re.i < 0 || !real_var(self, re.siner, &siner) || !(vi = ivar(self, re.i))) return 0;
+    if (!(H < 100000.0) || !(H > -1e6)) return 0;
+
+    siner->r = siner->r + 1;
+    nend = loop_end(0, H);
+    if (!g_null_render) {
+        /* (the held objects' alpha is the engine's: 1 - else the event's own) */
+        int steady = !lite_alpha_plain();
+        double sn = siner->r, alpha = steady ? 1 : sway ? 0 : fabs(gm_trig(0, sn / 16));
+        for (n = 0; n < nend; n++) {
+            double px = self->x;
+            if (sway) {
+                px = self->x + gm_trig(1, (sn + (double)(n * 4)) / 12) * 10;
+                if (!steady) alpha = fabs(gm_trig(0, (double)n / 2 - sn / 12));
+            }
+            draw_sprite_ext(n == 0 ? 982 : self->sprite_index, self->image_index, px, self->y + (double)n * 40, 1, 1, 0,
+                            0xFFFFFF, alpha);
+        }
+    }
+    var_num(vi, (double)nend);
+    return 1;
+}
+static int native_rededge_draw(Instance *self) { return rededge_draw(self, 0); }
+static int native_rededge_x_draw(Instance *self) { return rededge_draw(self, 1); }
+
+/* ------------------------------------------------------------ spec 056: obj_hotland_bottomedge, Draw, Scenery: Reduced
+ * Hotland's cliff edges: a row of animated 20 x 20 pieces.  With Scenery: Reduced the animation moves on once a
+ * second; a run of middle pieces is one op while the frame is recorded (dr.c dr_op_srow), pieces off the target are
+ * left out. */
+static struct { int init, siner, i; } be;
+static int native_bottomedge_draw(Instance *self) {
+    RValue *siner, *vi;
+    double W = self->image_xscale, S, vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0, x = self->x, y = self->y, alpha = g_draw_alpha;
+    int sn, n, nend, draw = !g_null_render, cull, rec;
+    if (!g_lite) return 0;
+    if (!be.init) { be.init = 1; be.siner = key_of("siner"); be.i = key_of("i"); }
+    if (be.i < 0 || !real_var(self, be.siner, &siner) || !(vi = ivar(self, be.i))) return 0;
+    if (!dbl_get_int(&siner->r, &sn) || sn < 0 || sn > 1000000) return 0;
+    if (!(W < 100000.0) || !(W > -100000.0)) return 0;
+
+    siner->r = siner->r + 1;
+    S = (double)(15 * ((sn + 1) / 30));
+    cull = draw && view_room_box(8, 0, &vx0, &vy0, &vx1, &vy1);
+    if (cull && (y + 20 < vy0 || y > vy1)) draw = 0;               /* (the whole row off the target) */
+    rec = NATIVE_OPS && dr_rec && T.pix == g_screen.pix && lite_alpha_plain();
+    if (cmp3_d(&W, &d_zero) >= 0) {
+        double w1 = W - 1;
+        int rn = -1;
+        nend = loop_end(0, W);
+        if (draw) {
+            /* the right edge: the n that equals W - 1 as the VM compares (not n = 0, the left edge) */
+            double c = floor(w1 + 0.5);
+            if (c >= 1 && c < nend && num_eq(&c, &w1)) rn = (int)c;
+            for (n = 0; n < nend; ) {
+                if (n == 0) { draw_sprite_ext(980, S, x, y, 1, 1, 0, 0xFFFFFF, alpha); n++; }
+                else if (n == rn) { draw_sprite_ext(983, S, x + (double)n * 20, y, 1, 1, 0, 0xFFFFFF, alpha); n++; }
+                else {
+                    /* a run of bottom pieces [n, e): the ones that can reach the target */
+                    int e = rn > n ? rn : nend, na = n, nb = e, k;
+                    if (cull) {
+                        double fa = (vx0 - 20 - x) / 20, fb = (vx1 - x) / 20;
+                        if (fa > -1e7 && fa < 1e7 && fb > -1e7 && fb < 1e7) {
+                            int ia = (int)floor(fa) - 1, ib = (int)floor(fb) + 2;
+                            if (ia > na) na = ia;
+                            if (ib < nb) nb = ib;
+                        }
+                    }
+                    if (nb > na) {
+                        if (rec) dr_op_srow(979, S, x, na, nb - na, 20, y, 0xFFFFFF, alpha);
+                        else for (k = na; k < nb; k++) draw_sprite_ext(979, S, x + (double)k * 20, y, 1, 1, 0, 0xFFFFFF, alpha);
+                    }
+                    n = e;
                 }
             }
         }
-        gi->x = in->x + radius->r * cs;
-        gi->y = in->y + -radius->r * sn;
-        gi->image_angle = ang;
-    }
-    ivar_set(iv, (double)n);
-    if (cmp3(in->x, 0) < 0) { t = rv_real(-in->hspeed); bvar_set(in, bv_hspeed, -1, &t); }
-    if (cmp3(in->x, (double)R.w) > 0) { t = rv_real(-in->hspeed); bvar_set(in, bv_hspeed, -1, &t); }
-    if (cmp3(slower->r, 1) == 0) {
-        RValue sp;
-        bvar_get(in, bv_speed, -1, &sp);
-        t = rv_real(cmp3(sp.r, 0) > 0 ? sp.r - 0.05 : 0.0);
-        bvar_set(in, bv_speed, -1, &t);
-    }
-    if (cmp3(in->y, 1000) > 0 && cmp3(spec->r, 0) == 0) {
-        ret = rv_real(0);
-        f_idestroy(&ret, 0, &t);                          /* (its Destroy event runs here, as from the VM) */
-    }
-    g_st_native++;
-    return 1;
-}
-
-/* gml_Object_obj_6glove_part_Step_0: if (shakeboy == 1) { shake += 0.2; x += random(shake) - random(shake);
- * y += ... }: nothing to do otherwise (the shaking: the VM) */
-static int k_shakeboy;
-static int nat_glovepart_step(Instance *in) {
-    RValue *sb;
-    if (!real_var(in, k_shakeboy, &sb) || cmp3(sb->r, 1) == 0) return 0;
-    g_st_native++;
-    return 1;
-}
-
-/* ------------------------------------------------------------ the shoe soul's line of stars, skipped frames
- * gml_Object_obj_6shoe_master_Draw_0: siner += 1; type 0: starx -= 8, wrapping at -80 (ioff += 2); type 2:
- * stsp -= 0.2 (not below 0), starx -= stsp; types 0 and 2: 30 stars drawn (i = 0 .. 30), then
- * if (collision_line(-20, yl, room_width + 20, yl, obj_vsflowey_heart, 0, 1)) event_user(1) and the heart
- * kept below the line (yl = stary + sin(siner / 9) * 10).  A hit or a heart above the line (never in the
- * test input): the VM (both looked at first: neither depends on what the event changes before them). */
-static int k_stype, k_starx, k_stary, k_ioff, k_stsp, o_heart;
-static BuiltinFn f_colline;
-static int nat_shoe_null(Instance *in) {
-    RValue *siner, *type, *starx, *stary, *ioff, *stsp, *iv;
-    Instance *h;
-    int stars;
-    if (!g_null_render || !f_colline || o_heart != 1587) return 0;
-    if (!real_var(in, k_siner, &siner) || !real_var(in, k_stype, &type) || !real_var(in, k_starx, &starx) ||
-        !real_var(in, k_stary, &stary) || !real_var(in, k_ioff, &ioff) || !real_var(in, k_stsp, &stsp) ||
-        !(iv = ivar(in, k_i)))
-        return 0;
-    stars = cmp3(type->r, 0) == 0 || cmp3(type->r, 2) == 0;
-    if (stars) {
-        double yl = stary->r + gm_trig(0, (siner->r + 1.0) / 9.0) * 10.0;
-        if (!(h = inst_resolve_first(o_heart)) || cmp3(h->y, yl) < 0) return 0;
-        if (call_bi(f_colline, 7, -20, yl, (double)R.w + 20.0, yl, 1587, 0, 1) > 0.5) return 0;
-    }
-    siner->r = siner->r + 1.0;
-    if (cmp3(type->r, 0) == 0) {
-        starx->r = starx->r - 8.0;
-        if (cmp3(starx->r, -80) < 0) { starx->r = starx->r + 80.0; ioff->r = ioff->r + 2.0; }
-    }
-    if (cmp3(type->r, 2) == 0) {
-        stsp->r = stsp->r - 0.2;
-        if (cmp3(stsp->r, 0) < 0) stsp->r = 0.0;
-        starx->r = starx->r - stsp->r;
-    }
-    if (stars) ivar_set(iv, 30);
-    g_st_native++;
-    return 1;
-}
-
-/* ------------------------------------------------------------ events that would change nothing
- * In the last Flowey fight most eye shots fly on far off, inactive and invisible (memorymode 1).
- * For them two events of every step change nothing: the engine may leave out the tests that would
- * run them (step.c do_outside, do_collisions; what those tests make, boxes, is a cache).  Exact by
- * the event's code (guarded by its hash like the translations):
- *   obj_eyeshot_a Other_0 (outside): if (memorymode == 0) instance_destroy(); if (memorymode == 1) { active = 0;
- *       visible = 0 }   - nothing when memorymode is neither 0 nor 1, or is 1 and active is real +0, visible 0
- *   obj_eyeshot_a Collision_1587 (the heart): if (active == 1 && image_alpha > 0.3) event_inherited()
- *       - nothing while active is a number that is not 1 */
-static int ci_eyeout = -1, ci_eyecol = -1, ci_vinecol = -1, ci_parcol = -1, ci_eyecol_par, s_myinv = -1;
-/* The bullets' collision events with the heart, by their code (natives_init): what makes each do nothing now.  The
- * parents' own code (flowey bullets: 6B9A897F, the souls' bullets: 67FE1B13) does all it does under
- * if (global.my_inv < 0) - nothing while the heart is invulnerable after a hit. */
-enum { NK_NONE, NK_EMPTY, NK_ALPHA, NK_FLAME, NK_TYPEHEAL, NK_TYPE, NK_PARENT };
-static uint8_t *noopk;
-static inline int inv_now(void) {                 /* global.my_inv >= 0 (a whole number: from its sign) */
-    int mi;
-    if (s_myinv < 0 || g_globals[s_myinv].type != VT_REAL) return -1;
-    return whole(g_globals[s_myinv].r, &mi) ? mi >= 0 : cmp3(g_globals[s_myinv].r, 0) >= 0;
-}
-static inline int eqk(const RValue *v, int k, int *res) {   /* v == k as the VM compares; 0 = not a number */
-    int w;
-    if (!v || v->type != VT_REAL) return 0;
-    *res = whole(v->r, &w) ? w == k : cmp3(v->r, (double)k) == 0;
-    return 1;
-}
-/* step.c, the outside pass: a parked eye shot (invisible: inactive) whose memorymode is exactly 1 - its outside event
- * (memorymode 1: active = 0, visible = 0) changes nothing; with memorymode set back to 0 (the eyes' attack 21) it
- * destroys the shot: the usual test then */
-int flite_parked_stays(Instance *in) {
-    RValue *mm = ivar_n(in, 0, k_memorymode);
-    return mm && mm->type == VT_REAL && DBL_HI(&mm->r) == 0x3FF00000u && !DBL_LO(&mm->r);
-}
-int native_noop(int ci, Instance *in) {
-    RValue *v;
-    if (ci < 0) return 0;
-    if (noopk && ci < G.ncode && noopk[ci] >= NK_EMPTY && noopk[ci] != NK_ALPHA) {
-        int inv, e;
-        switch (noopk[ci]) {
-        case NK_EMPTY: return 1;
-        case NK_PARENT: return inv_now() == 1;
-        case NK_FLAME:      /* if (image_index >= 3 && image_index <= 18) event_inherited() */
-            if (cmp3(in->image_index, 3) < 0 || cmp3(in->image_index, 18) > 0) return 1;
-            return inv_now() == 1;
-        case NK_TYPE:       /* if (type == 0) event_inherited() */
-            if (!eqk(ivar_c(in, k_stype), 0, &e)) return 0;
-            if (!e) return 1;
-            return inv_now() == 1;
-        case NK_TYPEHEAL:   /* if (type == 0) event_inherited(); if (type == 1) { the heal } */
-            if (!eqk(ivar_c(in, k_stype), 0, &e)) return 0;
-            if (e) return inv_now() == 1;
-            if (!eqk(ivar_c(in, k_stype), 1, &e)) return 0;
-            return !e;
-        }
-        (void)inv;
-    }
-    if (ci == ci_eyeout) {
-        RValue *mm = ivar_n(in, 0, k_memorymode);
-        if (!mm || mm->type != VT_REAL) return 0;
-        /* (memorymode exactly 1: the comparisons' answers without double arithmetic) */
-        if (dbits(mm->r) != 0x3FF0000000000000ull) {
-            if (cmp3(mm->r, 0) == 0) return 0;
-            if (cmp3(mm->r, 1) != 0) return 1;
-        }
-        if (in->visible) return 0;
-        /* (Lite: an invisible eye shot is a parked one, inactive - see g_flite_park) */
-        if (in->obj == g_flite_park) return 1;
-        v = ivar_n(in, 1, k_active);
-        return v && v->type == VT_REAL && dbits(v->r) == 0;
-    }
-    if (ci == ci_eyecol || ci == ci_vinecol) {
-        int r;
-        v = ivar_n(in, 1, k_active);
-        if (!v || v->type != VT_REAL) return 0;
-        if (dbits(v->r) == 0) return 1;                     /* 0 is not 1 */
-        r = cmp3(v->r, 1) != 0;
-        if (r) return 1;
-        /* active: if (image_alpha > 0.3) event_inherited() - the bullets' parent's collision (ci_parcol), which does
-         * all it does under if (global.my_inv < 0): nothing while the heart is invulnerable after a hit (exact: the same
-         * compares) */
-        if (ci_parcol < 0 || s_myinv < 0 || (ci == ci_eyecol && !ci_eyecol_par)) return 0;
-        if (g_globals[s_myinv].type != VT_REAL) return 0;
-        {
-            /* (my_inv a whole number - it counts 20 down to -1: >= 0 from its sign alone; else the compare) */
-            int mi;
-            if (whole(g_globals[s_myinv].r, &mi) ? mi < 0 : cmp3(g_globals[s_myinv].r, 0) < 0) {
-                /* vulnerable: the event runs if image_alpha > 0.3 (exactly 1: yes) */
-                if (DBL_HI(&in->image_alpha) == 0x3FF00000u && !DBL_LO(&in->image_alpha)) return 0;
-                return cmp3(in->image_alpha, 0.3) <= 0;
+        var_num(vi, (double)nend);
+        if (R.index == 171 && !g_null_render) draw_sprite_ext(978, 0, x, y + 19, 20 * W, 1, 0, 0xFFFFFF, 1);
+        g_draw_color = 0;
+    } else {
+        nend = loop_end(1, -W);
+        if (draw) {
+            draw_sprite_ext(983, S, x - 20, y, 1, 1, 0, 0xFFFFFF, alpha);
+            for (n = 1; n < nend; n++) {
+                double px = (x - (double)n * 20) - 20;
+                if (cull && (px + 20 < vx0 || px > vx1)) continue;
+                draw_sprite_ext(979, S, px, y, 1, 1, 0, 0xFFFFFF, alpha);
             }
-            return 1;
+        }
+        var_num(vi, (double)nend);
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 039: obj_waterdivot_test, Step (the drifting water ripples)
+ * A ripple drifts by a sine and starts again at the room's left when it has left it at the right.  Scenery: Reduced:
+ * the sine from a table of 256 (the ripples then drift a little differently: scenery only). */
+static struct { int init, siner, sinerfactor; } wd;
+/* C's round() of v as an int, for |v| < 1e9: the nearest whole number, halves away from zero.  From floor, which
+ * every build has (the portable ones have no round): v's size and its floor are whole multiples of its last place
+ * and less than 1 apart, so their difference is exact. */
+static int round_away_i(double v) {
+    double a = v < 0 ? -v : v, f = floor(a);
+    int k = (int)f;
+    if (a - f >= 0.5) k++;
+    return v < 0 ? -k : k;
+}
+static int native_waterdivot_step(Instance *self) {
+    RValue *siner, *sf;
+    double T, rw;
+    if (!wd.init) { wd.init = 1; wd.siner = key_of("siner"); wd.sinerfactor = key_of("sinerfactor"); }
+    if (!real_var(self, wd.siner, &siner) || !real_var(self, wd.sinerfactor, &sf)) return 0;
+    if (R.index == 82) return 0;                    /* (room_water1: the VM's) */
+    T = 0;
+    if (g_lite) {
+        static double S[256];
+        static int have;
+        const double K = 256 / (6 * 6.283185307179586);
+        double u = siner->r * K;
+        if (!have) {
+            const double step = 6.283185307179586 / 256;
+            int n;
+            for (n = 0; n < 256; n++) S[n] = gm_trig(0, n * step);
+            have = 1;
+        }
+        if (u > -1e9 && u < 1e9) T = S[round_away_i(u) & 255];
+        else T = gm_trig(0, siner->r / 6);
+    } else T = gm_trig(0, siner->r / 6);
+    self->x = self->x + T * sf->r;
+    siner->r = siner->r + 1;
+    rw = R.w;
+    if (num_gt(&self->x, &rw)) {
+        self->x = -10;
+        if (R.index == 68) self->x = 2300;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 016: obj_6pan_fire, Step (the Flowey fight's pan flames) */
+static int native_panfire_step(Instance *self) {
+    double rh = tx_dbl(R.h);
+    if (num_gt(&self->y, &rh)) return 0;            /* (the flame is destroyed there: the VM's) */
+    if (num_gt(&self->vspeed, &d_zero)) inst_set_depth(self, -13);
+    self->visible = 1;
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 033: obj_amalgambul_parent, End Step
+ * Every Amalgamate bullet: its box against the heart (User Event 6 on a hit), and the end of the enemy's turn. */
+static struct { int init, ok, retry, heart, turntimer, mnfight; BuiltinFn coll; } ab;
+static int native_amalgambul_endstep(Instance *self) {
+    RValue a[7], ret, *tt;
+    BBox b;
+    int near = 0;
+    if (!ab.init || (!ab.ok && ab.retry && --ab.retry == 0)) {
+        ab.init = 1;
+        ab.heart = find_object("obj_heart");
+        ab.coll = builtin_lookup("collision_rectangle");
+        ab.turntimer = global_slot("turntimer"); ab.mnfight = global_slot("mnfight");
+        ab.ok = ab.heart >= 0 && ab.coll && ab.turntimer >= 0 && ab.mnfight >= 0;
+        ab.retry = !ab.ok && ab.heart >= 0 && ab.coll ? 64 : 0;
+    }
+    if (!ab.ok) return 0;
+    {
+        /* a heart whose box the bullet's cannot reach (collide.c inst_far_apart: from their places and sizes, no box
+         * made) is not found: with every heart so, the test finds nothing */
+        Instance *one, **list;
+        int n = coll_list(ab.heart, &one, &list), k;
+        if (n < 0) near = one && one != self && !inst_far_apart(self, one);
+        else {
+            for (k = 0; k < n && !near; k++) near = list[k] != self && !inst_far_apart(self, list[k]);
+            if (list) inst_free_list(list);
         }
     }
-    if (ci == ci_parcol && ci >= 0)                         /* (a bullet that inherits the parent's collision as it is) */
-        return s_myinv >= 0 && g_globals[s_myinv].type == VT_REAL && cmp3(g_globals[s_myinv].r, 0) >= 0;
+    if (near) {
+        /* collision_rectangle(bbox_left, bbox_top, bbox_right, bbox_bottom, obj_heart, false, true), the builtin
+         * itself; the four values as the builtin variables give them */
+        if (inst_bbox(self, &b)) { a[0] = rv_real(b.l); a[1] = rv_real(b.t); a[2] = rv_real(b.r); a[3] = rv_real(b.b); }
+        else { a[0] = rv_real(self->x); a[1] = rv_real(self->y); a[2] = rv_real(self->x); a[3] = rv_real(self->y); }
+        a[4] = rv_real(ab.heart); a[5] = rv_real(0); a[6] = rv_real(1);
+        ret = rv_real(0);
+        ab.coll(&ret, 7, a);
+        if (ret.type == VT_REAL && dbl_gt_half(&ret.r)) {
+            Handler *h = obj_handler(self->obj, EV_OTHER(OTHER_USER0 + 6));
+            if (h) event_perform_handler(self, g_other, h);
+        }
+    }
+    tt = &g_globals[ab.turntimer];
+    if (tt->type == VT_REAL && cmp3_d(&tt->r, &d_zero) <= 0) {
+        RValue t = rv_real(-1);
+        rv_assign(tt, &t);
+        t = rv_real(3);
+        rv_assign(&g_globals[ab.mnfight], &t);
+        inst_destroy(self, 1);
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 031: obj_time, Begin Step, in the Lite and Plain Flowey fight
+ * The input object: the keyboard into the game's control variables, every step.  Only in the fight's Lite and Plain
+ * picture, where its share of a step counts; a joystick, the text skip, F4 and Esc are the VM's. */
+extern uint8_t *g_flite_vis;
+extern int g_flowey_fast, g_flite_exact;
+enum { T_STARTED, T_PAUSED, T_TIME, T_JT, T_J_CH, T_UP, T_DOWN, T_LEFT, T_RIGHT, T_TRY_UP, T_TRY_DOWN, T_TRY_RIGHT,
+       T_TRY_LEFT, T_IDLE, T_IDLE_TIME, T_CANQUIT, T_DEBUG_R, T_SPEC_RTIMER, T_QUIT, T_N };
+static struct { int init, ok, retry, k[T_N], osflavor, debug, cns, cs, cp, flag, writer; } ot;
+static RValue *own_reals3(int slot) {
+    RValue *g = &g_globals[slot], *v;
+    if (g->type != VT_ARR || g->a->ref != 1 || g->a->nrows < 1 || g->a->rows[0].len < 3) return NULL;
+    v = g->a->rows[0].v;
+    return (v[0].type | v[1].type | v[2].type) == VT_REAL ? v : NULL;
+}
+static int native_time_beginstep(Instance *self) {
+    static const char *const nm[T_N] = {"started", "paused", "time", "jt", "j_ch", "up", "down", "left", "right", "try_up",
+        "try_down", "try_right", "try_left", "idle", "idle_time", "canquit", "debug_r", "spec_rtimer", "quit"};
+    static const int real_ones[] = {T_STARTED, T_PAUSED, T_TIME, T_JT, T_J_CH, T_TRY_UP, T_TRY_DOWN, T_TRY_RIGHT, T_TRY_LEFT,
+                                    T_IDLE, T_CANQUIT};
+    static const double d2 = 2, d6 = 6, d8 = 8;
+    static const struct { int key, tryv, dirv; } arrows[4] = {{38, T_TRY_UP, T_UP}, {40, T_TRY_DOWN, T_DOWN},
+                                                              {39, T_TRY_RIGHT, T_RIGHT}, {37, T_TRY_LEFT, T_LEFT}};
+    RValue *v[T_N], *osf, *dbg, *cns, *cs, *cp;
+    int i, N[3], P[3], canquit, idle, was_idle, any;
+    if (!g_flite_vis || g_flowey_fast < 2 || g_flite_exact) return 0;
+    if (!ot.init || (!ot.ok && ot.retry && --ot.retry == 0)) {
+        int keys = 1;
+        ot.init = 1;
+        for (i = 0; i < T_N; i++) if ((ot.k[i] = key_of(nm[i])) < 0) keys = 0;
+        ot.writer = find_object("OBJ_WRITER");
+        ot.osflavor = global_slot("osflavor"); ot.debug = global_slot("debug"); ot.cns = global_slot("control_new_state");
+        ot.cs = global_slot("control_state"); ot.cp = global_slot("control_pressed"); ot.flag = global_slot("flag");
+        ot.ok = keys && ot.osflavor >= 0 && ot.debug >= 0 && ot.cns >= 0 && ot.cs >= 0 && ot.cp >= 0 && ot.flag >= 0;
+        ot.retry = keys && !ot.ok ? 64 : 0;         /* (a global not set yet: asked again later) */
+    }
+    if (!ot.ok) return 0;
+    for (i = 0; i < T_N; i++) {
+        v[i] = ivar(self, ot.k[i]);
+        if (!v[i] && i < T_DEBUG_R) return 0;
+    }
+    for (i = 0; i < (int)(sizeof real_ones / sizeof real_ones[0]); i++) if (v[real_ones[i]]->type != VT_REAL) return 0;
+    if (v[T_IDLE_TIME]->type == VT_STR || v[T_IDLE_TIME]->type == VT_ARR) return 0;
+    osf = &g_globals[ot.osflavor]; dbg = &g_globals[ot.debug];
+    if (osf->type != VT_REAL || dbg->type != VT_REAL || num_is1(&dbg->r)) return 0;
+    if (cmp3_d(&v[T_STARTED]->r, &d_zero) <= 0 || !num_eq(&v[T_J_CH]->r, &d_zero)) return 0;
+    if (!(cns = own_reals3(ot.cns)) || !(cs = own_reals3(ot.cs)) || !(cp = own_reals3(ot.cp))) return 0;
+    if (cns == cs || cns == cp || cs == cp) return 0;
+    N[0] = key_down(90) || key_down(13);
+    N[1] = key_down(88) || key_down(16);
+    N[2] = key_down(67) || key_down(17);
+    if (N[2]) {
+        /* (the text skip: the VM's) */
+        RValue *fl = &g_globals[ot.flag];
+        const RValue *f28;
+        if (fl->type != VT_ARR) return 0;
+        f28 = arr_get(fl->a, 0, 28);
+        if (f28 && f28->type != VT_REAL) return 0;
+        if (f28 && num_is1(&f28->r) && ot.writer >= 0 && inst_resolve_first(ot.writer)) return 0;
+    }
+    if (key_pressed(115)) return 0;
+    canquit = num_is1(&v[T_CANQUIT]->r);
+    if (canquit && (!v[T_DEBUG_R] || !v[T_SPEC_RTIMER] || !v[T_QUIT] || v[T_SPEC_RTIMER]->type != VT_REAL || key_down(27)))
+        return 0;
+
+    if (!dbl_gt_half(&v[T_PAUSED]->r)) v[T_TIME]->r = v[T_TIME]->r + 1;
+    if (cmp3_d(&osf->r, &d2) <= 0) {
+        v[T_JT]->r = v[T_JT]->r + 1;
+        if (cmp3_d(&v[T_JT]->r, &d8) >= 0) v[T_JT]->r = 0;
+    }
+    for (i = 0; i < 3; i++) P[i] = !dbl_gt_half(&cs[i].r) && N[i];
+    for (i = 0; i < 3; i++) { cns[i].r = N[i]; cp[i].r = P[i]; cs[i].r = N[i]; }
+    any = N[0] || N[1] || N[2];
+    for (i = 0; i < 4; i++) {
+        int held = key_down(arrows[i].key), rel = key_released(arrows[i].key), d;
+        RValue *t = v[arrows[i].tryv];
+        if (held) t->r = 1;
+        if (rel) t->r = 0;
+        d = dbl_gt_half(&t->r) ? held : 0;
+        if (rel) d = 0;
+        var_num(v[arrows[i].dirv], d);
+        if (d) any = 1;
+    }
+    idle = !any;
+    was_idle = dbl_gt_half(&v[T_IDLE]->r);
+    if (idle && !was_idle) var_num(v[T_IDLE_TIME], floor(g_current_time_ms));
+    v[T_IDLE]->r = idle;
+    if (canquit) {
+        v[T_SPEC_RTIMER]->r = v[T_SPEC_RTIMER]->r + 1;
+        if (cmp3_d(&v[T_SPEC_RTIMER]->r, &d6) >= 0) var_num(v[T_DEBUG_R], 0);
+        var_num(v[T_QUIT], 0);
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 070: the parked eye shots (the Lite and Plain Flowey fight)
+ * The eye attacks leave about 70 shots far off the screen, parked by the game: inactive and invisible.  Nothing they
+ * do there is ever read, so with the fight's Lite or Plain picture the engine leaves them alone (step.c: no Step
+ * event, motion, animation, collision events of their own, nor - with memorymode 1 - the outside test).
+ * g_park_obj: obj_eyeshot_a while that is on (ffast.c ffast_frame), else -1; a parked shot is an instance of exactly
+ * that object that is not visible (gm.h inst_parked). */
+int g_park_obj = -1;
+static int k_shot[3] = {-2, -2, -2};         /* memorymode, size, active: the eye shots' variables (gm.h shot_nv) */
+#define k_memorymode k_shot[0]
+#define k_shot_active k_shot[2]
+enum { SV_MEMORYMODE, SV_SIZE, SV_ACTIVE };
+void shot_nv_fill(Instance *in) {
+    if (k_shot[0] == -2) { k_shot[0] = key_of("memorymode"); k_shot[1] = key_of("size"); k_shot[2] = key_of("active"); }
+    nv_fill(in, NV_SHOT, k_shot, 3);
+}
+
+/* ------------------------------------------------------------ spec 004: obj_eyeshot_a, Step (the Flowey fight's eye shots)
+ * A shot that has grown stays just under 1 (0.1 added nine times), which the VM calls equal to 1: anything from
+ * 0.999995 up is not "less than 1" (the tolerance is 0.00001), without the VM's comparison. */
+static int native_eyeshot_step(Instance *self) {
+    RValue *size;
+    double s;
+    if (self->obj == g_park_obj && !self->visible) return 1;       /* a parked shot (spec 070): nothing */
+    size = shot_nv(self)[SV_SIZE];
+    if (!size || size->type != VT_REAL) return 0;
+    self->image_angle = self->image_angle + 10;
+    s = size->r;
+    if (!(s >= 0.999995) && num_lt(&size->r, &d_one)) size->r = s = s + 0.1;
+    self->image_xscale = s;
+    self->image_yscale = s;
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 069: events that would change nothing in the last Flowey fight
+ * A hundred bullets and eye shots test every step whether they touch the heart or have left the room, and mostly
+ * the event would change nothing just then (the heart invulnerable after a hit, the shot inactive ..).  step.c
+ * leaves such a test out, in the fight's room while it is drawn the fast way.  The event codes are known by their
+ * byte code hash and their objects (noop_class, made once); noop_now says whether one changes nothing for an
+ * instance at this moment.  Values that are missing or not numbers mean "test as usual". */
+enum { NOOP_NONE, NOOP_ALWAYS, NOOP_INV, NOOP_IMG, NOOP_IMG_INV, NOOP_TYPE_A, NOOP_TYPE_A_INV, NOOP_TYPE_B, NOOP_TYPE_B_INV,
+       NOOP_ACTIVE, NOOP_ACTIVE_HIT, NOOP_OUTSIDE };
+static uint8_t *noop_tab;                   /* per handler (G.handlers) */
+static int noop_made, noop_my_inv = -1, noop_k_type = -1;
+static uint32_t handler_hash(const Handler *h) { return h && h->n == 1 && (unsigned)h->code < (unsigned)G.ncode ? code_hash(h->code) : 0; }
+static void noop_make(void) {
+    int heart = find_object("obj_vsflowey_heart"), P1 = find_object("obj_floweybullet_parent"), P6 = find_object("obj_6bparent");
+    int eyeshot = find_object("obj_eyeshot_a"), gigavine = find_object("obj_gigavine"), o, e, p1ok, p6ok;
+    Handler *h;
+    noop_made = 1;
+    noop_tab = (uint8_t *)xcalloc((size_t)G.nhandlers + 1, 1);
+    noop_k_type = key_of("type");
+    if (heart < 0) return;
+    h = P1 >= 0 ? find_sub_handler(P1, SUB_COLLISION, heart) : NULL;
+    p1ok = h && h->obj == P1 && handler_hash(h) == 0x6B9A897Fu;
+    h = P6 >= 0 ? find_sub_handler(P6, SUB_COLLISION, heart) : NULL;
+    p6ok = h && h->obj == P6 && handler_hash(h) == 0x67FE1B13u;
+    for (o = 0; o < G.nobj; o++) {
+        const Object *ob = &G.obj[o];
+        for (e = 0; e < ob->nsub[SUB_COLLISION]; e++) {
+            uint32_t hash;
+            int cls = NOOP_NONE, hi = ob->sub[SUB_COLLISION][e].h;
+            if (ob->sub[SUB_COLLISION][e].sub != heart || noop_tab[hi]) continue;
+            h = &G.handlers[hi];
+            hash = handler_hash(h);
+            if (hash == 0x850B939Fu) cls = NOOP_ALWAYS;
+            else if (hash == 0x6B9A897Fu && h->obj == P1 && p1ok) cls = NOOP_INV;
+            else if (hash == 0x67FE1B13u && h->obj == P6 && p6ok) cls = NOOP_INV;
+            else if (h->obj == o && ob->parent == P1 && P1 >= 0) {
+                if (hash == 0x90B2FA2Eu) cls = p1ok ? NOOP_IMG_INV : NOOP_IMG;
+                else if (hash == 0x732F2836u && (o == eyeshot || o == gigavine)) cls = p1ok ? NOOP_ACTIVE_HIT : NOOP_ACTIVE;
+            } else if (h->obj == o && ob->parent == P6 && P6 >= 0) {
+                if (hash == 0x332A499Cu) cls = p6ok ? NOOP_TYPE_A_INV : NOOP_TYPE_A;
+                else if (hash == 0x3338752Fu) cls = p6ok ? NOOP_TYPE_B_INV : NOOP_TYPE_B;
+            } else if (h->obj == o && hash == 0x732F2836u && (o == eyeshot || o == gigavine)) cls = NOOP_ACTIVE;
+            /* (a handler several objects share is classed for the object that defines it: the same for all) */
+            noop_tab[hi] = (uint8_t)cls;
+        }
+    }
+    if (eyeshot >= 0) {
+        h = obj_handler(eyeshot, EV_OTHER(OTHER_OUTSIDE));
+        if (h && h->obj == eyeshot && handler_hash(h) == 0x3DC13DA3u) noop_tab[h - G.handlers] = NOOP_OUTSIDE;
+    }
+}
+/* step.c: the class of an event's code (0: none), in the fight drawn the fast way */
+int noop_class(const Handler *h) {
+    if (g_native_off || !h) return 0;
+    if (!noop_made) noop_make();
+    return noop_tab[h - G.handlers];
+}
+/* invulnerable: global.my_inv is a number >= 0.  g_noop_inv keeps the answer (-1: ask again) - step.c forgets it at
+ * the start of a pass and after every event the pass runs (only an event can change the global) */
+int g_noop_inv = -1;
+static int noop_inv(void) {
+    static const double z = 0;
+    RValue *v;
+    if (g_noop_inv >= 0) return g_noop_inv;
+    if (noop_my_inv < 0 && (noop_my_inv = global_slot("my_inv")) < 0) return 0;
+    v = &g_globals[noop_my_inv];
+    return g_noop_inv = v->type == VT_REAL && cmp3_d(&v->r, &z) >= 0;
+}
+/* the event of class cls changes nothing for any instance now */
+int noop_all(int cls) { return cls == NOOP_ALWAYS || (cls == NOOP_INV && noop_inv()); }
+/* the event of class cls would change nothing for this instance now */
+int noop_now(Instance *in, int cls) {
+    static const double d3 = 3, d18 = 18, d03 = 0.3;
+    RValue *v;
+    switch (cls) {
+    case NOOP_ALWAYS: return 1;
+    case NOOP_INV: return noop_inv();
+    case NOOP_IMG: case NOOP_IMG_INV:
+        if (num_lt(&in->image_index, &d3) || num_gt(&in->image_index, &d18)) return 1;
+        return cls == NOOP_IMG_INV && noop_inv();
+    case NOOP_TYPE_A: case NOOP_TYPE_A_INV:
+        if (!real_var(in, noop_k_type, &v)) return 0;
+        if (!num_eq(&v->r, &d_zero)) return 1;
+        return cls == NOOP_TYPE_A_INV && noop_inv();
+    case NOOP_TYPE_B: case NOOP_TYPE_B_INV:
+        if (!real_var(in, noop_k_type, &v)) return 0;
+        if (num_eq(&v->r, &d_zero)) return cls == NOOP_TYPE_B_INV && noop_inv();
+        return !num_is1(&v->r);
+    case NOOP_ACTIVE: case NOOP_ACTIVE_HIT:
+        v = shot_nv(in)[SV_ACTIVE];
+        if (!v || v->type != VT_REAL) return 0;
+        if (!num_is1(&v->r)) return 1;
+        if (cls != NOOP_ACTIVE_HIT) return 0;
+        return noop_inv() || cmp3_d(&in->image_alpha, &d03) <= 0;
+    case NOOP_OUTSIDE: {
+        RValue *act;
+        v = shot_nv(in)[SV_MEMORYMODE];
+        if (!v || v->type != VT_REAL) return 0;
+        if (!num_eq(&v->r, &d_zero) && !num_is1(&v->r)) return 1;
+        if (!num_is1(&v->r) || in->visible) return 0;
+        if (in->obj == g_park_obj) return 1;
+        act = in->nv_v[SV_ACTIVE];
+        return act && act->type == VT_REAL && !(DBL_HI(&act->r) | DBL_LO(&act->r));
+    }
+    }
     return 0;
 }
 
+/* ------------------------------------------------------------ spec 010: obj_floweyarm, Draw (Flowey's arms at rest)
+ * The arm sways and breathes with siner.  Lite / Plain fight with parking on: on a frame that is not drawn the three
+ * values that only place its picture are left as they were (the next drawn frame makes them). */
+static struct { int init, siner, frozen, acon, desperate, growth, ssx, ssy, xr; } fa;
+static int native_floweyarm_draw(Instance *self) {
+    RValue *siner, *frozen, *acon, *desperate, *growth, *ssx, *ssy, *xr;
+    double xs = self->image_xscale;
+    int d, lazy = g_null_render && g_park_obj >= 0;
+    if (!fa.init) {
+        fa.init = 1;
+        fa.siner = key_of("siner"); fa.frozen = key_of("frozen"); fa.acon = key_of("acon"); fa.desperate = key_of("desperate");
+        fa.growth = key_of("growth"); fa.ssx = key_of("ssx"); fa.ssy = key_of("ssy"); fa.xr = key_of("xr");
+    }
+    if (!real_var(self, fa.siner, &siner) || !real_var(self, fa.frozen, &frozen) || !real_var(self, fa.acon, &acon) ||
+        !real_var(self, fa.desperate, &desperate)) return 0;
+    if (fa.growth < 0 || fa.ssx < 0 || fa.ssy < 0 || fa.xr < 0) return 0;
+    growth = ivar(self, fa.growth); ssx = ivar(self, fa.ssx); ssy = ivar(self, fa.ssy); xr = ivar(self, fa.xr);
+    if (!growth || !ssx || !ssy || !xr || !num_eq(&acon->r, &d_zero)) return 0;
+    for (d = 0; d < 2; d++) {
+        double g, sx, sy;
+        if (d == 0 ? !num_eq(&desperate->r, &d_zero) : !num_is1(&desperate->r)) continue;
+        if (num_eq(&frozen->r, &d_zero)) siner->r = siner->r + (d ? 1.2 : 0.8);
+        if (lazy) continue;
+        g = 1 + gm_trig(1, siner->r / 6) * 0.03;
+        sx = (gm_trig(0, siner->r / 3) * (d ? 5 : 4)) * xs;
+        sy = gm_trig(1, siner->r / 3) * (d ? 8 : 4);
+        var_num(growth, g); var_num(ssx, sx); var_num(ssy, sy);
+        if (!g_null_render)
+            draw_sprite_ext(self->sprite_index, self->image_index, self->x - sx, d ? (self->y + sy) + 2 : self->y + sy, xs, g, 0,
+                            (uint32_t)self->image_blend & 0xFFFFFF, 1);
+    }
+    var_num(xr, -xs);
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 014: obj_floweyx_mouth, Draw on frames that are not drawn
+ * On a skipped frame only the mouth's counters change (the drawn frames are the VM's). */
+enum { MO_ONOFF, MO_CON, MO_FROZEN, MO_SINER, MO_DESPERATE, MO_ANIM, MO_MODE, MO_ROTBONUS, MO_XBONUS, MO_YBONUS, MO_LAUGH,
+       MO_LAUGHTIMER, MO_N };
+static struct { int init, k[MO_N], op, cntr, debug; } mo;
+static int native_floweymouth_draw(Instance *self) {
+    static const char *const nm[MO_N] = {"onoff", "con", "frozen", "siner", "desperate", "anim", "mode", "rotbonus", "xbonus",
+        "ybonus", "laugh", "laughtimer"};
+    static const double d2 = 2, d3 = 3, d4 = 4, d5 = 5, d6 = 6, d7 = 7, dm4 = -4, dm8 = -8, d15 = 15, d24 = 24;
+    static const double lt[7][3] = {{-3, -1, 0}, {6, 2, -1}, {18, 4, -3}, {20, 6, -4}, {12, 4, -3}, {6, 2, -2}, {0, 0, 0}};
+    RValue *v[MO_N], *op, *cntr = NULL, *dbg;
+    int i, con4;
+    if (!g_null_render) return 0;
+    if (!mo.init) {
+        mo.init = 1;
+        for (i = 0; i < MO_N; i++) mo.k[i] = key_of(nm[i]);
+        mo.op = key_of("op"); mo.cntr = key_of("cntr");
+        mo.debug = global_slot("debug");
+    }
+    if (mo.debug < 0 || mo.op < 0) return 0;
+    for (i = 0; i < MO_N; i++) if (!real_var(self, mo.k[i], &v[i])) return 0;
+    if (!(op = ivar(self, mo.op))) return 0;
+    con4 = num_eq(&v[MO_CON]->r, &d4);
+    if (con4 && !real_var(self, mo.cntr, &cntr)) return 0;
+    dbg = &g_globals[mo.debug];
+    if (dbg->type != VT_REAL || num_is1(&dbg->r)) return 0;
+    if (num_eq(&v[MO_CON]->r, &d3) || num_eq(&v[MO_CON]->r, &d5) || num_eq(&v[MO_CON]->r, &d7)) return 0;
+
+    v[MO_ONOFF]->r = v[MO_ONOFF]->r + 1;
+    if (num_gt(&v[MO_ONOFF]->r, &d3)) v[MO_ONOFF]->r = 0;
+    g_draw_color = 0;
+    if (con4) cntr->r = cntr->r + 1;
+    if (num_eq(&v[MO_FROZEN]->r, &d_zero)) {
+        v[MO_SINER]->r = v[MO_SINER]->r + 1;
+        if (num_is1(&v[MO_DESPERATE]->r)) v[MO_SINER]->r = v[MO_SINER]->r + 0.4;
+        v[MO_ANIM]->r = v[MO_ANIM]->r + 0.25;
+    }
+    var_num(op, 60);
+    {
+        double *rb = &v[MO_ROTBONUS]->r, *xb = &v[MO_XBONUS]->r, *yb = &v[MO_YBONUS]->r, *md = &v[MO_MODE]->r;
+        if (num_eq(md, &d_zero)) {
+            *rb = num_gt(rb, &d_zero) ? *rb - 5 : 0;
+            *xb = num_gt(xb, &d_zero) ? *xb - 2 : 0;
+            *yb = 0;
+        }
+        if (num_is1(md)) {
+            if (num_gt(yb, &dm4)) *yb = *yb - 2;
+            if (num_lt(xb, &d6)) *xb = *xb + 2;
+            if (num_lt(rb, &d15)) *rb = *rb + 5;
+        }
+        if (num_eq(md, &d2)) {
+            if (num_gt(yb, &dm8)) *yb = *yb - 4;
+            if (num_lt(xb, &d6)) *xb = *xb + 2;
+            if (num_lt(rb, &d24)) *rb = *rb + 8;
+        }
+        if (num_is1(&v[MO_LAUGH]->r)) {
+            double *t = &v[MO_LAUGHTIMER]->r;
+            v[MO_SINER]->r = 0;
+            *t = *t + 1;
+            for (i = 0; i < 7; i++) {
+                double k = i + 1;
+                if (num_eq(t, &k)) { *rb = lt[i][0]; *xb = lt[i][1]; *yb = lt[i][2]; }
+            }
+            if (num_eq(t, &d6)) *t = 1;
+        }
+    }
+    (void)d5; (void)d7;
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 011: obj_floweyx_lefteye, Draw on frames that are not drawn
+ * On a skipped frame only the eye's variables change.  Lite / Plain fight with parking on: the three values that only
+ * place its picture are left out, and the charging eye (con 3, 10) only counts on. */
+static struct { int init, con, frozen, siner, desperate, md, rot, rotx, roty, op, siner2, debug; } le;
+static int native_floweylefteye_draw(Instance *self) {
+    static const double d3 = 3, d4 = 4, d10 = 10;
+    RValue *con, *frozen, *siner, *desperate, *md, *rot, *rotx, *roty, *op, *dbg, *siner2;
+    int lite = g_park_obj >= 0, f0, f4;
+    if (!g_null_render) return 0;
+    if (!le.init) {
+        le.init = 1;
+        le.con = key_of("con"); le.frozen = key_of("frozen"); le.siner = key_of("siner"); le.desperate = key_of("desperate");
+        le.md = key_of("md"); le.rot = key_of("rot"); le.rotx = key_of("rotx"); le.roty = key_of("roty"); le.op = key_of("op");
+        le.siner2 = key_of("siner2");
+        le.debug = global_slot("debug");
+    }
+    if (le.debug < 0 || le.rot < 0 || le.rotx < 0 || le.roty < 0 || le.op < 0) return 0;
+    if (!real_var(self, le.con, &con) || !real_var(self, le.frozen, &frozen) || !real_var(self, le.siner, &siner) ||
+        !real_var(self, le.desperate, &desperate) || !real_var(self, le.md, &md)) return 0;
+    rot = ivar(self, le.rot); rotx = ivar(self, le.rotx); roty = ivar(self, le.roty); op = ivar(self, le.op);
+    if (!rot || !rotx || !roty || !op) return 0;
+    dbg = &g_globals[le.debug];
+    if (dbg->type != VT_REAL || num_is1(&dbg->r)) return 0;
+    if (!num_eq(&con->r, &d_zero)) {
+        /* (Lite: the charging eye) */
+        if (!lite || !(num_eq(&con->r, &d3) || num_eq(&con->r, &d10)) || !real_var(self, le.siner2, &siner2)) return 0;
+        siner2->r = siner2->r + 1.2;
+        md->r = 1;
+        var_num(op, 250);
+        return 1;
+    }
+    f0 = num_eq(&frozen->r, &d_zero);
+    f4 = num_eq(&frozen->r, &d4);
+    if (f0) {
+        siner->r = siner->r + 1;
+        if (num_is1(&desperate->r)) siner->r = siner->r + 0.1;
+    } else if (!f4) {
+        double r1 = gm_random(6), r2 = gm_random(6);
+        self->x = (self->xstart + r1) - r2;
+    }
+    if (!lite) {
+        var_num(rot, gm_trig(0, siner->r / 3) * 4);
+        var_num(rotx, gm_trig(0, siner->r / 4) * 3);
+        var_num(roty, gm_trig(1, siner->r / 4) * 3);
+    }
+    if (num_eq(&md->r, &d_zero) && num_is1(&desperate->r) && !f0 && !f4) { (void)gm_random(2); (void)gm_random(3); }
+    var_num(op, 250);
+    return 1;
+}
+
+/* ------------------------------------------------------------ specs 006, 007, 008: obj_sidestalk, obj_bgpipe, obj_vines_flowey, Draw
+ * Three decorations of Flowey's body that sway with their siner: one, three and three sprites. */
+static struct { int init, siner, frozen, growth, ssx, ssy; } ss;
+static int native_sidestalk_draw(Instance *self) {
+    RValue *siner, *frozen, *growth, *ssx, *ssy;
+    double g, sx, sy, xs = self->image_xscale;
+    int f0;
+    if (!ss.init) {
+        ss.init = 1;
+        ss.siner = key_of("siner"); ss.frozen = key_of("frozen"); ss.growth = key_of("growth"); ss.ssx = key_of("ssx");
+        ss.ssy = key_of("ssy");
+    }
+    if (!real_var(self, ss.siner, &siner) || !real_var(self, ss.frozen, &frozen) || ss.growth < 0 || ss.ssx < 0 || ss.ssy < 0)
+        return 0;
+    growth = ivar(self, ss.growth); ssx = ivar(self, ss.ssx); ssy = ivar(self, ss.ssy);
+    if (!growth || !ssx || !ssy) return 0;
+    f0 = num_eq(&frozen->r, &d_zero);
+    if (f0) siner->r = siner->r + 1;
+    g = 1 + gm_trig(1, siner->r / 5) * 0.01;
+    sx = (gm_trig(0, siner->r / 3) * 2) * xs;
+    sy = gm_trig(1, siner->r / 3) * 2;
+    var_num(growth, g); var_num(ssx, sx); var_num(ssy, sy);
+    self->image_speed = f0 ? 3 : 1;
+    if (!g_null_render)
+        draw_sprite_ext(self->sprite_index, self->image_index, self->x - sx, self->y + sy, xs, g, 0,
+                        (uint32_t)self->image_blend & 0xFFFFFF, 1);
+    return 1;
+}
+enum { BP_MSIN, BP_YSIN, BP_GROWTH, BP_MSIN2, BP_YSIN2, BP_GROWTH2, BP_MSIN3, BP_YSIN3, BP_GROWTH3, BP_BLEND3, BP_N };
+static struct { int init, siner, frozen, k[BP_N]; } bp;
+static int native_bgpipe_draw(Instance *self) {
+    static const char *const nm[BP_N] = {"msin", "ysin", "growth", "msin2", "ysin2", "growth2", "msin3", "ysin3", "growth3",
+        "blend3"};
+    RValue *siner, *frozen, *v[BP_N];
+    double sv, w[BP_N], xs = self->image_xscale;
+    uint32_t b3;
+    int i, c1 = self->image_blend, r, g, b;
+    if (!bp.init) {
+        bp.init = 1;
+        bp.siner = key_of("siner"); bp.frozen = key_of("frozen");
+        for (i = 0; i < BP_N; i++) bp.k[i] = key_of(nm[i]);
+    }
+    if (!real_var(self, bp.siner, &siner) || !real_var(self, bp.frozen, &frozen)) return 0;
+    for (i = 0; i < BP_N; i++) if (bp.k[i] < 0 || !(v[i] = ivar(self, bp.k[i]))) return 0;
+    if (num_eq(&frozen->r, &d_zero)) siner->r = siner->r + 1;
+    sv = siner->r;
+    w[BP_MSIN] = gm_trig(0, sv / 9) * 2; w[BP_YSIN] = gm_trig(1, sv / 8) * 1; w[BP_GROWTH] = gm_trig(0, sv / 7) * 0.012;
+    w[BP_MSIN2] = gm_trig(0, sv / 10) * 1.5; w[BP_YSIN2] = gm_trig(1, sv / 9) * 0.8; w[BP_GROWTH2] = gm_trig(0, sv / 8) * 0.01;
+    w[BP_MSIN3] = gm_trig(0, sv / 11) * 1; w[BP_YSIN3] = gm_trig(1, sv / 10) * 0.5; w[BP_GROWTH3] = gm_trig(0, sv / 9) * 0.005;
+    /* merge_color(image_blend, 0, 0.4) */
+    r = (int)((c1 & 255) * (1 - 0.4) + 0 * 0.4);
+    g = (int)(((c1 >> 8) & 255) * (1 - 0.4) + 0 * 0.4);
+    b = (int)(((c1 >> 16) & 255) * (1 - 0.4) + 0 * 0.4);
+    b3 = (uint32_t)((r & 255) | ((g & 255) << 8) | ((b & 255) << 16));
+    w[BP_BLEND3] = b3;
+    for (i = 0; i < BP_N; i++) var_num(v[i], w[i]);
+    if (!g_null_render) {
+        int spr = self->sprite_index;
+        double sub = self->image_index, x = self->x, y = self->y;
+        draw_sprite_ext(spr, sub, x + (w[BP_MSIN3] - 60) * xs, (y + w[BP_YSIN3]) - 20, w[BP_GROWTH3] + xs, 1, 0, b3, 1);
+        draw_sprite_ext(spr, sub, x + (w[BP_MSIN2] - 40) * xs, (y + w[BP_YSIN2]) - 10, w[BP_GROWTH2] + xs, 1, 0, b3, 1);
+        draw_sprite_ext(spr, sub, x + w[BP_MSIN] * xs, y + w[BP_YSIN], w[BP_GROWTH] + xs, 1, 0, (uint32_t)c1 & 0xFFFFFF, 1);
+    }
+    return 1;
+}
+enum { VF_GROWTH, VF_GROWTH2, VF_GROWTH3, VF_SSX, VF_SSX2, VF_SSX3, VF_N };
+static struct { int init, siner, frozen, k[VF_N]; } vf;
+static int native_vinesflowey_draw(Instance *self) {
+    static const char *const nm[VF_N] = {"growth", "growth2", "growth3", "ssx", "ssx2", "ssx3"};
+    RValue *siner, *frozen, *v[VF_N];
+    double sv, w[VF_N], xs = self->image_xscale;
+    int i;
+    if (!vf.init) {
+        vf.init = 1;
+        vf.siner = key_of("siner"); vf.frozen = key_of("frozen");
+        for (i = 0; i < VF_N; i++) vf.k[i] = key_of(nm[i]);
+    }
+    if (!real_var(self, vf.siner, &siner) || !real_var(self, vf.frozen, &frozen)) return 0;
+    for (i = 0; i < VF_N; i++) if (vf.k[i] < 0 || !(v[i] = ivar(self, vf.k[i]))) return 0;
+    if (num_eq(&frozen->r, &d_zero)) siner->r = siner->r + 1;
+    sv = siner->r;
+    w[VF_GROWTH] = 1 + gm_trig(0, sv / 6) * 0.05;
+    w[VF_GROWTH2] = 1 + gm_trig(1, sv / 6) * 0.05;
+    w[VF_GROWTH3] = 1 - gm_trig(0, sv / 7) * 0.05;
+    w[VF_SSX] = (gm_trig(0, sv / 4) * 2) * xs;
+    w[VF_SSX2] = (gm_trig(0, sv / 5) * 1) * xs;
+    w[VF_SSX3] = (gm_trig(1, sv / 6) * 0.5) * xs;
+    for (i = 0; i < VF_N; i++) var_num(v[i], w[i]);
+    if (!g_null_render) {
+        uint32_t col = (uint32_t)self->image_blend & 0xFFFFFF;
+        double sub = self->image_index, x = self->x, y = self->y;
+        draw_sprite_ext(2298, sub, (x - w[VF_SSX3]) + 20, y, xs, w[VF_GROWTH3], 0, col, 1);
+        draw_sprite_ext(2297, sub, (x - w[VF_SSX2]) - 20, y, xs, w[VF_GROWTH2], 0, col, 1);
+        draw_sprite_ext(2296, sub, x - w[VF_SSX], y, xs, w[VF_GROWTH], 0, col, 1);
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 009: obj_flowey_bgdraw, Draw (the Flowey fight's moving backgrounds) */
+static struct { int init, siner, i, siner2; } bgd;
+static int native_floweybgdraw_draw(Instance *self) {
+    RValue *siner, *vi, *s2, t;
+    int k;
+    if (!bgd.init) { bgd.init = 1; bgd.siner = key_of("siner"); bgd.i = key_of("i"); bgd.siner2 = key_of("siner2"); }
+    if (!real_var(self, bgd.siner, &siner) || bgd.i < 0 || bgd.siner2 < 0) return 0;
+    vi = ivar(self, bgd.i); s2 = ivar(self, bgd.siner2);
+    if (!vi || !s2) return 0;
+    for (k = 0; k < 8; k++) {
+        double q = siner->r + (double)k, v = gm_trig(0, q / 8);
+        var_num(s2, q);
+        t = rv_real(0.5 + v * 0.4);
+        bvar_set(self, BV_background_alpha, k, &t);
+        t = rv_real(0);
+        bvar_get(self, BV_background_x, k, &t);
+        t.r = t.r + v * 1;
+        bvar_set(self, BV_background_x, k, &t);
+    }
+    var_num(vi, 8);
+    siner->r = siner->r + 1;
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 018: obj_6shoe_musicnote, Step (the shoe soul's notes) */
+static int native_musicnote_step(Instance *self) {
+    static int k_siner = -2;
+    RValue *siner;
+    double q;
+    if (k_siner == -2) k_siner = key_of("siner");
+    if (!real_var(self, k_siner, &siner)) return 0;
+    siner->r = siner->r + 1;
+    q = siner->r / 3;
+    self->x = self->x + gm_trig(0, q);
+    self->y = self->y + gm_trig(1, q);
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 025: obj_6shoe_master, Draw on frames that are not drawn
+ * On a skipped frame the line of stars only moves on; a heart at the line (or above it) is the VM's. */
+static struct { int init, ok, siner, type, starx, stary, ioff, stsp, i; BuiltinFn line; } sm;
+static int native_shoemaster_draw(Instance *self) {
+    static const double d2 = 2, dm80 = -80;
+    enum { O_HEART = 1587 };
+    RValue *siner, *type, *starx, *stary, *ioff, *stsp, *vi;
+    int t0, t2;
+    if (!g_null_render) return 0;
+    if (!sm.init) {
+        sm.init = 1;
+        sm.siner = key_of("siner"); sm.type = key_of("type"); sm.starx = key_of("starx"); sm.stary = key_of("stary");
+        sm.ioff = key_of("ioff"); sm.stsp = key_of("stsp"); sm.i = key_of("i");
+        sm.line = builtin_lookup("collision_line");
+        sm.ok = sm.line && sm.i >= 0 && obj_named(O_HEART, "obj_vsflowey_heart");
+    }
+    if (!sm.ok) return 0;
+    if (!real_var(self, sm.siner, &siner) || !real_var(self, sm.type, &type) || !real_var(self, sm.starx, &starx) ||
+        !real_var(self, sm.stary, &stary) || !real_var(self, sm.ioff, &ioff) || !real_var(self, sm.stsp, &stsp) ||
+        !(vi = ivar(self, sm.i))) return 0;
+    t0 = num_eq(&type->r, &d_zero);
+    t2 = num_eq(&type->r, &d2);
+    if (t0 || t2) {
+        /* the line where the stars will be: a heart on it or above it makes the event do more */
+        double yl = stary->r + gm_trig(0, (siner->r + 1) / 9) * 10;
+        Instance *heart = inst_resolve_first(O_HEART);
+        RValue a[7], ret;
+        if (!heart || num_lt(&heart->y, &yl)) return 0;
+        a[0] = rv_real(-20); a[1] = rv_real(yl); a[2] = rv_real((double)R.w + 20); a[3] = rv_real(yl);
+        a[4] = rv_real(O_HEART); a[5] = rv_real(0); a[6] = rv_real(1);
+        ret = rv_real(0);
+        sm.line(&ret, 7, a);
+        if (ret.type != VT_REAL || dbl_gt_half(&ret.r)) return 0;
+    }
+    siner->r = siner->r + 1;
+    if (t0) {
+        starx->r = starx->r - 8;
+        if (num_lt(&starx->r, &dm80)) { starx->r = starx->r + 80; ioff->r = ioff->r + 2; }
+    }
+    if (t2) {
+        stsp->r = stsp->r - 0.2;
+        if (num_lt(&stsp->r, &d_zero)) stsp->r = 0;
+        starx->r = starx->r - stsp->r;
+    }
+    if (t0 || t2) var_num(vi, 30);
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 019: obj_6book_wordbullet, Draw (the book soul's flying words) */
+static struct { int init, counter, width, factor, type, shake, word, language; } wb;
+static int native_wordbullet_draw(Instance *self) {
+    static const double d2 = 2, d405 = 405, d120 = 120;
+    RValue *counter, *width, *factor, *type, *shake, *word, *lang;
+    double w;
+    GMStr *ws;
+    if (!wb.init) {
+        wb.init = 1;
+        wb.counter = key_of("counter"); wb.width = key_of("width"); wb.factor = key_of("factor"); wb.type = key_of("type");
+        wb.shake = key_of("shake"); wb.word = key_of("word");
+        wb.language = global_slot("language");
+    }
+    if (wb.language < 0 || wb.word < 0) return 0;
+    lang = &g_globals[wb.language];
+    if (lang->type != VT_STR || !strcmp(lang->s->s, "ja")) return 0;
+    if (!real_var(self, wb.counter, &counter) || !real_var(self, wb.width, &width) || !real_var(self, wb.factor, &factor) ||
+        !real_var(self, wb.type, &type) || !real_var(self, wb.shake, &shake)) return 0;
+    word = ivar(self, wb.word);
+    if (!word || word->type != VT_STR || !word->s->len) return 0;
+
+    counter->r = counter->r + 1;
+    g_draw_font = 2;
+    ws = word->s;
+    w = text_width(ws->s);
+    width->r = w;
+    factor->r = dbl_nonzero(&w) ? 100 / w : 0;
+    g_draw_color = (uint32_t)self->image_blend & 0xFFFFFF;
+    draw_text_raw(self->x, self->y, ws->s, factor->r, 4.2, 0, g_draw_color, g_draw_alpha);
+    if (num_gt(&self->hspeed, &d_zero) && num_gt(&self->x, &d405)) inst_destroy(self, 1);
+    if (num_lt(&self->hspeed, &d_zero) && num_lt(&self->x, &d120)) inst_destroy(self, 1);
+    /* (the Destroy event may have made variables: the entries again) */
+    if (real_var(self, wb.type, &type) && num_eq(&type->r, &d2) && real_var(self, wb.shake, &shake)) {
+        double r1, r2;
+        shake->r = shake->r + 0.2;
+        r1 = gm_random(shake->r); r2 = gm_random(shake->r);
+        self->x = self->x + (r1 - r2);
+        r1 = gm_random(shake->r); r2 = gm_random(shake->r);
+        self->y = self->y + (r1 - r2);
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 020: obj_6book_master, Draw (the book soul's columns of pages) */
+static struct { int init, ok, i, booky, booky2, con; } bm;
+static int native_bookmaster_draw(Instance *self) {
+    static const double d245 = 245, d382 = 382, d138 = 138, d170 = 170, dm170 = -170;
+    enum { O_HEART = 1587, SPR_BOOK = 2329 };
+    RValue *vi, *booky, *booky2, *con;
+    Instance *heart;
+    int k;
+    if (!bm.init) {
+        bm.init = 1;
+        bm.i = key_of("i"); bm.booky = key_of("booky"); bm.booky2 = key_of("booky2"); bm.con = key_of("con");
+        bm.ok = obj_named(O_HEART, "obj_vsflowey_heart");
+    }
+    if (!bm.ok) return 0;
+    if (!real_var(self, bm.i, &vi) || !real_var(self, bm.booky, &booky) || !real_var(self, bm.booky2, &booky2) ||
+        !real_var(self, bm.con, &con) || !num_eq(&con->r, &d_zero)) return 0;
+    /* (the event keeps the heart between the columns: at their edge the VM's) */
+    heart = inst_resolve_first(O_HEART);
+    if (!heart || num_lt(&heart->x, &d245) || num_gt(&heart->x, &d382) || num_lt(&heart->y, &d138)) return 0;
+    if (!g_null_render)
+        for (k = 0; k < 6; k++) {
+            draw_sprite_ext(SPR_BOOK, self->image_index, 100, (double)(-170 + 170 * k) + booky->r, 2, 2, 0, 0xFFFFFF, 1);
+            draw_sprite_ext(SPR_BOOK, self->image_index, 540, (double)(170 * k) + booky2->r, -2, -2, 0, 0xFFFFFF, 1);
+        }
+    vi->r = 6;
+    booky->r = booky->r + 4;
+    booky2->r = booky2->r - 4;
+    if (num_gt(&booky->r, &d170)) booky->r = booky->r - 170;
+    if (num_lt(&booky2->r, &dm170)) booky2->r = booky2->r + 170;
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 026: obj_6glove_part, Step (a glove of the rings)
+ * Nearly always the event does nothing; the shaking glove (random numbers) is the VM's. */
+static int native_glovepart_step(Instance *self) {
+    static int k_shakeboy = -2;
+    RValue *sb;
+    if (k_shakeboy == -2) k_shakeboy = key_of("shakeboy");
+    return real_var(self, k_shakeboy, &sb) && !num_is1(&sb->r);
+}
+
+/* ------------------------------------------------------------ spec 029: obj_flowey_master, Draw, in the Lite and Plain fight
+ * The fight's overlay in its usual state: the darkness of the soul segments and the HP bar. */
+enum { FM_SAVETIMER, FM_LOADTIMER, FM_DARKMODE, FM_PD, FM_DRAWHP, FM_DCON, FM_INTROCON, FM_TURNTURN, FM_N };
+static struct { int init, k[FM_N], language, debug, my_hp; } fm;
+static int native_floweymaster_draw(Instance *self) {
+    static const char *const nm[FM_N] = {"savetimer", "loadtimer", "darkmode", "pd", "drawhp", "dcon", "introcon", "turnturn"};
+    static const double d2 = 2;
+    RValue *v[FM_N], *lang, *dbg, *hp = NULL;
+    double t;
+    int i, drawhp;
+    if (g_flowey_fast < 2 || g_flite_exact) return 0;
+    if (!fm.init) {
+        fm.init = 1;
+        for (i = 0; i < FM_N; i++) fm.k[i] = key_of(nm[i]);
+        fm.language = global_slot("language"); fm.debug = global_slot("debug"); fm.my_hp = global_slot("my_hp");
+    }
+    if (fm.language < 0 || fm.debug < 0) return 0;
+    for (i = 0; i < FM_N; i++) if (!real_var(self, fm.k[i], &v[i])) return 0;
+    lang = &g_globals[fm.language]; dbg = &g_globals[fm.debug];
+    if (lang->type != VT_STR || !strcmp(lang->s->s, "ja") || dbg->type != VT_REAL || num_is1(&dbg->r)) return 0;
+    t = v[FM_SAVETIMER]->r - 1;
+    if (num_gt(&t, &d_zero)) return 0;
+    t = v[FM_LOADTIMER]->r - 1;
+    if (num_gt(&t, &d_zero)) return 0;
+    if (!num_eq(&v[FM_DARKMODE]->r, &d_zero) && !num_eq(&v[FM_DARKMODE]->r, &d2)) return 0;
+    if (num_is1(&v[FM_PD]->r) || num_gt(&v[FM_DCON]->r, &d_zero) || num_gt(&v[FM_INTROCON]->r, &d_zero)) return 0;
+    drawhp = num_is1(&v[FM_DRAWHP]->r);
+    if (drawhp) {
+        if (fm.my_hp < 0 && (fm.my_hp = global_slot("my_hp")) < 0) return 0;
+        hp = &g_globals[fm.my_hp];
+        if (hp->type != VT_REAL) return 0;
+    }
+
+    g_draw_color = 16777215;
+    g_draw_font = 2;
+    v[FM_SAVETIMER]->r = v[FM_SAVETIMER]->r - 1;
+    v[FM_LOADTIMER]->r = v[FM_LOADTIMER]->r - 1;
+    if (num_gt(&v[FM_DARKMODE]->r, &d_zero)) {
+        g_draw_color = 0;
+        prim_rect(-20, -20, 700, 500, g_draw_color, g_draw_alpha, 0);       /* (on every frame: ffast.c looks at it) */
+    }
+    g_draw_alpha = 1;
+    if (drawhp) {
+        g_draw_color = 128;
+        if (!g_null_render) prim_rect(295, 450, 345, 470, g_draw_color, g_draw_alpha, 0);
+        g_draw_color = 65535;
+        if (!g_null_render && num_gt(&hp->r, &d_zero)) prim_rect(295, 450, 295 + hp->r, 470, g_draw_color, g_draw_alpha, 0);
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 032: obj_strangeman_butterfly, Step (battle 83's butterflies) */
+static int native_butterfly_step(Instance *self) {
+    static int k_siner = -2;
+    RValue *siner;
+    double q;
+    if (k_siner == -2) k_siner = key_of("siner");
+    if (!real_var(self, k_siner, &siner)) return 0;
+    self->image_angle = *inst_direction(self);
+    q = siner->r / 2;
+    self->x = self->x + gm_trig(0, q) * 2;
+    self->y = self->y + gm_trig(1, q) * 2;
+    siner->r = siner->r + gm_random(2);
+    return 1;
+}
+
+/* ------------------------------------------------------------ specs 063, 064: the scripts scr_depth and scr_npc_anim
+ * Every NPC, sign and readable object calls them in its Begin Step: the draw order from the y position, and the
+ * talking animation (nothing while the NPC is not talking). */
+static int native_scr_depth(Instance *self) {
+    RValue h;
+    if (!self) return 0;
+    h = rv_real(0);
+    bvar_get(self, BV_sprite_height, -1, &h);
+    inst_set_depth(self, 50000 - (self->y * 10 + (h.type == VT_REAL ? h.r : 0) * 10));
+    return 1;
+}
+static int native_scr_npc_anim(Instance *self) {
+    static const double d3 = 3;
+    static int k_tt = -2, k_myinteract;
+    RValue *tt, *mi;
+    if (!self) return 0;
+    if (k_tt == -2) { k_tt = key_of("tt"); k_myinteract = key_of("myinteract"); }
+    if (k_tt < 0 || !(tt = ivar(self, k_tt)) || !real_var(self, k_myinteract, &mi) || num_eq(&mi->r, &d3)) return 0;
+    var_num(tt, 0);
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 012: obj_floweyx_flipeye, Draw on frames that are not drawn
+ * As the left eye (spec 011): on a skipped frame only a few variables change. */
+static struct { int init, con, frozen, siner, desperate, op, siner2, md, debug; } fe;
+static int native_floweyflipeye_draw(Instance *self) {
+    static const double d3 = 3, d4 = 4, d10 = 10;
+    RValue *con, *frozen, *siner, *desperate, *op, *dbg;
+    int f0;
+    if (!g_null_render) return 0;
+    if (!fe.init) {
+        fe.init = 1;
+        fe.con = key_of("con"); fe.frozen = key_of("frozen"); fe.siner = key_of("siner"); fe.desperate = key_of("desperate");
+        fe.op = key_of("op"); fe.siner2 = key_of("siner2"); fe.md = key_of("md");
+        fe.debug = global_slot("debug");
+    }
+    if (fe.debug < 0 || fe.op < 0) return 0;
+    if (!real_var(self, fe.con, &con) || !real_var(self, fe.frozen, &frozen) || !real_var(self, fe.siner, &siner) ||
+        !real_var(self, fe.desperate, &desperate) || !(op = ivar(self, fe.op))) return 0;
+    dbg = &g_globals[fe.debug];
+    if (dbg->type != VT_REAL || num_is1(&dbg->r)) return 0;
+    f0 = num_eq(&frozen->r, &d_zero);
+    if (!num_eq(&con->r, &d_zero)) {
+        /* (Lite / Plain with parking on: the charging eye only counts on) */
+        RValue *siner2, *md;
+        if (g_park_obj < 0 || !(num_eq(&con->r, &d3) || num_eq(&con->r, &d10))) return 0;
+        if (!real_var(self, fe.siner2, &siner2) || fe.md < 0 || !(md = ivar(self, fe.md))) return 0;
+        siner2->r = siner2->r + 1.2;
+        var_num(md, 1);
+        if (num_is1(&desperate->r) && f0) siner->r = siner->r + 0.5;
+        var_num(op, 126);
+        return 1;
+    }
+    if (f0) siner->r = siner->r + 1;
+    else if (!num_eq(&frozen->r, &d4)) {
+        double r1 = gm_random(4), r2 = gm_random(4);
+        self->y = (self->ystart + r1) - r2;
+    }
+    if (num_is1(&desperate->r) && f0) siner->r = siner->r + 0.5;
+    var_num(op, 126);
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 013: obj_floweyx_tv, Draw in its usual mode (Flowey's TV screen)
+ * The static and its animation: on frames that are not drawn, and on drawn frames too with the Lite or Plain picture. */
+enum { TV_TVMODE, TV_ANIM, TV_ANIMSPEED, TV_ANIMCHOICE, TV_ANIMTIMER, TV_SINER, TV_OVERNOISER, TV_SHUDDER, TV_N };
+static struct { int init, k[TV_N], size; } tv;
+/* draw_sprite_ext's subimage: below 0 it is the instance's image_index */
+static inline double sub_or_index(const Instance *in, double sub) {
+    return (DBL_HI(&sub) >> 31) && dbl_nonzero(&sub) && sub == sub ? in->image_index : sub;
+}
+static int native_floweytv_draw(Instance *self) {
+    static const char *const nm[TV_N] = {"tvmode", "anim", "animspeed", "animchoice", "animtimer", "siner", "overnoiser",
+        "shudder"};
+    static const double d100 = 100, d106 = 106;
+    RValue *v[TV_N], *size = NULL;
+    double r1, r2, r3, r4, t, sz = 0;
+    int i, draw = !g_null_render;
+    if (draw && (g_flowey_fast < 2 || g_flite_exact)) return 0;
+    if (!tv.init) {
+        tv.init = 1;
+        for (i = 0; i < TV_N; i++) tv.k[i] = key_of(nm[i]);
+        tv.size = key_of("size");
+    }
+    for (i = 0; i < TV_N; i++) if (!real_var(self, tv.k[i], &v[i])) return 0;
+    if (draw) { if (!real_var(self, tv.size, &size)) return 0; sz = size->r; }
+    if (!num_eq(&v[TV_TVMODE]->r, &d_zero) || num_gt(&v[TV_OVERNOISER]->r, &d_zero) || num_gt(&v[TV_SHUDDER]->r, &d_zero)) return 0;
+
+    r1 = gm_random(0.1); r2 = gm_random(0.1); r3 = gm_random(4); r4 = gm_random(4);
+    if (draw)
+        draw_sprite_ext(2310, sub_or_index(self, v[TV_ANIM]->r), (self->x + 20) + r4, (self->y + 50) + r3, (sz + 0.9) + r2,
+                        (sz + r1) + 0.4, 0, 0xFFFFFF, 1);
+    v[TV_ANIM]->r = v[TV_ANIM]->r + v[TV_ANIMSPEED]->r;
+    t = v[TV_ANIMCHOICE]->r + 1;
+    if (num_gt(&v[TV_ANIM]->r, &t)) v[TV_ANIMSPEED]->r = -v[TV_ANIMSPEED]->r;
+    t = v[TV_ANIMCHOICE]->r - 1;
+    if (num_lt(&v[TV_ANIM]->r, &t)) v[TV_ANIMSPEED]->r = -v[TV_ANIMSPEED]->r;
+    v[TV_ANIMTIMER]->r = v[TV_ANIMTIMER]->r + 1;
+    if (num_gt(&v[TV_ANIMTIMER]->r, &d100)) {
+        double f;
+        r1 = gm_random(0.1); r2 = gm_random(0.1); r3 = gm_random(4); r4 = gm_random(4);
+        f = gm_random(3);
+        if (draw)
+            draw_sprite_ext(2309, sub_or_index(self, f), (self->x + 20) + r4, (self->y + 50) + r3, (sz + 0.8) + r2,
+                            (sz + r1) + 0.4, 0, 0xFFFFFF, 1);
+        v[TV_ANIMCHOICE]->r = floor(gm_random(100) + 0.5);
+        v[TV_ANIM]->r = v[TV_ANIMCHOICE]->r;
+        if (num_gt(&v[TV_ANIMTIMER]->r, &d106)) v[TV_ANIMTIMER]->r = 0;
+    }
+    if (draw)
+        draw_sprite_ext(self->sprite_index, self->image_index, self->x, self->y + gm_trig(0, v[TV_SINER]->r / 3) * 1, 1, 1, 0,
+                        0xFFFFFF, g_draw_alpha);
+    v[TV_SINER]->r = v[TV_SINER]->r + 1;
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 022: obj_6pan, Draw on frames that are not drawn (the frying pans)
+ * A pan swings and counts towards its throw; the throw itself (flames made) is the VM's. */
+static struct { int init, siner, ss, rot, counter, num, xox, yoy; } pn;
+static int native_pan_draw(Instance *self) {
+    static const double d3 = 3, d12 = 12, d57 = 57, d60 = 60, d62 = 62, d63 = 63, d67 = 67, d70 = 70, d72 = 72;
+    RValue *siner, *ss, *rot, *counter, *num, *xox, *yoy;
+    double c, a;
+    if (!g_null_render) return 0;
+    if (!pn.init) {
+        pn.init = 1;
+        pn.siner = key_of("siner"); pn.ss = key_of("ss"); pn.rot = key_of("rot"); pn.counter = key_of("counter");
+        pn.num = key_of("num"); pn.xox = key_of("xox"); pn.yoy = key_of("yoy");
+    }
+    if (!real_var(self, pn.siner, &siner) || !real_var(self, pn.ss, &ss) || !real_var(self, pn.rot, &rot) ||
+        !real_var(self, pn.counter, &counter) || !real_var(self, pn.num, &num) || pn.xox < 0 || pn.yoy < 0) return 0;
+    xox = ivar(self, pn.xox); yoy = ivar(self, pn.yoy);
+    if (!xox || !yoy) return 0;
+    c = counter->r + 1;
+    if (num_gt(&c, &d60) && num_lt(&c, &d62)) return 0;         /* (the throw) */
+
+    siner->r = siner->r + 1;
+    g_draw_color = 0;
+    a = (rot->r + 180) * M_PI / 180.0;
+    var_num(xox, 220 * cos(a));
+    var_num(yoy, -220.0 * sin(a));
+    if (num_is1(&ss->r)) {
+        self->x = self->x + gm_trig(0, siner->r / 3) * 5;
+        self->y = self->y + gm_trig(1, siner->r / 2) * 2;
+    }
+    counter->r = c;
+    if (num_gt(&c, &d57) && num_lt(&c, &d60)) rot->r = rot->r + 2;
+    if (cmp3_d(&c, &d63) >= 0 && num_lt(&c, &d67)) rot->r = rot->r - 3;
+    if (cmp3_d(&c, &d63) >= 0 && num_lt(&c, &d72)) ss->r = 0;
+    if (num_gt(&c, &d70) && num_lt(&c, &d72)) rot->r = rot->r + 6;
+    if (cmp3_d(&c, &d72) >= 0) {
+        self->image_index = 0;
+        rot->r = rot->r + 5;
+        if (num_gt(&rot->r, &d3)) {
+            ss->r = 1;
+            rot->r = 0;
+            counter->r = 50;
+            if (num_eq(&num->r, &d12)) counter->r = -20;
+        }
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ specs 060, 061: obj_readable and obj_readablesolid, Step
+ * Signs, boxes and NPCs: the event does something only while the player reads them (the VM's). */
+static int native_readable_step(Instance *self) {
+    static const double d3 = 3;
+    static int k_myinteract = -2;
+    RValue *mi;
+    if (k_myinteract == -2) k_myinteract = key_of("myinteract");
+    return real_var(self, k_myinteract, &mi) && !num_is1(&mi->r) && !num_eq(&mi->r, &d3);
+}
+
+/* ------------------------------------------------------------ spec 068: the NPCs' Begin Step
+ * About fifty objects have the same Begin Step: the scripts scr_depth and scr_npc_anim, one after the other.  The
+ * handler is installed for obj_townnpc_bunboy's code entry, and for every other entry with the same 17 bytes: each
+ * entry is looked at when it first runs (native_first_run, asked by vm.c - its code page is loaded then anyway;
+ * reading every page at start-up would cost a 386's disk seconds). */
+static uint8_t npc_bs_bytes[17];
+static int npc_bs_on;
+static int native_npc_beginstep(Instance *self) {
+    static const double d3 = 3;
+    static int k_tt = -2, k_myinteract;
+    RValue *tt, *mi;
+    if (k_tt == -2) { k_tt = key_of("tt"); k_myinteract = key_of("myinteract"); }
+    if (k_tt < 0 || !(tt = ivar(self, k_tt)) || !real_var(self, k_myinteract, &mi) || num_eq(&mi->r, &d3)) return 0;
+    native_scr_depth(self);
+    var_num(tt, 0);
+    return 1;
+}
+/* an entry not looked at yet (g_native holds this until native_first_run has seen the entry); called as a handler it
+ * gives up */
+int native_probe(Instance *self) { (void)self; return 0; }
+static void code_bounds(int ci, CodePage **pg, uint32_t *start, uint32_t *end);
+/* vm.c: code entry ci runs for the first time.  (Its end without a search: the entries of a page are neighbours in
+ * the table, in the order of their places - natives_init has made sure, or this is not asked.) */
+NativeFn native_first_run(int ci) {
+    g_native[ci] = NULL;
+    if (npc_bs_on) {
+        const CodeEnt *ce = &G.code[ci];
+        CodePage *pg = code_page(ce->page);
+        uint32_t end = ci + 1 < G.ncode && G.code[ci + 1].page == ce->page ? G.code[ci + 1].off : ((const uint32_t *)(pg + 1))[0];
+        if (end >= ce->off + sizeof npc_bs_bytes && !memcmp(pg->code + ce->off, npc_bs_bytes, sizeof npc_bs_bytes)) {
+            g_native[ci] = native_npc_beginstep;
+            if (getenv("UT_NATIVE_HASH")) fprintf(stderr, "[native] code %d: the NPCs' Begin Step\n", ci);
+        }
+    }
+    return g_native[ci];
+}
+
+/* ------------------------------------------------------------ spec 065: the script textdata_ja, deferred until it is used
+ * The Japanese text table (16,455 entries) is filled at start-up and read only in Japanese: its map is made lazy
+ * instead (bi_ds.c fills it by running the script when the map is first used). */
+extern int g_lazy_vm;
+int ds_map_create_c(void);
+void ds_map_set_lazy(int id, int ci, int gslot);
+static int native_textdata_ja(Instance *self) {
+    static int slot = -2, ci = -1;
+    RValue t;
+    int id;
+    (void)self;
+    if (g_lazy_vm) return 0;                    /* (the filling itself: the VM's) */
+    if (slot == -2) { slot = global_slot("text_data_ja"); ci = script_code("textdata_ja"); }
+    if (slot < 0 || ci < 0) return 0;
+    id = ds_map_create_c();
+    t = rv_real(id);
+    rv_assign(&g_globals[slot], &t);
+    ds_map_set_lazy(id, ci, slot);
+    return 1;
+}
+
 /* ------------------------------------------------------------ registration */
-static uint32_t code_hash(int ci) {
+/* FNV-1a of code entry ci's byte code: from its start to the next entry on its page, or the page's end */
+/* code entry ci's byte code: its page (loaded) and [start, end) in it - to the next entry on the page, or the page's end */
+static void code_bounds(int ci, CodePage **ppg, uint32_t *start, uint32_t *pend) {
     const CodeEnt *ce = &G.code[ci];
     CodePage *pg = code_page(ce->page);
-    uint32_t end = ((const uint32_t *)(pg + 1))[0], h = 2166136261u, k;
+    uint32_t end = ((const uint32_t *)(pg + 1))[0];
     int j;
     for (j = 0; j < G.ncode; j++)
         if (G.code[j].page == ce->page && G.code[j].off > ce->off && G.code[j].off < end) end = G.code[j].off;
-    for (k = ce->off; k < end; k++) h = (h ^ pg->code[k]) * 16777619u;
+    *ppg = pg; *start = ce->off; *pend = end;
+}
+static uint32_t code_hash(int ci) {
+    CodePage *pg;
+    uint32_t a, end, h = 2166136261u, k;
+    code_bounds(ci, &pg, &a, &end);
+    for (k = a; k < end; k++) h = (h ^ pg->code[k]) * 16777619u;
     return h;
 }
+/* the code entry of object obj's own event in slot (not one it inherits), -1 if none */
 static int event_code(const char *obj, int slot) {
     int o = find_object(obj);
     Handler *h;
@@ -1459,668 +3190,120 @@ static int event_code(const char *obj, int slot) {
     if (!h || h->n != 1 || h->obj != o) return -1;
     return h->code;
 }
-/* ------------------------------------------------------------ Lite's Flowey fight: the vine attack
- * gml_Object_obj_gigavine_Step_0 and gml_Object_obj_gigavine_preview_Draw_0, as the byte code does them (the VM's
- * compares, the same builtins for colours, lengthdir and the lines).  Lite only (floweyfast=lite): the Lite check
- * (chk/lchk.sh) compares the game state with Exact, which runs the byte code. */
-extern int g_flowey_fast, g_flite_exact;
-static int k_xxl, k_yyl, k_nowtime, k_maxtime, k_gv, bv_dir, o_gigavine;
-static BuiltinFn f_dlw, f_icreate;
-/* if (active == 1) { if (image_xscale < 1) { image_xscale += 0.08; if (image_xscale > 0.2) visible = 1 }
- *   else if (con == 0) { image_xscale = 1; con = 2; alarm[4] = 10 }
- *   if (con == 3) { con = 4; alarm[4] = 3 }  if (con == 4) image_blend = make_color_rgb(255, 160 + alarm[4] * 23.33.., same)
- *   if (con == 5) { image_alpha -= 0.2; if (memorymode == 0 && image_alpha < 0.1) instance_destroy();
- *                   if (memorymode == 1 && image_alpha < 0.1) { visible = 0; active = 0 } } } */
-static int nat_gigavine_step(Instance *in) {
-    RValue *active, *con, *mm, ret, t;
-    if (g_flowey_fast < 2 || g_flite_exact) return 0;
-    if (!real_var(in, k_active, &active) || !real_var(in, k_con, &con) || !real_var(in, k_memorymode, &mm) || !f_rgb ||
-        !f_idestroy)
-        return 0;
-    /* (a grown vine waiting - active exactly 1, image_xscale exactly 1, con exactly 2: every test below is false) */
-    if (DBL_HI(&active->r) == 0x3FF00000u && !DBL_LO(&active->r) && DBL_HI(&in->image_xscale) == 0x3FF00000u &&
-        !DBL_LO(&in->image_xscale) && DBL_HI(&con->r) == 0x40000000u && !DBL_LO(&con->r)) { g_st_native++; return 1; }
-    if (cmp3(active->r, 1) == 0) {
-        if (cmp3(in->image_xscale, 1) < 0) {
-            in->image_xscale = in->image_xscale + 0.08;
-            if (cmp3(in->image_xscale, 0.2) > 0) in->visible = 1;
-        } else if (cmp3(con->r, 0) == 0) {
-            in->image_xscale = 1.0;
-            ivar_set(con, 2.0);
-            in->alarm[4] = 10.0;
-            in->alarm_mask |= 1 << 4;
-        }
-        if (cmp3(con->r, 3) == 0) {
-            ivar_set(con, 4.0);
-            in->alarm[4] = 3.0;
-            in->alarm_mask |= 1 << 4;
-        }
-        if (cmp3(con->r, 4) == 0) {
-            double g = in->alarm[4] * 23.333333333333332 + 160.0, c = call_bi(f_rgb, 3, 255.0, g, g, 0, 0, 0, 0);
-            in->image_blend = dbl_trunc(&c);
-        }
-        if (cmp3(con->r, 5) == 0) {
-            in->image_alpha = in->image_alpha - 0.2;
-            if (cmp3(mm->r, 0) == 0 && cmp3(in->image_alpha, 0.1) < 0) { ret = rv_real(0); f_idestroy(&ret, 0, &t); }
-            if (cmp3(mm->r, 1) == 0 && cmp3(in->image_alpha, 0.1) < 0) { in->visible = 0; ivar_set(active, 0.0); }
-        }
-    }
-    g_st_native++;
-    return 1;
+/* the code entry of a script, -1 if none */
+static int script_code(const char *name) {
+    int s;
+    for (s = 0; s < G.nscripts; s++)
+        if (G.script_names[s] && !strcmp(G.script_names[s]->s, name))
+            return G.script_code[s] >= 0 && G.script_code[s] < G.ncode ? G.script_code[s] : -1;
+    return -1;
 }
-/* if (active == 1) { onoff += 1; if (onoff > 2) onoff = 0; draw_set_color(255 / 4235519 / 65535 for onoff 0 / 1 / 2);
- *   xxl = lengthdir_x(600, direction); yyl = lengthdir_y(600, direction);
- *   draw_line_width(x - 8, y, (x + xxl) - 8, y + yyl, 2); draw_line_width(x + 8, y, (x + xxl) + 8, y + yyl, 2);
- *   nowtime += 1; if (nowtime > maxtime) { ... the vine made: the VM (once per warning) } } */
-static int nat_vwarn_draw(Instance *in) {
-    RValue *active, *onoff, *xxl, *yyl, *nowtime, *maxtime, dir;
-    double o, lx, ly, x, y;
-    if (g_flowey_fast < 2 || g_flite_exact) return 0;
-    if (!real_var(in, k_active, &active) || !real_var(in, k_onoff, &onoff) || !real_var(in, k_xxl, &xxl) ||
-        !real_var(in, k_yyl, &yyl) || !real_var(in, k_nowtime, &nowtime) || !real_var(in, k_maxtime, &maxtime) ||
-        !f_set_color || !f_ldx || !f_ldy || !f_dlw || bv_dir < 0)
-        return 0;
-    if (cmp3(active->r, 1) != 0) { g_st_native++; return 1; }
-    /* the vine is made this time: all of it by the VM (nothing changed yet) */
-    if (cmp3(nowtime->r + 1.0, maxtime->r) > 0) return 0;
-    o = onoff->r + 1.0;
-    ivar_set(onoff, o);
-    if (cmp3(o, 2) > 0) { o = 0.0; ivar_set(onoff, 0.0); }
-    if (cmp3(o, 0) == 0) call_bi(f_set_color, 1, 255.0, 0, 0, 0, 0, 0, 0);
-    if (cmp3(o, 1) == 0) call_bi(f_set_color, 1, 4235519.0, 0, 0, 0, 0, 0, 0);
-    if (cmp3(o, 2) == 0) call_bi(f_set_color, 1, 65535.0, 0, 0, 0, 0, 0, 0);
-    bvar_get(in, bv_dir, -1, &dir);
-    lx = call_bi(f_ldx, 2, 600.0, dir.r, 0, 0, 0, 0, 0);
-    ivar_set(xxl, lx);
-    ly = call_bi(f_ldy, 2, 600.0, dir.r, 0, 0, 0, 0, 0);
-    ivar_set(yyl, ly);
-    x = in->x;
-    y = in->y;
-    if (!g_null_render) {
-        call_bi(f_dlw, 5, x - 8.0, y, (x + lx) - 8.0, y + ly, 2.0, 0, 0);
-        call_bi(f_dlw, 5, x + 8.0, y, (x + lx) + 8.0, y + ly, 2.0, 0, 0);
-    }
-    ivar_set(nowtime, nowtime->r + 1.0);
-    g_st_native++;
-    return 1;
-}
-
-/* gml_Object_obj_flowey_master_Draw_0 (the fight's controller: 2200 instructions of byte code, most of them its
- * sequences) in its quiet state - Lite only:
- *   draw_set_color(16777215); scr_setfont(2) (language not "ja": draw_set_font(2)); textscale = 3 (a local);
- *   savetimer -= 1; loadtimer -= 1;  (both now <= 0: no "FILE SAVED / LOADED" text)  darkmode 0, or 2 (the soul
- *   segments' dark: draw_set_color(0); ossafe_fill_rectangle(-20, -20, 700, 500) at the alpha as it is - 6.24: it was the
- *   VM's there, ~1 ms of a 386DX-40's every frame);  draw_set_alpha(1); pd not 1; if (drawhp == 1) { draw_set_color(128); ossafe_fill_rectangle(295, 450, 345, 470);
- *   draw_set_color(65535); if (global.my_hp > 0) ossafe_fill_rectangle(295, 450, 295 + global.my_hp, 470) }
- *   dcon <= 0, introcon <= 0 (so turnturn's test is false), global.debug not 1.
- * Anything else - decided before anything is written or drawn - the VM. ossafe_fill_rectangle: the corners in order,
- * draw_rectangle (os_type 0), as natives3.c's battle controller does it. */
-static int k_savetimer, k_loadtimer, k_darkmode, k_pd, k_drawhp, k_dcon, k_introcon, k_turnturn, s_language = -1, s_myhp = -1;
-static BuiltinFn f_setfont;
-static void ms_osrect(double x1, double y1, double x2, double y2) {
-    double q;
-    if (cmp3(x1, x2) > 0) { q = x1; x1 = x2; x2 = q; }
-    if (cmp3(y1, y2) > 0) { q = y1; y1 = y2; y2 = q; }
-    prim_rect(x1, y1, x2, y2, g_draw_color, g_draw_alpha, 0);
-}
-static int nat_master_draw(Instance *in) {
-    RValue *st, *lt, *dm, *pd, *dh, *dc, *ic, *tt, *lang, *dbg, *hp = NULL;
-    double s1, l1;
-    if (g_flowey_fast < 2 || g_flite_exact || s_language < 0 || s_myhp < 0 || s_debug < 0 || !f_setfont || !f_set_color || !f_set_alpha)
-        return 0;
-    if (!real_var(in, k_savetimer, &st) || !real_var(in, k_loadtimer, &lt) || !real_var(in, k_darkmode, &dm) ||
-        !real_var(in, k_pd, &pd) || !real_var(in, k_drawhp, &dh) || !real_var(in, k_dcon, &dc) ||
-        !real_var(in, k_introcon, &ic) || !real_var(in, k_turnturn, &tt))
-        return 0;
-    lang = &g_globals[s_language];
-    if (lang->type != VT_STR || !lang->s || (lang->s->len == 2 && lang->s->s[0] == 'j' && lang->s->s[1] == 'a')) return 0;
-    dbg = &g_globals[s_debug];
-    if (dbg->type != VT_REAL || cmp3(dbg->r, 1) == 0) return 0;
-    s1 = st->r - 1.0;
-    l1 = lt->r - 1.0;
-    if (cmp3(s1, 0) > 0 || cmp3(l1, 0) > 0 || (cmp3(dm->r, 0) != 0 && cmp3(dm->r, 2) != 0) || cmp3(pd->r, 1) == 0 ||
-        cmp3(dc->r, 0) > 0 || cmp3(ic->r, 0) > 0)
-        return 0;
-    if (cmp3(dh->r, 1) == 0) {
-        hp = &g_globals[s_myhp];
-        if (hp->type != VT_REAL) return 0;
-    }
-    call_bi(f_set_color, 1, 16777215.0, 0, 0, 0, 0, 0, 0);
-    call_bi(f_setfont, 1, 2.0, 0, 0, 0, 0, 0, 0);
-    ivar_set(st, s1);
-    ivar_set(lt, l1);
-    if (cmp3(dm->r, 0) > 0) {                             /* (darkmode 2) */
-        call_bi(f_set_color, 1, 0.0, 0, 0, 0, 0, 0, 0);
-        ms_osrect(-20.0, -20.0, 700.0, 500.0);             /* (on a skipped frame too: prim_rect tells ffast.c of the cover) */
-    }
-    call_bi(f_set_alpha, 1, 1.0, 0, 0, 0, 0, 0, 0);
-    if (hp) {
-        call_bi(f_set_color, 1, 128.0, 0, 0, 0, 0, 0, 0);
-        if (!g_null_render) ms_osrect(295.0, 450.0, 345.0, 470.0);
-        call_bi(f_set_color, 1, 65535.0, 0, 0, 0, 0, 0, 0);
-        if (cmp3(hp->r, 0) > 0 && !g_null_render) ms_osrect(295.0, 450.0, 295.0 + hp->r, 470.0);
-    }
-    g_st_native++;
-    return 1;
-}
-
-/* obj_6glove_act Draw. The two tooltip strings have no substitutions in the
- * usual text maps. Read the live map and fall back before any writes if a
- * string needs scr_gettext's substitution logic. Save and cleanup transitions
- * (con 3 before rescue is recorded, and 3.1) also go through the VM. */
-int ffast_fight_room(void);
-static int ga_text_en, ga_text_ja, ga_msg, ga_typer;
-static int ga_slower, ga_shakeboy, ga_type;
-static BuiltinFn ga_map_find;
-static GMStr *ga_text_id[2];
-
-static int glove_text(int map_slot, int i, RValue *ret) {
-    RValue args[2];
-    if (g_globals[map_slot].type != VT_REAL) return 0;
-    args[0] = g_globals[map_slot];
-    args[1] = rv_str(ga_text_id[i]);
-    ga_map_find(ret, 2, args);
-    return ret->type == VT_STR || ret->type == VT_UNDEF;
-}
-
-static void glove_user5(int obj, int slot) {
-    Instance *in;
-    RValue one = rv_real(1);
-    /* Registration checks that the object has no descendants and that User 5
-     * is a single assignment. No instances are created or removed here. */
-    for (in = G.obj[obj].first; in; in = in->onext)
-        if (!in->marked && in->active) var_set(varmap_get(&in->vars, slot), &one);
-}
-
-static int nat_glove_act_draw(Instance *in) {
-    RValue *con, *type, *lang, *msg, text[2];
-    double c;
-    int i, ja, show_text;
-    if (g_flowey_fast < 2 || g_flite_exact || !ffast_fight_room() ||
-        !real_var(in, k_con, &con)) return 0;
-    c = con->r;
-    if (c != 0 && c != 1 && c != 2 && c != 2.1 && c != 3) return 0;
-    if (c == 3 && (g_globals[s_soul_rescue].type != VT_REAL ||
-                   cmp3(g_globals[s_soul_rescue].r, 2) != 0)) return 0;
-    if (c == 2 && !real_var(in, VAR_KEY(ga_type), &type)) return 0;
-    show_text = c > 0 && c < 3;
-    if (show_text) {
-        if (!inst_resolve_first(1604)) return 0;  /* the writer creation and its events */
-        lang = &g_globals[s_language];
-        if (lang->type != VT_STR) return 0;
-        ja = lang->s->len == 2 && !memcmp(lang->s->s, "ja", 2);
-        msg = &g_globals[ga_msg];
-        text[0] = rv_undef();
-        text[1] = rv_undef();
-        for (i = 0; i < 2; i++) {
-            if (!glove_text(ga_text_en, i, &text[i])) goto fallback;
-            if (ja) {
-                RValue translated = rv_undef();
-                if (!glove_text(ga_text_ja, i, &translated)) { rv_release(&translated); goto fallback; }
-                if (translated.type == VT_STR) rv_move(&text[i], &translated);
-            }
-            if (text[i].type == VT_UNDEF) {
-                str_ref(g_empty_str);
-                text[i] = rv_str(g_empty_str);
-            }
-            if (strstr(text[i].s->s, "\\[")) goto fallback;
-        }
-    }
-
-    if (!g_null_render)
-        draw_ext(in->sprite_index, in->image_index, in->x, in->y, 1, 1, in->image_angle, 16777215, in->image_alpha);
-    if (show_text) {
-        glove_user5(1623, ga_slower);
-        in->image_alpha = in->image_alpha - 0.02;
-        g_draw_color = 16777215;
-        if (!g_null_render) prim_rect(106, 146, 534, 204, g_draw_color, g_draw_alpha, 0);
-        g_draw_color = 0;
-        if (!g_null_render) prim_rect(110, 150, 530, 200, g_draw_color, g_draw_alpha, 0);
-        g_draw_color = 16777215;
-        g_draw_font = ja ? 14 : 2;
-        ivar_set(&g_globals[ga_typer], 113);
-        /* The VM's two global array stores grow the array and copy it if shared. */
-        if (msg->type != VT_ARR) {
-            rv_release(msg);
-            *msg = rv_undef();
-            msg->type = VT_ARR;
-            msg->a = arr_new();
-        } else if (msg->a->ref > 1) {
-            GMArray *copy = arr_copy(msg->a);
-            arr_unref(msg->a);
-            msg->a = copy;
-        }
-        for (i = 0; i < 2; i++) rv_move(arr_slot(msg->a, 0, i), &text[i]);
-    }
-    if (c == 2) {
-        Instance **list;
-        int n;
-        ivar_set(type, 1);
-        glove_user5(1621, ga_shakeboy);
-        ivar_set(con, 2.1);
-        n = inst_collect(1591, &list);
-        for (i = 0; i < n; i++) ivar_set(varmap_get(&list[i]->vars, VAR_KEY_SLOT(k_pd)), 1);
-        inst_free_list(list);
-        in->alarm[4] = 50;
-        in->alarm_mask |= 1 << 4;
-    }
-    /* The test for 2.1 follows the transition, hence both User 5 calls at con 2. */
-    if (c == 2 || c == 2.1) glove_user5(1621, ga_shakeboy);
-    if (c == 3) {
-        Instance **list;
-        int n = inst_collect(1621, &list);
-        for (i = 0; i < n; i++)
-            if (!list[i]->marked && list[i]->active)
-                event_perform(list[i], in, EV_OTHER(OTHER_USER0 + 4), 0);
-        inst_free_list(list);
-    }
-    g_st_native++;
-    return 1;
-
-fallback:
-    rv_release(&text[0]);
-    rv_release(&text[1]);
-    return 0;
-}
-
-static int glove_act_setup(void) {
-    static const struct { const char *name; uint32_t hash; } scripts[] = {
-        {"scr_gettext", 0xD8BEC3D2u}, {"ossafe_fill_rectangle", 0x35C38ABBu}, {"scr_setfont", 0xE4CC76D6u}
-    };
-    int i, j;
-    if (find_object("obj_flowey_master") != 1591 || find_object("obj_flowey_writer") != 1604 ||
-        find_object("obj_6glove_part") != 1621 || find_object("obj_6glove_boss") != 1623 ||
-        G.obj[1621].pre != G.obj[1621].post || G.obj[1623].pre != G.obj[1623].post) return 0;
-    i = event_code("obj_6glove_boss", EV_OTHER(OTHER_USER0 + 5));
-    j = event_code("obj_6glove_part", EV_OTHER(OTHER_USER0 + 5));
-    if (i < 0 || j < 0 || code_hash(i) != 0xD3DF620Bu || code_hash(j) != 0x31438A4Eu) return 0;
-    for (i = 0; i < (int)(sizeof scripts / sizeof scripts[0]); i++) {
-        for (j = 0; j < G.nscripts; j++)
-            if (G.script_names[j] && !strcmp(G.script_names[j]->s, scripts[i].name)) break;
-        if (j == G.nscripts || G.script_code[j] < 0 || code_hash(G.script_code[j]) != scripts[i].hash) return 0;
-    }
-    ga_text_en = game_var_slot("text_data_en");
-    ga_text_ja = game_var_slot("text_data_ja");
-    ga_msg = game_var_slot("msg");
-    ga_typer = game_var_slot("typer");
-    ga_slower = game_var_slot("slower");
-    ga_shakeboy = game_var_slot("shakeboy");
-    ga_type = game_var_slot("type");
-    ga_map_find = builtin_lookup("ds_map_find_value");
-    if (ga_text_en < 0 || ga_text_ja < 0 || ga_msg < 0 || ga_typer < 0 ||
-        ga_slower < 0 || ga_shakeboy < 0 || ga_type < 0 || s_language < 0 || s_soul_rescue < 0 ||
-        k_con < 0 || k_pd < 0 || !ga_map_find || !f_dse) return 0;
-    ga_text_id[0] = str_newz("obj_6glove_act_148");
-    ga_text_id[1] = str_newz("obj_6glove_act_149");
-    return 1;
-}
-
-/* gml_Object_obj_fx_bgen_Step_0 (the attack generator: one branch per attack, each counting) - Lite only.  Done here:
- * every branch's counting, and attack 3's vine warning (instance_create(110 + random(400), 200, obj_gigavine_preview),
- * its value thrown away); any frame on which a branch would do anything else (an eye's, the mouth's or an arm's user
- * event, other instances, the heart's position, a global) - decided before anything is changed - the VM.
- *   1: c += 1; c == 10, c == 20: VM; c >= 22: c = 16          2: c += 1; c == 14: VM; c >= 16: c = 13
- *   3: c += 1; c2 += 1; c > 20: the warning; c > 40: c = 0; c2 == 90: VM
- *   4: c += 1; c2 += 1; c2 < 90 && c == 8: VM; c >= 16: c = -5
- *   5: c += 1; c2 += 1; c2 < 100: { c == 10, 12, 14: VM; c >= 18: c = 9 }
- *   6: c += 1; c == 12, 24, 36: VM                             7: c2 += 1; c += 1; c < 100: { c == 16: VM; c >= 20: c = 15 }
- *   8: c += 1; c == 2: VM                                      9: c += 1; c == 18: VM; c >= 93: VM
- *   20: c += 1; c2 += 1; c > 20: VM; c > 40: c = 0; c2 == 30, 70: VM
- *   21: c2 == 15: VM; c += 1; c2 += 1; c2 < 40: { c == 14: VM; c >= 16: c = 13 }; c2 == 40, 45, 70, 50 < c2 < 69: VM
- *   22: c += 1; c2 += 1; c2 < 70: { c == 32: VM; c >= 36: c = 31 }
- *   23: c += 2; c == 30: VM; c == 40 && c2 < 80: VM; c >= 42: c = 32        99: c += 1; c == 2: VM
- *   anything else: nothing */
-static int k_attack, k_counter, k_counter2, o_vwarn = -1;
-#define Q(v, k) (cmp3((v), (double)(k)) == 0)
-static int nat_bgen_step(Instance *in) {
-    RValue *at, *cr, *c2r;
-    double a, c, c2, nc, nc2;
-    int k, warn = 0;
-    if (g_flowey_fast < 2 || g_flite_exact || o_vwarn < 0 || !f_icreate) return 0;
-    if (!real_var(in, k_attack, &at) || !real_var(in, k_counter, &cr) || !real_var(in, k_counter2, &c2r)) return 0;
-    a = at->r; c = cr->r; c2 = c2r->r;
-    nc = c; nc2 = c2;
-    if (!whole(a, &k)) return 0;                  /* (an attack that is not a whole number: the VM) */
-    switch (k) {
-    case 1: nc = c + 1; if (Q(nc, 10) || Q(nc, 20)) return 0; if (cmp3(nc, 22) >= 0) nc = 16; break;
-    case 2: nc = c + 1; if (Q(nc, 14)) return 0; if (cmp3(nc, 16) >= 0) nc = 13; break;
-    case 3: nc = c + 1; nc2 = c2 + 1; if (Q(nc2, 90)) return 0; warn = cmp3(nc, 20) > 0; break;
-    case 4: nc = c + 1; nc2 = c2 + 1; if (cmp3(nc2, 90) < 0 && Q(nc, 8)) return 0; if (cmp3(nc, 16) >= 0) nc = -5; break;
-    case 5: nc = c + 1; nc2 = c2 + 1;
-        if (cmp3(nc2, 100) < 0) { if (Q(nc, 10) || Q(nc, 12) || Q(nc, 14)) return 0; if (cmp3(nc, 18) >= 0) nc = 9; }
-        break;
-    case 6: nc = c + 1; if (Q(nc, 12) || Q(nc, 24) || Q(nc, 36)) return 0; break;
-    case 7: nc2 = c2 + 1; nc = c + 1; if (cmp3(nc, 100) < 0) { if (Q(nc, 16)) return 0; if (cmp3(nc, 20) >= 0) nc = 15; } break;
-    case 8: nc = c + 1; if (Q(nc, 2)) return 0; break;
-    case 9: nc = c + 1; if (Q(nc, 18) || cmp3(nc, 93) >= 0) return 0; break;
-    case 20: nc = c + 1; nc2 = c2 + 1; if (cmp3(nc, 20) > 0 || Q(nc2, 30) || Q(nc2, 70)) return 0; if (cmp3(nc, 40) > 0) nc = 0; break;
-    case 21:
-        if (Q(c2, 15)) return 0;
-        nc = c + 1; nc2 = c2 + 1;
-        if (cmp3(nc2, 40) < 0) { if (Q(nc, 14)) return 0; if (cmp3(nc, 16) >= 0) nc = 13; }
-        if (Q(nc2, 40) || Q(nc2, 45) || Q(nc2, 70) || (cmp3(nc2, 50) > 0 && cmp3(nc2, 69) < 0)) return 0;
-        break;
-    case 22: nc = c + 1; nc2 = c2 + 1; if (cmp3(nc2, 70) < 0) { if (Q(nc, 32)) return 0; if (cmp3(nc, 36) >= 0) nc = 31; } break;
-    case 23: nc = (c + 1) + 1; if (Q(nc, 30) || (Q(nc, 40) && cmp3(c2, 80) < 0)) return 0; if (cmp3(nc, 42) >= 0) nc = 32; break;
-    case 99: nc = c + 1; if (Q(nc, 2)) return 0; break;
-    default: g_st_native++; return 1;
-    }
-    ivar_set(cr, nc);
-    if (nc2 != c2 || k == 3 || k == 4 || k == 5 || k == 7 || k == 20 || k == 21 || k == 22) ivar_set(c2r, nc2);
-    if (warn) {
-        double x = 110.0 + gm_random(400.0);
-        call_bi(f_icreate, 3, x, 200.0, (double)o_vwarn, 0, 0, 0, 0);
-        if (cmp3(cr->r, 40) > 0) ivar_set(cr, 0.0);
-    } else if (k == 3 && cmp3(cr->r, 40) > 0) ivar_set(cr, 0.0);
-    g_st_native++;
-    return 1;
-}
-#undef Q
-
-/* gml_Object_obj_time_Step_1 (the input object's Begin Step, every room; 1.08 byte code, 1607 words, with the
- * script control_update and three control_check calls: ~500 VM instructions a step, 1.3 ms on a 386DX-40) - Lite's
- * fight only, in its usual state: started > 0, no joystick (j_ch 0 - the DOS program has none: joystick_exists and
- * the gamepad functions return 0), global.debug not 1; the frames that would do more (F4, Esc while canquit, the
- * text skip of control_check(2) with flag[28]) are the VM's, decided before anything is written.  The same values in
- * the same variables as the byte code: booleans as 1 / 0 (pop.v.b), the key functions as their builtins
- * (keyboard_check and keyboard_check_direct: key_down), the control arrays written in place (their own, as the VM's
- * element store leaves an array that is not shared). */
-extern uint8_t *g_flite_vis;
-int key_down(int k); int key_pressed(int k); int key_released(int k);
-static int kt_started, kt_paused, kt_time, kt_jt, kt_jch, kt_up, kt_down, kt_left, kt_right, kt_tup, kt_tdown, kt_tright,
-    kt_tleft, kt_idle, kt_idletime, kt_canquit, kt_debugr, kt_spec, kt_quit;
-static int st_osflavor = -1, st_cns = -1, st_cstate = -1, st_cpressed = -1, st_flag = -1, bv_curtime = -1;
-static BuiltinFn f_iexists;
-static inline int tru(const RValue *v) { return v->type == VT_REAL && v->r > 0.5; }
-static inline RValue *g_arr3(int slot) {            /* a global array of its own with three or more reals in row 0 */
-    RValue *g = &g_globals[slot];
-    int i;
-    if (g->type != VT_ARR || g->a->ref != 1 || g->a->nrows < 1 || g->a->rows[0].len < 3) return NULL;
-    for (i = 0; i < 3; i++) if (g->a->rows[0].v[i].type != VT_REAL) return NULL;
-    return g->a->rows[0].v;
-}
-/* obj_time's variables: one instance, kept in a table of their own (the shared cache above lost them to the eye
- * shots' lookups every step) */
-static Instance *tc_in;
-static int tc_id, tc_mask;
-static const RValue *tc_e0;
-static RValue *tc_v[19];
-static inline RValue *ivar_t(Instance *in, int s, int key) {
-    if (tc_in != in || tc_id != in->id || tc_e0 != in->vars.e || tc_mask != in->vars.mask) {
-        tc_in = in; tc_id = in->id; tc_e0 = in->vars.e; tc_mask = in->vars.mask;
-        memset(tc_v, 0, sizeof tc_v);
-    }
-    if (!tc_v[s]) tc_v[s] = ivar(in, key);
-    return tc_v[s];
-}
-static int nat_time_bstep(Instance *in) {
-    RValue *started, *paused, *tm, *jt, *jch, *up, *down, *left, *right, *tu, *td, *tr, *tl, *idle, *idlet, *canq, *dbr,
-        *spec, *quit, *osf, *dbg, *cns, *cst, *cpr, ct;
-    double nup, ndown, nleft, nright, ntu, ntd, ntr, ntl, ns[3], npr[3];
-    int i, now_idle, k;
-    if (!g_flite_vis || g_flowey_fast < 2 || g_flite_exact || st_osflavor < 0 || st_cns < 0 || st_cstate < 0 ||
-        st_cpressed < 0 || st_flag < 0 || s_debug < 0 || bv_curtime < 0 || !f_iexists)
-        return 0;
-    if (!(started = ivar_t(in, 0, kt_started)) || !(paused = ivar_t(in, 1, kt_paused)) || !(tm = ivar_t(in, 2, kt_time)) ||
-        !(jt = ivar_t(in, 3, kt_jt)) || !(jch = ivar_t(in, 4, kt_jch)) || !(up = ivar_t(in, 5, kt_up)) || !(down = ivar_t(in, 6, kt_down)) ||
-        !(left = ivar_t(in, 7, kt_left)) || !(right = ivar_t(in, 8, kt_right)) || !(tu = ivar_t(in, 9, kt_tup)) ||
-        !(td = ivar_t(in, 10, kt_tdown)) || !(tr = ivar_t(in, 11, kt_tright)) || !(tl = ivar_t(in, 12, kt_tleft)) ||
-        !(idle = ivar_t(in, 13, kt_idle)) || !(idlet = ivar_t(in, 14, kt_idletime)) || !(canq = ivar_t(in, 15, kt_canquit)))
-        return 0;
-    if (started->type != VT_REAL || paused->type != VT_REAL || tm->type != VT_REAL || jt->type != VT_REAL ||
-        jch->type != VT_REAL || tu->type != VT_REAL || td->type != VT_REAL || tr->type != VT_REAL || tl->type != VT_REAL ||
-        idle->type != VT_REAL || canq->type != VT_REAL)
-        return 0;
-    osf = &g_globals[st_osflavor];
-    dbg = &g_globals[s_debug];
-    if (osf->type != VT_REAL || dbg->type != VT_REAL || cmp3(dbg->r, 1) == 0) return 0;
-    if (cmp3(started->r, 0) <= 0 || cmp3(jch->r, 0) != 0) return 0;          /* (start-up; a joystick) */
-    if (!(cns = g_arr3(st_cns)) || !(cst = g_arr3(st_cstate)) || !(cpr = g_arr3(st_cpressed))) return 0;
-    /* control_update: new_state = keyboard_check(90) || keyboard_check(13), (88, 16), (67, 17) - the gamepad's
-     * (osflavor >= 4) adds nothing (0); then pressed[i] = !state[i] && new[i], state[i] = new[i] */
-    ns[0] = key_down(90) || key_down(13);
-    ns[1] = key_down(88) || key_down(16);
-    ns[2] = key_down(67) || key_down(17);
-    /* (the text skip: control_check(2) - the state just set - && flag[28] == 1 && instance_exists(784) && !(785)) */
-    if (ns[2] > 0.5) {
-        RValue *fl = &g_globals[st_flag], a1, r1;
-        if (fl->type != VT_ARR || fl->a->nrows < 1) return 0;
-        if (fl->a->rows[0].len > 28) {
-            const RValue *f28 = &fl->a->rows[0].v[28];
-            if (f28->type != VT_REAL) return 0;
-            if (cmp3(f28->r, 1) == 0) {
-                a1 = rv_real(784.0); r1 = rv_real(0); f_iexists(&r1, 1, &a1);
-                if (r1.r > 0.5) return 0;                                         /* (perhaps the skip: the VM) */
-            }
-        }
-    }
-    if (key_pressed(115)) return 0;                                             /* (F4: the full-screen toggle) */
-    if (cmp3(canq->r, 1) == 0) {
-        if (!(dbr = ivar_t(in, 16, kt_debugr)) || !(spec = ivar_t(in, 17, kt_spec)) || !(quit = ivar_t(in, 18, kt_quit)) ||
-            spec->type != VT_REAL || key_down(27))
-            return 0;                                                           /* (Esc: quitting) */
-    } else dbr = spec = quit = NULL;
-    for (i = 0; i < 3; i++) npr[i] = (!tru(&cst[i]) && ns[i] > 0.5) ? 1.0 : 0.0;
-    /* the arrows: try_x set by keyboard_check, cleared by keyboard_check_released; x = keyboard_check(x) when tried
-     * (keyboard_check_direct where osflavor == 1: the same key state), cleared when released */
-    ntu = tu->r; ntd = td->r; ntr = tr->r; ntl = tl->r;
-    if (key_down(38)) ntu = 1;
-    if (key_released(38)) ntu = 0;
-    if (key_down(40)) ntd = 1;
-    if (key_released(40)) ntd = 0;
-    if (key_down(39)) ntr = 1;
-    if (key_released(39)) ntr = 0;
-    if (key_down(37)) ntl = 1;
-    if (key_released(37)) ntl = 0;
-    nup = ndown = nleft = nright = 0;
-    if (ntu > 0.5) nup = key_down(38);
-    if (ntd > 0.5) ndown = key_down(40);
-    if (ntl > 0.5) nleft = key_down(37);
-    if (ntr > 0.5) nright = key_down(39);
-    if (key_released(38)) nup = 0;
-    if (key_released(40)) ndown = 0;
-    if (key_released(37)) nleft = 0;
-    if (key_released(39)) nright = 0;
-    now_idle = !(nup > 0.5 || ndown > 0.5 || nleft > 0.5 || nright > 0.5 || ns[0] > 0.5 || ns[1] > 0.5 || ns[2] > 0.5);
-    if (idlet->type == VT_STR || idlet->type == VT_ARR) return 0;          /* (idle_time not a number: the VM) */
-    /* --- from here on the event is done here --- */
-    if (!tru(paused)) ivar_set(tm, tm->r + 1.0);
-    if (cmp3(osf->r, 2) <= 0) {
-        /* (jt == 0 / 4 with no joystick and j_ch 0: nothing) */
-        double j = jt->r + 1.0;
-        ivar_set(jt, j);
-        if (cmp3(j, 8) >= 0) ivar_set(jt, 0.0);
-    }
-    for (k = 0; k < 3; k++) { cns[k].r = ns[k]; cpr[k].r = npr[k]; cst[k].r = ns[k]; }
-    ivar_set(tu, ntu); ivar_set(td, ntd); ivar_set(tr, ntr); ivar_set(tl, ntl);
-    ivar_set(up, nup); ivar_set(down, ndown); ivar_set(left, nleft); ivar_set(right, nright);
-    if (now_idle && !tru(idle)) {
-        /* idle_time = current_time (a real: its value and type into the entry - its pad is the variable's key) */
-        bvar_get(in, bv_curtime, -1, &ct);
-        if (ct.type == VT_REAL) ivar_set(idlet, ct.r);
-        else rv_release(&ct);
-    }
-    ivar_set(idle, now_idle ? 1.0 : 0.0);
-    if (spec) {
-        double sp = spec->r + 1.0;
-        ivar_set(spec, sp);
-        if (cmp3(sp, 6) >= 0) ivar_set(dbr, 0.0);
-        ivar_set(quit, 0.0);
-    }
-    g_st_native++;
-    return 1;
-}
-
-static int key_of(const char *name) {
-    int s = game_var_slot(name);
-    return s < 0 ? -1 : VAR_KEY(s);
+static void install(int ci, NativeFn fn) {
+    if (!g_native) g_native = (NativeFn *)xcalloc((size_t)G.ncode, sizeof(NativeFn));
+    g_native[ci] = fn;
 }
 void natives_init(void) {
+    /* objects' events: {object, event slot (gm.h EV_*), the byte code's hash, handler} */
     static const struct { const char *obj; int slot; uint32_t hash; NativeFn fn; } tab[] = {
-        {"obj_floweypipetest", EV_DRAW, 0xC34F9BA1u, nat_pipe1},
-        {"obj_floweypipetest_2", EV_DRAW, 0x951CC1C2u, nat_pipe2},
-        {"obj_floweypipetest_3", EV_DRAW, 0xD1B6633Du, nat_pipe3},
-        {"obj_eyeshot_a", EV_STEP, 0x0B170562u, nat_eyeshot_step},
-        {"obj_eyeshot_a", EV_OTHER(OTHER_OUTSIDE), 0x3DC13DA3u, nat_eyeshot_outside},
-        {"obj_sidestalk", EV_DRAW, 0x753751DAu, nat_sidestalk},
-        {"obj_bgpipe", EV_DRAW, 0xE08A7EC3u, nat_bgpipe},
-        {"obj_vines_flowey", EV_DRAW, 0xDF455730u, nat_vines},
-        {"obj_flowey_bgdraw", EV_DRAW, 0x1238B288u, nat_bgdraw},
-        {"obj_floweyarm", EV_DRAW, 0xCA89FD09u, nat_arm},
-        {"obj_floweyx_lefteye", EV_DRAW, 0x33E334F4u, nat_lefteye_null},
-        {"obj_floweyx_flipeye", EV_DRAW, 0x79D41901u, nat_flipeye_null},
-        {"obj_floweyx_tv", EV_DRAW, 0x3E537DBAu, nat_tv_null},
-        {"obj_floweyx_mouth", EV_DRAW, 0x12F70D45u, nat_mouth_null},
-        {"obj_floweydmgwriter", EV_DRAW, 0xC1181F76u, nat_dmgwriter_null},
-        {"obj_6pan_fire", EV_STEP, 0xE8D9E935u, nat_6panfire_step},
-        {"obj_6knife", EV_STEP, 0x6DA89279u, nat_6knife_step},
-        {"obj_6shoe_musicnote", EV_STEP, 0x03BC12D8u, nat_musicnote_step},
-        {"obj_6book_wordbullet", EV_DRAW, 0xCDF5D21Du, nat_wordbullet_draw},
-        {"obj_6book_master", EV_DRAW, 0x58A5D8D6u, nat_book_master_draw},
-        {"obj_mouthball_s", EV_STEP, 0xA8932B6Bu, nat_mouthball_s_step},
-        {"obj_6pan", EV_DRAW, 0xB47FEFF0u, nat_6pan_null},
-        {"obj_6glove_act", EV_DRAW, 0x6B61F15Au, nat_glove_act_draw},
-        {"obj_6glove_boss", EV_STEP, 0x7FCA8AC3u, nat_glove_boss_step},
-        {"obj_6shoe_master", EV_DRAW, 0x10FF0C42u, nat_shoe_null},
-        {"obj_6glove_part", EV_STEP, 0xAAA2D78Bu, nat_glovepart_step},
-        {"obj_gigavine", EV_STEP, 0x58FAE163u, nat_gigavine_step},
-        {"obj_gigavine_preview", EV_DRAW, 0x40F50CC9u, nat_vwarn_draw},
-        {"obj_flowey_master", EV_DRAW, 0xAE690A9Eu, nat_master_draw},
-        {"obj_fx_bgen", EV_STEP, 0xEA8824A5u, nat_bgen_step},
-        {"obj_time", EV_STEP_BEGIN, 0x1DD916E5u, nat_time_bstep},
+        {"obj_snowfloor", EV_DRAW, 0xE6F90CE7u, native_snowfloor_draw},
+        {"obj_fogmaker", EV_DRAW, 0xD3EE17D6u, native_fogmaker_draw},
+        {"obj_hotlandparalava", EV_DRAW, 0x968FA8E5u, native_paralava_draw},
+        {"obj_true_lavawaver", EV_DRAW, 0xF2727EBEu, native_lavawaver_draw},
+        {"obj_true_antiwaver", EV_DRAW, 0x9D9E718Bu, native_antiwaver_draw},
+        {"obj_hotlandrock_bg", EV_DRAW, 0x70C6202Du, native_hotlandrock_draw},
+        {"obj_hotland_rededge", EV_DRAW, 0x63FBCC4Du, native_rededge_draw},
+        {"obj_hotland_rededge_x", EV_DRAW, 0x7ABC7B7Fu, native_rededge_x_draw},
+        {"obj_hotland_bottomedge", EV_DRAW, 0x47DEB345u, native_bottomedge_draw},
+        {"obj_base_writer", EV_DRAW, 0xD181EED5u, native_writer_draw},
+        {"obj_waterfall_waterfall", EV_DRAW, 0x206A8ECCu, native_waterfall_draw},
+        {"obj_waterdivot_test", EV_STEP, 0xC61CC5D6u, native_waterdivot_step},
+        {"obj_6pan_fire", EV_STEP, 0xE8D9E935u, native_panfire_step},
+        {"obj_readable", EV_STEP, 0x231B3BB1u, native_readable_step},
+        {"obj_readablesolid", EV_STEP, 0x231B3BB1u, native_readable_step},
+        {"obj_townnpc_bunboy", EV_STEP_BEGIN, 0xF4D5CD0Cu, native_npc_beginstep},
+        {"obj_strangeman_butterfly", EV_STEP, 0x40C1DCF2u, native_butterfly_step},
+        {"obj_eyeshot_a", EV_STEP, 0x0B170562u, native_eyeshot_step},
+        {"obj_time", EV_STEP_BEGIN, 0x1DD916E5u, native_time_beginstep},
+        {"obj_amalgambul_parent", EV_STEP_END, 0x06315CD3u, native_amalgambul_endstep},
+        {"obj_6glove_boss", EV_STEP, 0x7FCA8AC3u, native_gloveboss_step},
+        {"obj_6knife", EV_STEP, 0x6DA89279u, native_knife_step},
+        {"obj_memoryhead_body", EV_DRAW, 0xA7522C1Du, native_memoryhead_draw},
+        {"obj_battlecontroller", EV_DRAW, 0x6C2801A4u, native_battlecontroller_draw},
+        {"obj_strangetangle", EV_DRAW, 0xD1F8128Fu, native_tangle_draw},
+        {"obj_strangetangle", EV_ALARM0, 0xE0ED1F42u, native_tangle_alarm0},
+        {"obj_floweyarm", EV_DRAW, 0xCA89FD09u, native_floweyarm_draw},
+        {"obj_floweyx_flipeye", EV_DRAW, 0x79D41901u, native_floweyflipeye_draw},
+        {"obj_floweyx_tv", EV_DRAW, 0x3E537DBAu, native_floweytv_draw},
+        {"obj_6pan", EV_DRAW, 0xB47FEFF0u, native_pan_draw},
+        {"obj_6book_wordbullet", EV_DRAW, 0xCDF5D21Du, native_wordbullet_draw},
+        {"obj_6book_master", EV_DRAW, 0x58A5D8D6u, native_bookmaster_draw},
+        {"obj_6glove_part", EV_STEP, 0xAAA2D78Bu, native_glovepart_step},
+        {"obj_flowey_master", EV_DRAW, 0xAE690A9Eu, native_floweymaster_draw},
+        {"obj_flowey_bgdraw", EV_DRAW, 0x1238B288u, native_floweybgdraw_draw},
+        {"obj_6shoe_musicnote", EV_STEP, 0x03BC12D8u, native_musicnote_step},
+        {"obj_6shoe_master", EV_DRAW, 0x10FF0C42u, native_shoemaster_draw},
+        {"obj_sidestalk", EV_DRAW, 0x753751DAu, native_sidestalk_draw},
+        {"obj_bgpipe", EV_DRAW, 0xE08A7EC3u, native_bgpipe_draw},
+        {"obj_vines_flowey", EV_DRAW, 0xDF455730u, native_vinesflowey_draw},
+        {"obj_floweyx_mouth", EV_DRAW, 0x12F70D45u, native_floweymouth_draw},
+        {"obj_floweyx_lefteye", EV_DRAW, 0x33E334F4u, native_floweylefteye_draw},
+        {"obj_floweypipetest", EV_DRAW, 0xC34F9BA1u, native_pipes1_draw},
+        {"obj_floweypipetest_2", EV_DRAW, 0x951CC1C2u, native_pipes2_draw},
+        {"obj_floweypipetest_3", EV_DRAW, 0xD1B6633Du, native_pipes3_draw},
+        {NULL, 0, 0, NULL}
+    };
+    /* scripts: {script, the byte code's hash, handler} */
+    static const struct { const char *name; uint32_t hash; NativeFn fn; } stab[] = {
+        {"draw_self_border", 0xA03D379Du, native_draw_self_border},
+        {"scr_depth", 0xF5733189u, native_scr_depth},
+        {"scr_npc_anim", 0xE18628EEu, native_scr_npc_anim},
+        {"textdata_ja", 0xD6DA3E36u, native_textdata_ja},
+        {NULL, 0, NULL}
     };
     int i;
     const char *dbg = getenv("UT_NATIVE_HASH");
+    vnames_init();
     if (g_native_off) return;
-    f_dse = builtin_lookup("draw_sprite_ext");
-    k_siner = key_of("siner"); k_frozen = key_of("frozen"); k_flash = key_of("flash"); k_op = key_of("op");
-    k_blend2 = key_of("blend2"); k_i = key_of("i"); k_offx = key_of("offx"); k_offy = key_of("offy");
-    k_offs = key_of("offs"); k_offx2 = key_of("offx2"); k_offy2 = key_of("offy2"); k_offs2 = key_of("offs2");
-    k_offv = key_of("offv"); k_offv2 = key_of("offv2");
-    k_mf1 = key_of("magicfactor"); k_mf2 = key_of("magicfactor2"); k_mf3 = key_of("magicfactor3");
-    s_soul_rescue = game_var_slot("soul_rescue");
-    s_debug = game_var_slot("debug");
-    bv_x = bvar_lookup("x"); bv_y = bvar_lookup("y"); bv_spr = bvar_lookup("sprite_index");
-    bv_img = bvar_lookup("image_index"); bv_blend = bvar_lookup("image_blend");
-    o_eyeshot = find_object("obj_eyeshot_a");
-    k_size = key_of("size"); k_memorymode = key_of("memorymode"); k_active = key_of("active");
-    k_growth = key_of("growth"); k_growth2 = key_of("growth2"); k_growth3 = key_of("growth3");
-    k_ssx = key_of("ssx"); k_ssx2 = key_of("ssx2"); k_ssx3 = key_of("ssx3"); k_ssy = key_of("ssy");
-    k_msin = key_of("msin"); k_msin2 = key_of("msin2"); k_msin3 = key_of("msin3");
-    k_ysin = key_of("ysin"); k_ysin2 = key_of("ysin2"); k_ysin3 = key_of("ysin3"); k_blend3 = key_of("blend3");
-    k_siner2 = key_of("siner2"); k_acon = key_of("acon"); k_desperate = key_of("desperate"); k_xr = key_of("xr");
-    bv_bgalpha = bvar_lookup("background_alpha"); bv_bgx = bvar_lookup("background_x");
-    f_merge = builtin_lookup("merge_color");
-    k_con = key_of("con"); k_md = key_of("md"); k_rot = key_of("rot"); k_rotx = key_of("rotx"); k_roty = key_of("roty");
-    k_tvmode = key_of("tvmode"); k_anim = key_of("anim"); k_animspeed = key_of("animspeed"); k_animchoice = key_of("animchoice");
-    k_animtimer = key_of("animtimer"); k_overnoiser = key_of("overnoiser"); k_shudder = key_of("shudder");
-    f_round = builtin_lookup("round");
-    k_onoff = key_of("onoff"); k_cntr = key_of("cntr"); k_mode = key_of("mode"); k_rotbonus = key_of("rotbonus");
-    k_xbonus = key_of("xbonus"); k_ybonus = key_of("ybonus"); k_laugh = key_of("laugh"); k_laughtimer = key_of("laughtimer");
-    k_dmg = key_of("dmg"); k_thisnum = key_of("thisnum"); k_place = key_of("place"); k_numadd = key_of("numadd");
-    k_thisnum2 = key_of("thisnum2"); k_numnum = key_of("numnum"); bv_vspeed = bvar_lookup("vspeed");
-    f_floor = builtin_lookup("floor"); f_power = builtin_lookup("power");
-    k_xox = key_of("xox"); k_yoy = key_of("yoy"); k_ss = key_of("ss"); k_counter = key_of("counter"); k_num = key_of("num");
-    f_ldx = builtin_lookup("lengthdir_x"); f_ldy = builtin_lookup("lengthdir_y");
-    k_con = key_of("con"); k_onoff = key_of("onoff"); k_xxl = key_of("xxl"); k_yyl = key_of("yyl"); k_nowtime = key_of("nowtime");
-    k_maxtime = key_of("maxtime"); k_gv = key_of("gv"); bv_dir = bvar_lookup("direction"); o_gigavine = find_object("obj_gigavine");
-    f_dlw = builtin_lookup("draw_line_width"); f_icreate = builtin_lookup("instance_create");
-    k_savetimer = key_of("savetimer"); k_loadtimer = key_of("loadtimer"); k_darkmode = key_of("darkmode"); k_pd = key_of("pd");
-    k_drawhp = key_of("drawhp"); k_dcon = key_of("dcon"); k_introcon = key_of("introcon"); k_turnturn = key_of("turnturn");
-    f_dspr = builtin_lookup("draw_sprite");
-    k_siner2 = key_of("siner2");
-    kt_started = key_of("started"); kt_paused = key_of("paused"); kt_time = key_of("time"); kt_jt = key_of("jt");
-    kt_jch = key_of("j_ch"); kt_up = key_of("up"); kt_down = key_of("down"); kt_left = key_of("left"); kt_right = key_of("right");
-    kt_tup = key_of("try_up"); kt_tdown = key_of("try_down"); kt_tright = key_of("try_right"); kt_tleft = key_of("try_left");
-    kt_idle = key_of("idle"); kt_idletime = key_of("idle_time"); kt_canquit = key_of("canquit"); kt_debugr = key_of("debug_r");
-    kt_spec = key_of("spec_rtimer"); kt_quit = key_of("quit");
-    st_osflavor = game_var_slot("osflavor"); st_cns = game_var_slot("control_new_state"); st_cstate = game_var_slot("control_state");
-    st_cpressed = game_var_slot("control_pressed"); st_flag = game_var_slot("flag"); bv_curtime = bvar_lookup("current_time");
-    f_iexists = builtin_lookup("instance_exists");
-    k_attack = key_of("attack"); k_counter = key_of("counter"); k_counter2 = key_of("counter2");
-    o_vwarn = find_object("obj_gigavine_preview"); if (o_vwarn != 1644) o_vwarn = -1;   /* (the byte code's number) */
-    s_language = game_var_slot("language"); s_myhp = game_var_slot("my_hp"); f_setfont = builtin_lookup("draw_set_font");
-    k_angspeed = key_of("angspeed"); k_radius = key_of("radius"); k_maxnum = key_of("maxnum"); k_glove = key_of("glove");
-    k_gloveang = key_of("gloveang"); k_ourang = key_of("ourang"); k_slower = key_of("slower");
-    bv_hspeed = bvar_lookup("hspeed"); bv_speed = bvar_lookup("speed");
-    k_spec = key_of("spec"); f_idestroy = builtin_lookup("instance_destroy");
-    k_relx = key_of("relx"); k_rely = key_of("rely"); k_inita = key_of("inita"); k_ktype = key_of("type");
-    k_nowsize = key_of("nowsize"); k_dont = key_of("dont"); k_xp2 = key_of("xprev2"); k_xp3 = key_of("xprev3");
-    k_xp4 = key_of("xprev4"); k_yp2 = key_of("yprev2"); k_yp3 = key_of("yprev3"); k_yp4 = key_of("yprev4");
-    k_mbparent = key_of("parent");
-    o_knife_act = find_object("obj_6knife_act");
-    k_stype = key_of("type"); k_starx = key_of("starx"); k_stary = key_of("stary"); k_ioff = key_of("ioff"); k_stsp = key_of("stsp");
-    o_heart = find_object("obj_vsflowey_heart"); f_colline = builtin_lookup("collision_line"); k_shakeboy = key_of("shakeboy");
-    f_set_alpha = builtin_lookup("draw_set_alpha"); f_set_color = builtin_lookup("draw_set_color");
-    f_ellipse = builtin_lookup("draw_ellipse_color"); f_rgb = builtin_lookup("make_color_rgb");
-    if (k_growth3 < 0 || k_ssx3 < 0 || k_ysin3 < 0 || k_blend3 < 0 || k_xr < 0 || k_desperate < 0 || bv_bgalpha < 0 ||
-        bv_bgx < 0 || !f_merge) return;
-    if (!f_dse || s_soul_rescue < 0 || s_debug < 0 || k_siner < 0 || k_offv2 < 0 || k_mf3 < 0 || bv_x < 0 || bv_blend < 0) return;
-    {
-        /* the events that can be left out (above): their code exactly as analysed */
-        int o = find_object("obj_eyeshot_a"), ci;
-        Handler *hh = o >= 0 ? find_sub_handler(o, SUB_COLLISION, find_object("obj_vsflowey_heart")) : NULL;
-        ci = event_code("obj_eyeshot_a", EV_OTHER(OTHER_OUTSIDE));
-        if (ci >= 0 && code_hash(ci) == 0x3DC13DA3u) ci_eyeout = ci;
-        ci = hh && hh->n == 1 && hh->obj == o ? hh->code : -1;
-        if (dbg && ci >= 0) fprintf(stderr, "[native] obj_eyeshot_a collision: code %d hash %08X\n", ci, (unsigned)code_hash(ci));
-        if (ci >= 0 && code_hash(ci) == 0x732F2836u) ci_eyecol = ci;
-        {
-            /* the vines' collision with the heart (the eye shots' code: the same test) and the bullets' parent's
-             * (if (global.my_inv < 0) { the hit }) */
-            int ov = find_object("obj_gigavine"), op = find_object("obj_floweybullet_parent"), hrt = find_object("obj_vsflowey_heart");
-            Handler *hv = ov >= 0 ? find_sub_handler(ov, SUB_COLLISION, hrt) : NULL;
-            Handler *hp = op >= 0 ? find_sub_handler(op, SUB_COLLISION, hrt) : NULL;
-            int cv = hv && hv->n == 1 && hv->obj == ov ? hv->code : -1, cp = hp && hp->n == 1 && hp->obj == op ? hp->code : -1;
-            if (dbg && cv >= 0) fprintf(stderr, "[native] obj_gigavine collision: code %d hash %08X\n", cv, (unsigned)code_hash(cv));
-            if (dbg && cp >= 0) fprintf(stderr, "[native] obj_floweybullet_parent collision: code %d hash %08X\n", cp, (unsigned)code_hash(cp));
-            if (cv >= 0 && code_hash(cv) == 0x732F2836u && G.obj[ov].parent == op) ci_vinecol = cv;
-            if (cp >= 0 && code_hash(cp) == 0x6B9A897Fu) ci_parcol = cp;
-            if (ci_eyecol >= 0 && G.obj[o].parent != op) ci_eyecol_par = 0; else ci_eyecol_par = 1;
-            s_myinv = game_var_slot("my_inv");
-        }
-        {
-            /* every collision event with the heart: its kind by its code (above), its parent's code checked */
-            int ob, hrt = find_object("obj_vsflowey_heart"), p1 = find_object("obj_floweybullet_parent"), p6 = find_object("obj_6bparent");
-            Handler *h1 = p1 >= 0 ? find_sub_handler(p1, SUB_COLLISION, hrt) : NULL, *h6 = p6 >= 0 ? find_sub_handler(p6, SUB_COLLISION, hrt) : NULL;
-            int ok1 = h1 && h1->n == 1 && h1->obj == p1 && code_hash(h1->code) == 0x6B9A897Fu;
-            int ok6 = h6 && h6->n == 1 && h6->obj == p6 && code_hash(h6->code) == 0x67FE1B13u;
-            noopk = (uint8_t *)xcalloc((size_t)G.ncode, 1);
-            for (ob = 0; ob < G.nobj; ob++) {
-                Handler *hc = find_sub_handler(ob, SUB_COLLISION, hrt);
-                uint32_t hs;
-                int par = G.obj[ob].parent, k = NK_NONE;
-                if (!hc || hc->n != 1 || hc->code < 0 || hc->code >= G.ncode) continue;
-                hs = code_hash(hc->code);
-                if (hs == 0x850B939Fu) k = NK_EMPTY;
-                else if (hc->obj == ob && hs == 0x732F2836u && par == p1 && ok1) k = NK_ALPHA;
-                else if (hc->obj == ob && hs == 0x90B2FA2Eu && par == p1 && ok1) k = NK_FLAME;
-                else if (hc->obj == ob && hs == 0x3338752Fu && par == p6 && ok6) k = NK_TYPEHEAL;
-                else if (hc->obj == ob && hs == 0x332A499Cu && par == p6 && ok6) k = NK_TYPE;
-                else if ((hs == 0x6B9A897Fu && ok1) || (hs == 0x67FE1B13u && ok6)) k = NK_PARENT;
-                if (k != NK_NONE && noopk[hc->code] == NK_NONE) noopk[hc->code] = (uint8_t)k;
-            }
-        }
-        if (dbg) {
-            /* (UT_NATIVE_HASH: every collision event with the heart, for the table below) */
-            int ob, hrt = find_object("obj_vsflowey_heart");
-            for (ob = 0; ob < G.nobj; ob++) {
-                Handler *hc = find_sub_handler(ob, SUB_COLLISION, hrt);
-                if (hc && hc->n == 1 && hc->obj == ob)
-                    fprintf(stderr, "[native] collision with the heart: %s (parent %s) code %d hash %08X\n", G.obj[ob].name->s,
-                            G.obj[ob].parent >= 0 ? G.obj[G.obj[ob].parent].name->s : "-", (int)hc->code, (unsigned)code_hash(hc->code));
-            }
-        }
-    }
     for (i = 0; i < (int)(sizeof tab / sizeof tab[0]); i++) {
-        int ci = event_code(tab[i].obj, tab[i].slot);
+        int ci;
         uint32_t h;
-        if (ci < 0) continue;
+        if (!tab[i].obj || (ci = event_code(tab[i].obj, tab[i].slot)) < 0) continue;
         h = code_hash(ci);
-        if (dbg) fprintf(stderr, "[native] %s: code %d hash %08X\n", tab[i].obj, ci, (unsigned)h);
+        if (dbg) fprintf(stderr, "[native] %s slot %d: code %d hash %08X\n", tab[i].obj, tab[i].slot, ci, (unsigned)h);
         if (h != tab[i].hash && !(dbg && atoi(dbg) == 2)) continue;
-        if (tab[i].fn == nat_glove_act_draw && (h != tab[i].hash || !glove_act_setup())) continue;
-        if (!g_native) g_native = (NativeFn *)xcalloc((size_t)G.ncode, sizeof(NativeFn));
-        g_native[ci] = tab[i].fn;
+        install(ci, tab[i].fn);
+    }
+    for (i = 0; i < (int)(sizeof stab / sizeof stab[0]); i++) {
+        int ci;
+        uint32_t h;
+        if (!stab[i].name || (ci = script_code(stab[i].name)) < 0) continue;
+        h = code_hash(ci);
+        if (dbg) fprintf(stderr, "[native] script %s: code %d hash %08X\n", stab[i].name, ci, (unsigned)h);
+        if (h != stab[i].hash && !(dbg && atoi(dbg) == 2)) continue;
+        install(ci, stab[i].fn);
+    }
+    {
+        /* spec 068: the NPCs' Begin Step on every entry with obj_townnpc_bunboy's 17 bytes - if that entry is the
+         * one the handler was written for (17 bytes ending in the exit, calling the scripts' entries 116 and 111,
+         * which have their handlers).  Every other entry is looked at when it first runs (native_first_run). */
+        int ci = event_code("obj_townnpc_bunboy", EV_STEP_BEGIN), c1 = script_code("scr_depth"), c2 = script_code("scr_npc_anim");
+        CodePage *pg;
+        uint32_t a, b;
+        if (ci >= 0 && g_native && g_native[ci] == native_npc_beginstep) {
+            code_bounds(ci, &pg, &a, &b);
+            if (b - a == sizeof npc_bs_bytes && pg->code[b - 1] == OP_EXIT && c1 == 116 && c2 == 111 &&
+                g_native[c1] == native_scr_depth && g_native[c2] == native_scr_npc_anim) {
+                /* (the other entries only if the table is in order: a page's entries together, by their places) */
+                int ordered = 1;
+                for (i = 1; i < G.ncode && ordered; i++)
+                    if (G.code[i].page == G.code[i - 1].page ? G.code[i].off <= G.code[i - 1].off : G.code[i].page < G.code[i - 1].page)
+                        ordered = 0;
+                memcpy(npc_bs_bytes, pg->code + a, sizeof npc_bs_bytes);
+                if (ordered) {
+                    npc_bs_on = 1;
+                    for (i = 0; i < G.ncode; i++) if (!g_native[i]) g_native[i] = native_probe;
+                }
+            } else g_native[ci] = NULL;
+        }
     }
 }

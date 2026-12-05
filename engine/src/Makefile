@@ -6,7 +6,7 @@
 
 CORE = value.c data.c code.c vm.c bvars.c inst.c room.c step.c collide.c gfx.c draw.c inflate.c audio.c input.c \
        bi_core.c bi_game.c bi_draw.c bi_ds.c bi_file.c bi_sys.c main.c setup.c options.c prof.c win200.c ffast.c natives.c \
-       natives2.c dfile.c natives3.c dr.c ega.c
+       dfile.c dr.c ega.c
 
 DJGPP_DIR ?= ../tools/djgpp/djgpp
 DJCC = $(DJGPP_DIR)/bin/i586-pc-msdosdjgpp-gcc

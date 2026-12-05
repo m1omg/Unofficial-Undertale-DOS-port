@@ -2,7 +2,7 @@
 #include "gm.h"
 #include <time.h>
 
-Instance *g_wr_still_inst;      /* (natives2.c nat_writer_draw, vm.c: see BV_hspeed below) */
+Instance *g_wr_still_inst;      /* (set by a writer handler, natives.c; vm.c: see BV_hspeed below) */
 static const char *bv_names[] = {
 #define BV(n) #n,
 #include "bvars.def"
@@ -85,7 +85,7 @@ void bvar_get(Instance *in, int id, int idx, RValue *out) {
     case BV_xstart: if (in) out->r = in->xstart; return;
     case BV_ystart: if (in) out->r = in->ystart; return;
     /* (g_wr_still_inst: a writer whose wobbling text, shake 39-43, the still text option draws still - its Draw event,
-     * run by the VM, reads its motion as 0 for the letters' offsets; everything it sets stays as it was, natives2.c) */
+     * run by the VM, reads its motion as 0 for the letters' offsets; everything it sets stays as it was, natives.c) */
     case BV_hspeed: if (in) out->r = in == g_wr_still_inst ? 0.0 : in->hspeed; return;
     case BV_vspeed: if (in) out->r = in == g_wr_still_inst ? 0.0 : in->vspeed; return;
     case BV_speed: if (in) out->r = *inst_speed(in); return;

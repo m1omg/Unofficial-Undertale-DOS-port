@@ -563,6 +563,33 @@ What differs:
         last Flowey fight, take their memory only when they are first used:
         the program leaves about 30 KB more free memory than 6.23's did (for
         the game's caches of pictures, sounds and code).
+  * Version 6.25 (2026-12-05):
+      - The program's built-in versions of the game's busiest scripts
+        (the speed-ups of 6.13 to 6.24: the snow puzzle, the fog, the lava,
+        the waterfalls, the dialogue boxes, the battles' bullets, the last
+        Flowey fight and others) were written again from scratch, from
+        written descriptions of what each one must do, by a writer who
+        never saw the old code.  The game is the same: checked against 6.24
+        frame by frame in every battle and every room (pictures and the
+        game's state, also with the 386 settings) and in the last Flowey
+        fight in every picture mode.  One small difference you can see:
+        the letters of the battle screen's bottom line (name, LV, HP) at
+        320x240 were drawn anew and look slightly different.
+      - Faster than 6.24 in every test window (instruction counts on a PC,
+        57 windows; not yet timed on a 386): battles 2-7 %, rooms up to a
+        third (the snow puzzle 19 %, pushing the snow 7-30 %, the fog with
+        the 386 settings 15 %), the last Flowey fight 22-41 % (Fast),
+        19-74 % (Plain) and 28-75 % (Lite; it draws exactly what it did).
+      - A new level for the last Flowey fight, between Lite and Plain:
+        "386" (F1 -> Slow PC options -> Flowey fight, floweyfast=386, or
+        -386flowey).  It is Lite with three more cuts: the book soul's
+        flying words are drawn from kept pictures at whole pixels, big
+        turned pictures (the gun) turn in steps four times coarser, and the
+        gloves turn with cheaper numbers (at most a 32768th of a pixel
+        off).  What you dodge is still drawn every frame at its true place
+        (the gun's place and hits are exact; only its drawn angle is
+        coarser), and the fight itself is the same.  Against Lite, on a
+        PC: the book soul 13 % faster, the gun soul 17-20 %.
 
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
@@ -729,7 +756,8 @@ UNDERTAL.CFG
                       modey | vesa200 | ega | vga16
     hz200=70          70 | 60   (the two VGA 320x200 modes and EGA)
     battletext=font   font | sharp | reduced
-    floweyfast=on     on | off  (simpler picture of the last Flowey fight)
+    floweyfast=on     on | lite | 386 | plain | off  (the picture of the
+                      last Flowey fight: Fast, Lite, 386, Plain or Exact)
     vsync=off         off | on
     profile=auto      auto | fast | medium | full | full640
                       (386 / 486 / 486 full / Pentium all 640x480;

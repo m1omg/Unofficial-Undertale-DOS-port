@@ -145,12 +145,12 @@ static void map_set_value(MapEnt *e, const RValue *v) {
     e->meta = (e->meta & ~(7u << 2)) | vt << 2;
     mval_release(&old, ot);
 }
-/* A map whose entries are made only when it is first used (lazy_ci: its script's code + 1; natives3.c): the game makes
+/* A map whose entries are made only when it is first used (lazy_ci: its script's code + 1; natives.c): the game makes
  * the Japanese text table at startup (16,455 entries, ~390 KB on an 8 MB PC, seconds of a 386's start) and reads it
  * only when its language is Japanese.  On its first use - any map call with its id - the script runs as it would have
  * at startup (its ds_map_create gives this map back; the global it sets is put back as it was), then the call goes on. */
 int ds_lazy_fill = -1;              /* the map being filled: ds_map_create_c gives it once */
-int g_lazy_vm;                      /* natives3.c: the script is run by the VM (filling a map) */
+int g_lazy_vm;                      /* natives.c: the script is run by the VM (filling a map) */
 void vm_run(int ci, Instance *self, Instance *other, int argc, RValue *args, RValue *result);
 extern RValue *g_globals;
 static void map_fill_lazy(DsMap *m, int id) {
