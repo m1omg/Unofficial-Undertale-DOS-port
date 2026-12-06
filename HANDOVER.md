@@ -18,10 +18,17 @@ is public. All rights to UNDERTALE belong to Toby Fox; GPL-3.0 covers only the e
   387), SAVECONV.EXE, PLAY.BAT, SETUP.BAT, README.TXT (the user manual and full change log), HOW-TO-PLAY.TXT,
   THIRD-PARTY.TXT, licenses/.
 - `dos/make-data/`: the converter (make_dos_data.py front end, build_dos.py, codegen.py, export_*.py,
-  gmdata.py, disasm.py, opcodes.py, mus11.py). The GUI/CLI installer `ut_dos_installer.py` and its PyInstaller
-  build/test scripts (`build_installer.sh`, `test_installer.sh`) are NOT in the repo: only on the user's PC.
-- Release **v6.25** (GitHub Releases): the package zip and SHA256SUMS.txt. No new installers (their source is
-  on the user's PC): the v6.24 installers make the same data; the 6.25 programs are copied over theirs.
+  gmdata.py, disasm.py, opcodes.py, mus11.py), the GUI/CLI installer `ut_dos_installer.py` (+ installer_win.py),
+  its PyInstaller build/test scripts (`build_installer.sh`, `build_linux.sh`, `build_windows.sh`,
+  `test_installer.sh`, `test_installer.py`; they expect the user's PC layout: `venv-linux-624`, `pbs-python`,
+  `deps/ffmpeg-*`, a Wine prefix) and `installer-update/` (see below). Added 2026-12-05 from the user's upload.
+  This ut_dos_installer.py compiles to the 6.24 installer's code exactly except its line numbers: the source that
+  built 6.24's installers had a slightly different line layout.
+- Release **v6.25** (GitHub Releases): Windows and Linux installers, the package zip, SHA256SUMS.txt. The
+  installers are 6.24's with the seven DOS files and the version line swapped (`dos/make-data/installer-update`:
+  every other byte is 6.24's: Python, NumPy, Pillow, zlib-ng, FFmpeg, so the data come out the same). Repacking
+  6.24's installers with 6.24's files gives them back byte for byte. The Linux one was run here (help, a run
+  without game data); the Windows one was checked byte by byte, not run.
 - Release **v6.24**: Windows and Linux installers (PyInstaller one-file, FFmpeg bundled), the package zip.
 
 - `engine/`: the engine's C source (`src/`, which builds 6.25: the clean-room engine, see NOTES_625.md), the
@@ -31,7 +38,7 @@ is public. All rights to UNDERTALE belong to Toby Fox; GPL-3.0 covers only the e
   them itself (about 80 MB; with them 6.24's DOS programs came out byte-identical to the release).
 
 ## What is NOT in this repo
-- The DJGPP cross-compiler and CWSDPMI (download them, above) and the installer sources.
+- The DJGPP cross-compiler and CWSDPMI (download them, above), and the installers' build environments.
 - The test scripts: `hc.sh` (every battle and room compared with another build), `lchk.sh` (the Flowey fight's
   state), `measure.sh` (speed in instruction counts) and their inputs are in the private repo
   undertale-dos-port-fullbin (`tests/`, `cleanroom/tests-additions/`), with the game data (`game/`).
@@ -78,7 +85,9 @@ allocated at first use).
 ## The user's standing wishes
 - **Everything updated and deployed by default.** When a change passes its tests, commit it to `main` and push,
   in both repos, without waiting to be asked: the public repo gets everything that has no game data (engine
-  source, the DOS programs, docs, a GitHub release with the package zip for each new version); the private
+  source, the DOS programs, docs, new installers (installer-update) and a GitHub release for each new version:
+  the cloud session cannot create releases or tags, so give the user a link to GitHub's new-release page with the
+  tag, title and notes filled in, and download links for the files to attach); the private
   fullbin repo gets the full build (the ready-to-play `game/` folder with the data, the same docs and source,
   a private release with the full zip). Keep these docs (HANDOVER.md, README.md, dos/README.TXT) up to date
   with every change.
@@ -95,6 +104,7 @@ allocated at first use).
 2. (Done 2026-12-05: the clean-room rebuild, CLEANROOM.md - 6.25.)
 3. Time 6.25 against 6.24 on the PCem rig (386DX-40 with and without a 387; the user felt 6.24's Lite Flowey
    fight slower than a build a few days older: not found in the cloud) and in DOSBox with the 486 profiles.
-4. Rebuild the installers with the 6.25 programs (on the user's PC: their sources are there).
+4. (Done 2026-12-05: the 6.25 installers, repacked from 6.24's.) A change of the installer's code or of the
+   converter needs a real rebuild (build_installer.sh) on the user's PC.
 5. 386 speed: the gloves segment and per-bullet scripts in battles.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.
