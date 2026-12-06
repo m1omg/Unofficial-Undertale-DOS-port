@@ -635,6 +635,20 @@ What differs:
         line likewise.
       - floweyfast= in UNDERTAL.CFG keeps its words (on, lite, plain, 386,
         off): nothing to change in an existing file.
+  * Version 6.28 (2026-12-06):
+      - The last Flowey fight, Plain: it now has the heavy attacks' cuts
+        that 6.27 gave the 386 level (the flytrap, flamethrowers, bombs and
+        mouth beam over the kept body, unturned flames and eye shots,
+        simpler fading blasts), so it is faster than Lite everywhere: about
+        a third to two thirds of Lite's work in the heavy attacks, up to 17 %
+        less in the soul segments.  What you dodge is still drawn at its
+        true place, and the fight is the same as the exact one.  The 386
+        level is Plain with the gloves' cheaper turning on top.
+      - Battles with many bullets (Toriel's fire): the program stops
+        keeping its list of what changed on the screen when most of the
+        picture changes anyway, and draws directly: about 9 % less work in
+        Toriel's heaviest attack.  The same pictures and the same game.
+      - Lite draws the same pictures as before.
 
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).

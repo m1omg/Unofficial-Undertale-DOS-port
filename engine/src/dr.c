@@ -85,7 +85,11 @@ static int dcur;
 #define PREV (&dls[dcur ^ 1])
 static uint8_t *dr_base;            /* the frame ops draw into (g_fb320; a scratch frame for -drcheck) */
 /* Where most ops change every frame (Waterfall's falls, Hotland's lava: ~100 moving pieces) the record and the
- * comparison cost more than the drawing they save: such a place is drawn at once for a second, then tried again */
+ * comparison cost more than the drawing they save: such a place is drawn at once for a second, then tried again.
+ * (6.28: in the battle rooms "most" is more than half of them, elsewhere two thirds as before - Toriel's fire, 35 of
+ * 55-75 ops changing every frame, cost 4 M host instructions a second more recorded than drawn at once.  Only there:
+ * with the half rule Core's laser room came out one picture different in the room sweep, a frame the record draws
+ * otherwise than drawing at once does - not looked into) */
 static int dr_rest;                 /* frames still drawn at once */
 static int dr_bad;                  /* frames in a row not worth it */
 static int dr_rests;                /* rests in a row (each one longer) */
@@ -2901,7 +2905,8 @@ void dr_frame_end(void) {
                 if (cells * 4 > tc * 3) cmp = 0;
                 /* not worth it here (see dr_rest): three such frames in a row */
                 if (g_dr_opt == 1 && !lay_ok && !(lay_stable >= 1 && lay_c1 - lay_c0 >= 8 && lay_made_room < 4) &&
-                    ((!g_dr_relax && fr_unmatched > 32 && fr_unmatched * 3 > B->n * 2) || cells * 2 > tc)) {
+                    ((!g_dr_relax && fr_unmatched > 32 && (gfx_room_battle() ? fr_unmatched * 2 > B->n : fr_unmatched * 3 > B->n * 2)) ||
+                     cells * 2 > tc)) {
                     /* (a place that stays so rests longer each time: 1, 4, 16, 64 s) */
                     if (++dr_bad >= 3) { dr_rest = DR_REST << (2 * dr_rests); dr_bad = 0; if (dr_rests < 3) dr_rests++; }
                 } else { dr_bad = 0; dr_rests = 0; }

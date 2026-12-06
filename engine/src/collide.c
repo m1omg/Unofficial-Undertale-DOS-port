@@ -1201,7 +1201,9 @@ int flite_hit(Instance *a, Instance *b) {
     if (spa < 0) return 0;
     sa = &G.spr[spa];
     {
-        unsigned h = (unsigned)(((uintptr_t)a >> 4) ^ ((uintptr_t)a >> 13)) & (FL_NS - 1);
+        /* (the slot by the instance's id: consecutive ids - a swarm of bullets - in different slots, and the same slots
+         * whatever the heap's layout; 6.27 hashed the address, which the reduced picture's own allocations moved) */
+        unsigned h = (unsigned)a->id & (FL_NS - 1);
         uint64_t ka = FLB(&a->image_angle), kx = FLB(&a->image_xscale), ky = FLB(&a->image_yscale);
         fa = &fl_sh[h];
         if (!(fa->in == a && fa->id == a->id && fa->spr == spa && fa->ka == ka && fa->kx == kx && fa->ky == ky)) {

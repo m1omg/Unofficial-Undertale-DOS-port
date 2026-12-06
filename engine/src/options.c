@@ -258,8 +258,8 @@ static void change(int item, int dir, char *msg) {
         /* (Exact, Fast, Lite, Plain, 386: each faster than the one before and with what it has; -1, automatic, counts as
          * Fast.  No screen size named: the fight is drawn the same on a 320x200 screen) */
         g_flowey_fast = ((g_flowey_fast < 0 ? 1 : g_flowey_fast) + 5 + dir) % 5;
-        strcpy(msg, g_flowey_fast == 4 ? "Plain, and the body still in attacks" :
-                    g_flowey_fast == 3 ? "Lite, and simpler attacks" :
+        strcpy(msg, g_flowey_fast == 4 ? "Plain, and cheaper glove turning" :
+                    g_flowey_fast == 3 ? "Lite, simpler attacks, body kept" :
                     g_flowey_fast == 2 ? "Fast, and the body drawn less often" : g_flowey_fast ? "Simpler picture, faster" :
                                          "Exact picture (slow on a 386)");
         break;

@@ -140,7 +140,7 @@ static int save_as(const char *path, const Settings *s, int last) {
     fprintf(f, "; rate    = auto | 8000 | 11025 | 16000 | 22050\n");
     fprintf(f, "; battletext = font | sharp | reduced   (battles at 320x240: a font made for it, text at 640x480, or reduced)\n");
     fprintf(f, "; hz200   = 70 | 60          (VGA 320x200: 60 = letterboxed, square pixels)\n");
-    fprintf(f, "; floweyfast = off | on | lite | plain | 386   (each faster: lite, the body kept; plain, simpler attacks; 386, cut further)\n");
+    fprintf(f, "; floweyfast = off | on | lite | plain | 386   (each faster: lite, the body kept; plain, simpler attacks; 386, cheaper gloves)\n");
     fprintf(f, "; snow    = exact | simple | plain   (the snow puzzle: simple dots, or a plain white cover - faster)\n");
     fprintf(f, "; stilltext = off | battles | all   (shaking letters drawn still)\n");
     fprintf(f, "; typing  = normal | fast | instant  (fast: two letters at a time; instant: a whole page at once)\n");

@@ -69,6 +69,15 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.28 in short
+Plain takes the 386 level's attack cuts (ffast.c F386_* from `g_flowey_fast >= 3`): Plain is faster than Lite
+everywhere (heavy attacks 34-70 % of Lite's work, knife 97.6 %, soul segments 83.5-99.96 %); the 386 level is Plain
++ the gloves' cheaper numbers. dr.c rests the retained frame in battle rooms when over half its ops change
+(Toriel's fire 91.4 % of 6.27's). Lite's heart test cached by instance id. F1 help lines updated. Checked against
+6.27: Exact/default/Lite/386 identical pictures and state, Plain's and 386's game = Exact's, hc 592 (default, 386
+options), Toriel's and Napstablook's long battles identical. See engine/NOTES_628.md (also: with Scenery: Reduced
+the retained frame and -nodr draw some frames differently; the default game does not).
+
 ## 6.27 in short
 The last Flowey fight's levels renumbered and made cumulative: g_flowey_fast 0 Exact, 1 Fast, 2 Lite, 3 Plain,
 4 386 (>= 2 Lite's, >= 3 Plain's, >= 4 the 386 level's; the cfg keeps its words, "low" reads as plain). The 386
@@ -133,8 +142,12 @@ allocated at first use).
 5. 386 speed: the gloves segment and per-bullet scripts in battles. Battles measured 2026-12-06 (386 options):
    Toriel's fire (battle group 22, ~93 blt_minihelix a frame) 456 K host instructions a frame, Napstablook
    (group 20; inputs/actloop.txt reaches his tears) 230-290 K; the smooth Flowey knife round is 167 K. Exact
-   engine speed-ups first (session B, 6.28); new handlers for the bullets need specs, and a bytecode reader to
-   write them (6.24 had none for these).
+   engine speed-ups first (session B, 6.28: Toriel's fire 91.4 %, others unchanged). The bullets' own events are a
+   few lines each (handlers would save ~8 %); the cost is the engine's per-bullet drawing (~1.5 K host instructions a
+   small sprite), the retained frame, motion, collision and bounding boxes. Napstablook's speech bubbles: the
+   waving letters (shake > 38) run in the VM (spec 035 leaves them): a spec for that branch would pay in every
+   battle with a bubble. Session A has a private bytecode disassembler (scratch: UT_DISASM=name in a copy of the
+   engine with dis.c; fullbin cleanroom/acheck/dis.c) to write such specs.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.
 7. Paged mode (VGA 320x200 paged = mode Y) without vsync: vertical bands while things move (user, 2026-12-06).
    DOSBox: the card's memory matches mode 13h at five frames of the Snowdin walk, vsync on and off (so a
