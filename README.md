@@ -11,14 +11,16 @@ files as 6.24).
 
 Download from the [Releases](../../releases) page:
 
-* **Windows:** `UNDERTALE-DOS-Installer-Windows.exe` (from the v6.24 release)
-* **Linux x86-64:** `UNDERTALE-DOS-Installer-Linux` (from the v6.24 release, `chmod +x` first)
-* **6.25 programs:** `UNDERTALE-DOS-6.25-BYOD-package.zip` (v6.25 release): after installing with a 6.24
-  installer, copy its UNDERTAL.EXE, UTNOFPU.EXE, SAVECONV.EXE and README.TXT over the installed ones.
+* **Windows:** `UNDERTALE-DOS-Installer-Windows.exe`
+* **Linux x86-64:** `UNDERTALE-DOS-Installer-Linux` (`chmod +x` first)
 
 Pick your UNDERTALE folder and a destination, press Install, and wait until all
 five files say IDENTICAL. Then run `PLAY.BAT` in DOSBox or copy the folder to a
 DOS PC. Existing saves in the destination are kept.
+
+Already have 6.24? Run the 6.25 installer on the same folder (it keeps saves and settings), or copy
+UNDERTAL.EXE, UTNOFPU.EXE, SAVECONV.EXE and README.TXT from the package zip over yours: the data files are
+the same.
 
 Without the installers: `dos/make-data/make_dos_data.py` (Python 3.11+, NumPy,
 Pillow, zlib-ng, FFmpeg 7.x) - see `dos/HOW-TO-PLAY.TXT`.
