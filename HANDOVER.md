@@ -69,6 +69,21 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.27 in short
+The last Flowey fight's levels renumbered and made cumulative: g_flowey_fast 0 Exact, 1 Fast, 2 Lite, 3 Plain,
+4 386 (>= 2 Lite's, >= 3 Plain's, >= 4 the 386 level's; the cfg keeps its words, "low" reads as plain). The 386
+level = Plain + 6.25's 386 cuts + three cuts of the heavy attacks (ffast.c F386_*, `-no386cut MASK` turns them
+off): 1 what hurts the heart drawn over the kept body, 2 flames and eye shots from unturned copies at 1:2, 4 fading
+blasts solid down to alpha 3/8. Heavy windows (tests/heavy-scenarios.txt and B's in clean-tmp) at the 386 level,
+% of 6.26's: flytrap 38.5, bombs 49.8, flames 36-42, laser 33.8, mouths 66.5, knife 96.4. Lite and Plain draw
+6.26's pictures (fchk, 14 runs, every level by name), 1-5 % faster. The 386 level's game = the Exact fight's
+(lchk CMP=game, also -forceskip 3, the 386 options, ut_sdl_pm). hc 592 identical to 6.26 (default, 386 options).
+SETUP recommends the 386 level for a 386. Written by session B (clean room) from A's measurements and the user's
+wishes; A checked it against 6.26's engine (1a857b4).
+Open: Plain is still slower than Lite in the flame and eye attacks (B: give Plain cut 2, next); choppy battles
+on a 386 (Toriel's fire 456 K host instructions a frame, Napstablook 230-290 K; tests/battle-heavy.txt); paged
+mode (mode Y without vsync) shows vertical bands while scrolling (user's report, pictures pending).
+
 ## 6.26 in short
 "Check the game files": SETUP's new item and `UNDERTAL -checkdata` (engine/src/datacheck.c: size and CRC-32 of the
 five DAT files; its table must change if the converter's output ever does), and the installers' "Check a DOS
@@ -115,5 +130,13 @@ allocated at first use).
    fight slower than a build a few days older: not found in the cloud) and in DOSBox with the 486 profiles.
 4. (Done 2026-12-05: the 6.25 installers, repacked from 6.24's.) A change of the installer's code or of the
    converter needs a real rebuild (build_installer.sh) on the user's PC.
-5. 386 speed: the gloves segment and per-bullet scripts in battles.
+5. 386 speed: the gloves segment and per-bullet scripts in battles. Battles measured 2026-12-06 (386 options):
+   Toriel's fire (battle group 22, ~93 blt_minihelix a frame) 456 K host instructions a frame, Napstablook
+   (group 20; inputs/actloop.txt reaches his tears) 230-290 K; the smooth Flowey knife round is 167 K. Exact
+   engine speed-ups first (session B, 6.28); new handlers for the bullets need specs, and a bytecode reader to
+   write them (6.24 had none for these).
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.
+7. Paged mode (VGA 320x200 paged = mode Y) without vsync: vertical bands while things move (user, 2026-12-06).
+   DOSBox: the card's memory matches mode 13h at five frames of the Snowdin walk, vsync on and off (so a
+   timing effect: the scrolling ring writes a moved picture's new edge into the window still shown until the
+   next retrace). Without vsync it saves bytes only in scrolling rooms.

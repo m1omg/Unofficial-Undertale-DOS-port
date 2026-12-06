@@ -35,22 +35,31 @@
 static inline int64_t shl64(int64_t v, int k) { return (int64_t)((uint64_t)v << k); }
 static inline int32_t shl32(int32_t v, int k) { return (int32_t)((uint32_t)v << k); }
 
-int g_flowey_fast = -1;     /* setting: -1 automatic (on when the fight is drawn at 320x240), 0 off, 1 on, 2 lite, 3 386, 4 plain */
+int g_flowey_fast = -1;     /* setting: -1 automatic (on when the fight is drawn at 320x240), 0 off (Exact), 1 on (Fast), 2 Lite,
+                             * 3 Plain, 4 386 - each level has what the one before has (tests: >= 2 Lite, >= 3 Plain) */
 int g_flowey_low_rows;     /* this fight frame uses 100-row mode Y output */
 int g_flowey_half_draw;     /* skip odd screen rows outside a retained body capture */
 /* Lite (floweyfast=lite, -liteflowey; an option for slow PCs): the fast picture cut further - the breathing body
  * layers and the TV drawn at one size (their x and y scale within 12 % of 1:2 snapped to it: they stop changing, so
  * the retained frame leaves them alone), the rotations in steps four times coarser (fewer copies), the side stalks
  * with every 16th frame.  As with Fast, only the picture: the same sprites at the same places, the game the same.
- * 386 (floweyfast=386, -386flowey; between Lite and Plain): Lite and, for 386 PCs, the scaled words kept as pictures
- * (gfx.c stc_text, as Plain), sprites over 96 pixels turned in steps four times coarser again, the gloves turned with
- * spec 024's cheaper numbers (natives.c).  Everything else as Lite: what the player dodges is drawn every frame at its
- * place.  (The TV and the book's page columns kept and drawn anew on every 4th drawn frame were tried: putting the kept
- * pixels back costs about what drawing them from their copies does, and the capture more - slower, left out.) */
+ * Plain (floweyfast=plain, -plainflowey): Lite with simpler attacks - fewer pictures of the big animations, sizes in
+ * steps of 1/16, coarser angles, the scaled words kept as pictures (gfx.c stc_text), the flytrap and the bombs' blasts
+ * held back and drawn on top of the kept body (bg_kind).
+ * 386 (floweyfast=386, -386flowey; the fastest): Plain and, for 386 PCs, the gloves turned with spec 024's cheaper
+ * numbers (natives.c) and the cuts F386_* below.  What the player dodges is still drawn every frame at its place.
+ * (The TV and the book's page columns kept and drawn anew on every 4th drawn frame were tried: putting the kept pixels
+ * back costs about what drawing them from their copies does, and the capture more - slower, left out.) */
 int g_ffast_active;         /* this frame draws the reduced picture */
 int g_ffast_on;             /* this frame (drawn or not) is the fight's with the reduced picture */
 int g_flite_exact;          /* -liteexact (test): Lite with the exact game (hit tests, natives as Fast) */
 int g_flite_noapprox;       /* -litenoapprox (test): Lite and Plain without the parked eye shots (natives.c) */
+int g_f386_off;             /* -no386cut MASK (test): the 386 level without these cuts (F386_*, below) */
+/* the 386 level's cuts of the heavy attacks (each one off with -no386cut and its bit) */
+#define F386_HOLD 1         /* everything that hurts held back and drawn on top: the body kept in every attack (bg_kind) */
+#define F386_FLAME 2        /* the flames and eye shots from their unturned copies at 1:2 too (ffast_sprite_body) */
+#define F386_BLAST 4        /* the bombs' blasts drawn whole while they fade, down to 3/8 (ffast_sprite_body) */
+#define F386(bit) (g_flowey_fast >= 4 && !g_flite_exact && !(g_f386_off & (bit)))
 extern int g_lcell_on;      /* (Lite's cells, below: what a frame drew over the kept picture) */
 void lcell_px(int x0, int y0, int x1, int y1);
 uint8_t *g_flite_vis;       /* Lite: per object, a body layer that only decorates (ffast_frame) */
@@ -146,6 +155,8 @@ static size_t tmpcap;
  * the rest of the box is not written, nor read), then the row's first and last opaque column; NULL: dda_draw draws */
 static int16_t *dd_rows;
 static int16_t *tmprows;
+static uint16_t *mk_run;                /* make: the scratch box's opaque runs (column, length), by row from mk_rs */
+static uint32_t mk_cap, mk_rs[1025];
 static const uint8_t **dd_rp;           /* dda_draw: the image's rows */
 static int dd_rpcap;
 void ffast_flush(void) {
@@ -156,6 +167,9 @@ void ffast_flush(void) {
     tmpcap = 0;
     free(tmprows);
     tmprows = NULL;
+    free(mk_run);
+    mk_run = NULL;
+    mk_cap = 0;
     free((void *)dd_rp);
     dd_rp = NULL;
     dd_rpcap = 0;
@@ -258,7 +272,7 @@ static XEnt *make(int gid, int32_t ka, int32_t kx, int32_t ky, int32_t kq, int32
     int32_t sxe = (int32_t)(shl64(kx, 16) / kq), sye = (int32_t)(shl64(ky, 16) / kq);
     int32_t fox = kox * 16384, foy = koy * 16384, c16, s16;
     int64_t minx = 0, maxx = 0, miny = 0, maxy = 0;
-    int k, bw, bh, ax, ay, r, c, x0 = 1 << 30, x1 = -1, y0 = 1 << 30, y1 = -1;
+    int k, bw, bh, ax, ay, r, x0 = 1 << 30, x1 = -1, y0 = 1 << 30, y1 = -1;
     uint32_t nruns = 0, npix = 0, bytes, acct;
     Target dst;
     XEnt *e;
@@ -294,28 +308,45 @@ static XEnt *make(int gid, int32_t ka, int32_t kx, int32_t ky, int32_t kq, int32
     k = dda_draw(&dst, gid, shl32(ax, 16), shl32(ay, 16), ka < 0 ? 0 : ka, sxe, sye, fox, foy, NULL, 16);
     dd_rows = NULL;
     if (!k) return NULL;
-    /* the opaque part: each row's first and last opaque column (kept in tmprows), its runs and pixels */
-    for (r = 0; r < bh; r++) {
-        const uint8_t *p = tmp + (size_t)r * bw;
-        int a = tmprows[2 * r], b = tmprows[2 * r + 1] - 1;
-        while (a <= b && !p[a]) a++;
-        if (a > b) { tmprows[2 * r] = 1; tmprows[2 * r + 1] = 0; continue; }
-        while (!p[b]) b--;
-        tmprows[2 * r] = (int16_t)a;
-        tmprows[2 * r + 1] = (int16_t)b;
-        if (r < y0) y0 = r;
-        y1 = r;
-        if (a < x0) x0 = a;
-        if (b > x1) x1 = b;
-        nruns++;
-        npix++;
-        for (c = a + 1; c <= b; c++)
-            if (p[c]) {
-                npix++;
-                if (!p[c - 1]) nruns++;
+    /* the opaque runs of each row, found once (four bytes at a time over the long transparent and opaque stretches:
+     * on a 386 a byte tested in a loop is ~12 clocks, and the box was tested twice - to count, then to copy) and kept
+     * in mk_run as absolute columns; then the copy's pixels by run */
+    {
+        uint32_t nr = 0;
+        for (r = 0; r < bh; r++) {
+            const uint8_t *p = tmp + (size_t)r * bw;
+            int c = tmprows[2 * r], ce = tmprows[2 * r + 1];
+            uint32_t r1st = nr;
+            mk_rs[r] = nr;
+            while (c < ce) {
+                uint32_t v;
+                int st;
+                while (c + 4 <= ce && (memcpy(&v, p + c, 4), v == 0)) c += 4;
+                while (c < ce && !p[c]) c++;
+                if (c >= ce) break;
+                st = c;
+                while (c + 4 <= ce && (memcpy(&v, p + c, 4), !((v - 0x01010101u) & ~v & 0x80808080u))) c += 4;
+                while (c < ce && p[c]) c++;
+                if (2 * nr + 2 > mk_cap) {
+                    mk_cap = mk_cap ? 2 * mk_cap : 8192;
+                    mk_run = (uint16_t *)xrealloc(mk_run, sizeof(uint16_t) * mk_cap);
+                }
+                mk_run[2 * nr] = (uint16_t)st;
+                mk_run[2 * nr + 1] = (uint16_t)(c - st);
+                nr++;
+                npix += (uint32_t)(c - st);
             }
+            if (nr > r1st) {
+                if (r < y0) y0 = r;
+                y1 = r;
+                if (mk_run[2 * r1st] < x0) x0 = mk_run[2 * r1st];
+                if (mk_run[2 * (nr - 1)] + mk_run[2 * (nr - 1) + 1] - 1 > x1) x1 = mk_run[2 * (nr - 1)] + mk_run[2 * (nr - 1) + 1] - 1;
+            }
+        }
+        mk_rs[bh] = nr;
+        if (y1 < 0) { x0 = y0 = 0; x1 = y1 = -1; nr = 0; }
+        else nruns = mk_rs[y1 + 1] - mk_rs[y0];
     }
-    if (y1 < 0) { x0 = y0 = 0; x1 = y1 = -1; }
     {
         int h = y1 - y0 + 1, w = x1 - x0 + 1;
         uint32_t kr = 0, kp = 0;
@@ -335,16 +366,15 @@ static XEnt *make(int gid, int32_t ka, int32_t kx, int32_t ky, int32_t kq, int32
         e->ay = ay - y0;
         for (r = 0; r < h; r++) {
             const uint8_t *p = tmp + (size_t)(r + y0) * bw;
-            int b = tmprows[2 * (r + y0) + 1];
+            uint32_t k, k1 = mk_rs[r + y0 + 1];
             e->roff[r] = kr;
             e->poff[r] = kp;
-            for (c = tmprows[2 * (r + y0)]; c <= b; c++) {
-                int st;
-                if (!p[c]) continue;
-                st = c;
-                while (c <= b && p[c]) e->pix[kp++] = p[c++];
+            for (k = mk_rs[r + y0]; k < k1; k++) {
+                int st = mk_run[2 * k], n = mk_run[2 * k + 1];
+                copy_run(e->pix + kp, p + st, n);
+                kp += (uint32_t)n;
                 e->runs[2 * kr] = (uint16_t)(st - x0);
-                e->runs[2 * kr + 1] = (uint16_t)(c - st);
+                e->runs[2 * kr + 1] = (uint16_t)n;
                 kr++;
             }
         }
@@ -1031,6 +1061,33 @@ int ffast_hidden(void) {
 }
 
 static int pl_venus_o = -2, pl_venusbg_o = -1, pl_nukex_o = -1;    /* (Plain: held back - bg_kind, ffast_sprite) */
+/* The 386 level: what hurts the heart (the descendants of obj_floweybullet_parent: each has a collision event with the
+ * heart) and lies between the body's layers - the flytrap and its flies, the flamethrowers and their flames, the
+ * bombs' blasts, the mouth's beam - is held back and drawn after the body, on top of it (draw.c ffast_post), so that
+ * the body stays kept through those attacks too (in 1a857b4 each of them ended the kept run and the body's front -
+ * pipes, face, eyes, vines - was drawn anew on every drawn frame: about half of a drawn frame in the flytrap attack).
+ * On top: never hidden by the body's front layers, even where the true order has a pipe or the face in front.  Only
+ * those without a Draw event of their own (the default draw: nothing in the game changes when it runs later in the
+ * frame) and the flytrap's two (they only draw its sprite - Plain holds them back too).  Not the vines of the vine
+ * attack (held back as in Lite: under the layers in front of them). */
+static uint8_t *f386_tab;          /* per object: 1 held back (made at the first use; given back after the fight) */
+static void f386_make(void);
+static inline int f386_held(const Instance *in) {
+    if (__builtin_expect(!f386_tab, 0)) f386_make();
+    return (unsigned)in->obj < (unsigned)G.nobj && f386_tab[in->obj];
+}
+static void f386_make(void) {
+    {
+        int bp = find_object("obj_floweybullet_parent"), o;
+        int vine = find_object("obj_gigavine"), venus = find_object("obj_venus_pl"), venusbg = find_object("obj_venus_pl_bg");
+        f386_tab = (uint8_t *)xcalloc((size_t)G.nobj + 1, 1);
+        if (bp >= 0)
+            for (o = 0; o < G.nobj; o++)
+                if (o != bp && o != vine && G.obj[o].pre >= G.obj[bp].pre && G.obj[o].pre <= G.obj[bp].post &&
+                    (o == venus || o == venusbg || !((G.obj[o].evmask[0] >> EV_DRAW) & 1)))
+                    f386_tab[o] = 1;
+    }
+}
 extern Instance *g_draw_inst;            /* draw.c */
 /* Plain (floweyfast=plain): which frames of an animated sprite are shown - frame f as f & ~mask.  Big animations
  * (64x64 or more, 8 frames or more) every 4th frame, 16 or more every 8th, 32 or more (the bombs' blast: 43 frames in
@@ -1039,6 +1096,7 @@ extern Instance *g_draw_inst;            /* draw.c */
  * their bursts every 2nd.  Small sprites and short animations of other kinds keep every frame (some show a state, a
  * pressed button, in their frame). */
 static int pl_venus = -2, pl_fly, pl_flyburst;
+static uint8_t *pl_fm;               /* Plain: per image, its frame mask + 1 (0: not yet known; given back after the fight) */
 static int plain_frame_mask(int spr, const Sprite *s, const Gfx *g) {
     if (pl_venus == -2) {
         pl_venus = find_sprite("spr_venus_placeholder");
@@ -1103,6 +1161,9 @@ static int ffast_sprite_body(int spr, int f, int gid, double rl, double rt, doub
     a256 = (fa * 256 + 32768) >> 16;
     if (a256 <= 4) return 1;                                  /* alpha <= 1/64: nothing */
     if (a256 >= 252 || !g_alphablend) a256 = 256;
+    /* (the 386 level: a fading blast drawn whole down to 3/8, then dithered as before: a dithered pixel is a test and a
+     * table read each, the whole rows a copy - the blast's place and size as before) */
+    if (a256 < 256 && a256 >= 96 && spr == g_lite_nuke_explosion && spr >= 0 && F386(F386_BLAST)) a256 = 256;
     if (a256 < 256 && !DITHER_ALPHA) return 0;              /* real blending: exact */
     thr = a256 < 256 ? a256 >> 4 : 16;
     col &= 0xFFFFFF;
@@ -1123,7 +1184,7 @@ static int ffast_sprite_body(int spr, int f, int gid, double rl, double rt, doub
         Sprite *s = &G.spr[spr];
         int f2 = f & (g_flowey_fast >= 2 ? ~15 : ~7);
         if (f2 < s->nframes && s->frames[f2] >= 0) { gid = s->frames[f2]; g = &G.gfx[gid]; }
-    } else if (g_flowey_fast >= 4 && !g_flite_exact && f > 0 && spr != tv_spr[0] && spr != tv_spr[1] && spr != tv_spr[2] &&
+    } else if (g_flowey_fast >= 3 && !g_flite_exact && f > 0 && spr != tv_spr[0] && spr != tv_spr[1] && spr != tv_spr[2] &&
                spr != sidestalk) {
         /* (Plain: fewer pictures of every big animation - every 16th of the longest (the finger guns' 55, the bombs'
          * blast 43), every 8th of the flames' 39 and the mouth balls' 30, every 4th of the others - and the flytrap and its flies at
@@ -1131,7 +1192,14 @@ static int ffast_sprite_body(int spr, int f, int gid, double rl, double rt, doub
          * unpacked again and again, ~110 ms of a 386DX-40's drawn frame in the flytrap attack.  Which frame the game is
          * at is unchanged (the hit masks, its logic); only the picture shown steps less often) */
         Sprite *s = &G.spr[spr];
-        int m = plain_frame_mask(spr, s, g);
+        int m;
+        /* (the mask by image, kept: it depends on the sprite and this image's size only) */
+        if (pl_fm && (unsigned)gid < (unsigned)G.ngfx && pl_fm[gid]) m = pl_fm[gid] - 1;
+        else {
+            m = plain_frame_mask(spr, s, g);
+            if (!pl_fm) pl_fm = (uint8_t *)xcalloc((size_t)G.ngfx + 1, 1);
+            if ((unsigned)gid < (unsigned)G.ngfx) pl_fm[gid] = (uint8_t)(m + 1);
+        }
         if ((f & m) && s->frames[f & ~m] >= 0) { gid = s->frames[f & ~m]; g = &G.gfx[gid]; }
     } else if (g_flowey_fast >= 2 && !g_flite_exact && (f & 1) && spr != tv_spr[0] && spr != tv_spr[1] && spr != tv_spr[2] &&
                spr != sidestalk) {
@@ -1169,7 +1237,7 @@ static int ffast_sprite_body(int spr, int f, int gid, double rl, double rt, doub
      * the flies shrink step by step, so that each picture was a scaled copy made anew (with the mouth balls' 30
      * frames: the flytrap attack's draw was ~570 ms of a 386DX-40's frame in Lite); a size is then off by up to 3 % of
      * the sprite, its place by a pixel or two, the hit boxes not at all) */
-    if (g_flowey_fast >= 4 && !g_flite_exact && spr != vine_spr) {
+    if (g_flowey_fast >= 3 && !g_flite_exact && spr != vine_spr) {
         int32_t sx0 = sxe, sy0 = sye;
         sxe = (sxe < 0 ? -1 : 1) * (((sxe < 0 ? -sxe : sxe) + 2048) & ~4095);
         sye = (sye < 0 ? -1 : 1) * (((sye < 0 ? -sye : sye) + 2048) & ~4095);
@@ -1187,12 +1255,9 @@ static int ffast_sprite_body(int spr, int f, int gid, double rl, double rt, doub
         big = (int64_t)g->w * g->h >= 4096;
         if (spr == tv_spr[0] || spr == tv_spr[1] || spr == tv_spr[2]) kq = g_flowey_fast >= 2 && !g_flite_exact ? 8 : 16;
         if (g_flowey_fast >= 2) q = scr <= 96 ? 64 : q * 4;     /* (Lite: 8 degree steps up to 96 pixels, else 1/2 .. 4) */
-        /* (the 386 level: bigger sprites in steps four times coarser - 2 or 4 degrees; the gun of phase 6 turns all the
-         * time and each new angle was a copy made: the place is unchanged, only the drawn angle is coarser) */
-        if (g_flowey_fast == 3 && scr > 96) q *= 4;
         /* (Plain: 22.5 degrees up to 96 pixels - the knives, the mouths' wobble (always upright now), the gloves -,
          * 4 up to 192, else 2: far fewer turned copies to make and keep) */
-        if (g_flowey_fast >= 4 && !g_flite_exact) q = scr <= 96 ? 180 : scr <= 192 ? 32 : 16;
+        if (g_flowey_fast >= 3 && !g_flite_exact) q = scr <= 96 ? 180 : scr <= 192 ? 32 : 16;
     }
     /* angle in 1/8 degree, quantised, 0..2879 */
     ka = (int32_t)(((int64_t)frot * 8 + 32768) >> 16);
@@ -1214,7 +1279,11 @@ static int ffast_sprite_body(int spr, int f, int gid, double rl, double rt, doub
     if (unrot) {
         /* a sprite drawn 1:2 and small enough is left to the exact code (it is cheap there and the
          * heart, buttons and bullets keep their exact look) */
-        if (axs == 32768 && ays == 32768 && !big) {
+        /* (the 386 level: not the flames and the eye shots - turned, though Lite's copies of them are not: Plain's sizes in
+         * steps of 1/16 put most of them at 1:2, and the exact blitter turned each one: ~40 % of a drawn frame in the
+         * flamethrower attack, a third in the eye attack) */
+        if (axs == 32768 && ays == 32768 && !big &&
+            !((spr == flame_spr || spr == eyeshot_spr) && spr >= 0 && frot && F386(F386_FLAME))) {
             g_st_ffexact++; kx = ky = 0; FFTRACE("exact-small");
             if (g_ffast_posting && g_ffast_mark) {
                 /* (the exact blitter draws it: its box from the sprite's size and origin, a pixel of margin) */
@@ -1847,8 +1916,10 @@ int ffast_post_due(void) { return bg_post_due; }
  * on top of the others - on top of everything the body has (the layers put back are those in front of depth 9: the arms
  * and stalks they lie in front of, and where held-back flies share their rows, the whole row's span of them); the face
  * and pipes in front of them are mostly elsewhere on the screen */
+static int f386_held(const Instance *in);
 int ffast_post_ontop(const Instance *in) {
-    return g_flowey_fast >= 4 && !g_flite_exact && in->obj >= 0 &&
+    if (F386(F386_HOLD)) return f386_held(in);
+    return g_flowey_fast >= 3 && !g_flite_exact && in->obj >= 0 &&
            (in->obj == pl_venus_o || in->obj == pl_venusbg_o || in->obj == pl_nukex_o);
 }
 void ffast_post_begin(void) {
@@ -2007,7 +2078,8 @@ static int bg_kind(const Instance *in) {     /* 1 body, 2 a group member, 3 held
      * body - correct for the arms and stalks behind them; the face and pipes in front of them are mostly elsewhere on
      * the screen.  Their Draw events only draw (the flytrap's draw_sprite_ext; the blasts have none): the game is the
      * same) */
-    if (g_flowey_fast >= 4 && !g_flite_exact && !g_ffast_nopost) {
+    if (F386(F386_HOLD)) { if (!g_ffast_nopost && f386_held(in)) return 3; }    /* (the 386 level: above - Plain's three too) */
+    else if (g_flowey_fast >= 3 && !g_flite_exact && !g_ffast_nopost) {
         if (pl_venus_o == -2) {
             pl_venus_o = find_object("obj_venus_pl");
             pl_venusbg_o = find_object("obj_venus_pl_bg");
@@ -2282,7 +2354,7 @@ int ffast_frame(int lowres, int native_lo) {
         for (k = 0; k < ntrans; k++)
             if (g_frame - trans[k]->used > 16) { ent_free(trans[k]); k--; }
     }
-    if (!on && (rec || bg_kpix || bg_isbody)) { free(rec); rec = NULL; free(bg_kpix); bg_kpix = NULL; free(bg_isbody); bg_isbody = NULL; }
+    if (!on && (rec || bg_kpix || bg_isbody || f386_tab || pl_fm)) { free(rec); rec = NULL; free(bg_kpix); bg_kpix = NULL; free(bg_isbody); bg_isbody = NULL; free(f386_tab); f386_tab = NULL; free(pl_fm); pl_fm = NULL; }
     if (!on && bg_s2) {
         /* (the two 320x240 background pictures too: they kept 150 KB, counted against the graphics cache, for the rest
          * of the game) */

@@ -603,6 +603,38 @@ What differs:
         seconds on the modern PC, for example on the CF card before it
         goes into the DOS PC, and it also tells whether the DOS programs
         are the installer's.  The game itself is unchanged.
+  * Version 6.27 (2026-12-06):
+      - The last Flowey fight on a 386: the heavy attacks no longer drop
+        to a picture or two a second while the light rounds run smoothly.
+        The fight's levels are now in order, each one simplifying more
+        than the one before: Exact, Fast, Lite, Plain, 386 (F1 -> Slow
+        PC options -> Flowey fight).  The 386 level now has everything
+        Plain has, 6.25's own cuts, and three new ones for the heavy
+        attacks:
+          - what can hurt you in the flytrap, flamethrower, bomb and
+            mouth-beam attacks is drawn on top of Flowey's kept body, so
+            his body is no longer drawn anew in every picture of those
+            attacks;
+          - the flames and the eye shots are drawn from unturned copies
+            (as Lite draws them);
+          - a fading blast is drawn solid until it has mostly faded, then
+            dithered as before.
+        What you dodge is still drawn in every picture at its true place
+        and size, and the fight itself (hits, timing, HP, random numbers)
+        is the same as the exact fight's.  Work per window against 6.26's
+        386 level (instruction counts on a PC; not yet timed on a 386):
+        the flytrap attack 61 % less, the flames 58-64 %, the mouth beam
+        66 %, the bombs 50 %, the vine mouths 33 %; the knife round about
+        the same.  SETUP's settings for a 386 now choose the 386 level
+        (they chose Plain).
+      - Lite and Plain draw the same pictures as in 6.26, 1-5 % faster.
+        Plain is still slower than Lite in the flame and eye attacks;
+        that is next.
+      - F1 menu: the Flowey fight's help lines say what each level adds
+        and no longer name 320x240 on a 320x200 screen; the Battle text
+        line likewise.
+      - floweyfast= in UNDERTAL.CFG keeps its words (on, lite, plain, 386,
+        off): nothing to change in an existing file.
 
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
@@ -771,8 +803,8 @@ UNDERTAL.CFG
                       modey | vesa200 | ega | vga16
     hz200=70          70 | 60   (the two VGA 320x200 modes and EGA)
     battletext=font   font | sharp | reduced
-    floweyfast=on     on | lite | 386 | plain | off  (the picture of the
-                      last Flowey fight: Fast, Lite, 386, Plain or Exact)
+    floweyfast=on     on | lite | plain | 386 | off  (the picture of the
+                      last Flowey fight: Fast, Lite, Plain, 386 or Exact)
     vsync=off         off | on
     profile=auto      auto | fast | medium | full | full640
                       (386 / 486 / 486 full / Pentium all 640x480;

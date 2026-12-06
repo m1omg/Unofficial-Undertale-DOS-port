@@ -14,7 +14,7 @@ typedef struct Settings {
     int rate;      /* 0 = automatic, else Hz */
     int btext;     /* battle text (gfx.h BT_*): 0 = low-res fonts, 1 = sharp 640x480 text, 2 = reduced glyphs */
     int hz200;     /* 70 or 60: refresh of the VGA 320x200 modes (60: letterboxed, square pixels) */
-    int floweyfast; /* 0 exact, 1 fast, 2 lite, 3 386 (Lite cut further), 4 plain (Lite with simpler attacks; 6.22's "low" is read as this) */
+    int floweyfast; /* 0 exact, 1 fast, 2 lite, 3 plain (Lite with simpler attacks; 6.22's "low" is read as this), 4 386 (Plain cut further) */
     /* options for slow PCs, all off by default (they change the picture or the text's pace, not the game) */
     int snowlite;   /* the snow puzzle: 0 exact, 1 simplified dots, 2 a plain white cover (gfx.c prim_dots) */
     int stilltext;  /* shaking letters drawn still: 0 no, 1 in battles, 2 everywhere (natives.c) */

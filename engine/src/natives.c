@@ -1202,7 +1202,7 @@ static inline int dbl_inst_id(const double *p, int *out) {
     *out = (int)v;
     return 1;
 }
-/* The 386 picture level (g_flowey_fast 3; not with -liteexact or -litenoapprox): spec 024's "Plain and Lite fight" way
+/* The 386 picture level (g_flowey_fast 4; not with -liteexact or -litenoapprox): spec 024's "Plain and Lite fight" way
  * of turning the gloves - steps 1 to 4 with cheaper numbers.  The game state the tests compare (frame, room, random
  * numbers, globals, instance count) stays the exact game's; the gloves sit within 2^-15 pixel of their exact place.
  * The sines of siner / 6 and siner / 12 from tables by whole siner 0..1023 (the same values); the first existing glove's
@@ -1331,7 +1331,7 @@ static int native_gloveboss_step(Instance *self) {
     /* (the special boss turning at an edge: the VM's) */
     if (num_is1(&spec->r) && (num_gt(&self->y, &rh) || num_lt(&self->y, &d_zero))) return 0;
 
-    if (g_flowey_fast == 3 && !g_flite_exact && !g_flite_noapprox) {
+    if (g_flowey_fast >= 4 && !g_flite_exact && !g_flite_noapprox) {
         gloves_cheap(self, radius, siner, angspeed, ourang, ga, ids, n);
         goto turned;
     }

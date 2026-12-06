@@ -851,8 +851,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-liteexact")) { extern int g_flite_exact; g_flite_exact = 1; }   /* (test: Lite with the exact game) */
         else if (!strcmp(argv[i], "-novinecut")) g_ffast_novine = 1;      /* (test: vines and flames as in 6.18) */
         else if (!strcmp(argv[i], "-texvines")) g_ffast_texvine = 1;      /* (test: Fast's vines with their texture) */
-        else if (!strcmp(argv[i], "-plainflowey") || !strcmp(argv[i], "-lowflowey")) { g_flowey_fast = 4; opt_floweyfast = 1; }
-        else if (!strcmp(argv[i], "-386flowey")) { g_flowey_fast = 3; opt_floweyfast = 1; }     /* Lite cut further for 386 PCs */
+        else if (!strcmp(argv[i], "-plainflowey") || !strcmp(argv[i], "-lowflowey")) { g_flowey_fast = 3; opt_floweyfast = 1; }
+        else if (!strcmp(argv[i], "-386flowey")) { g_flowey_fast = 4; opt_floweyfast = 1; }     /* Plain cut further for 386 PCs */
+        else if (!strcmp(argv[i], "-no386cut") && i + 1 < argc) { extern int g_f386_off; g_f386_off = atoi(argv[++i]); }   /* (test) */
         else if (!strcmp(argv[i], "-liteflowey")) { g_flowey_fast = 2; opt_floweyfast = 1; }   /* the fast picture cut further */
 #ifdef __DJGPP__
         else if (!strcmp(argv[i], "-isa")) { extern int g_span_opt; g_span_opt = 1; }
