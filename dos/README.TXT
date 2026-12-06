@@ -590,6 +590,19 @@ What differs:
         (the gun's place and hits are exact; only its drawn angle is
         coarser), and the fight itself is the same.  Against Lite, on a
         PC: the book soul 13 % faster, the gun soul 17-20 %.
+  * Version 6.26 (2026-12-06):
+      - Checking the game files.  SETUP has "Check the game files": it
+        reads the five data files and compares them with the ones the
+        installer made (size and CRC-32), and says for each one OK,
+        DAMAGED, MISSING or WRONG SIZE - for a copy that went wrong on its
+        way to the DOS PC (a bad floppy, CF card or cable).  About 160 MB
+        to read: a few minutes on a 386; Esc stops it.  UNDERTAL -checkdata
+        does the same from the DOS prompt and ends with an error level of 1
+        if a file is not as installed.  The installers have "Check a DOS
+        folder..." (or --check FOLDER): the same check by SHA-256 in
+        seconds on the modern PC, for example on the CF card before it
+        goes into the DOS PC, and it also tells whether the DOS programs
+        are the installer's.  The game itself is unchanged.
 
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
@@ -726,6 +739,8 @@ Quality settings (chosen automatically at start-up)
 Command line options (these override UNDERTAL.CFG)
 --------------------------------------------------
   -setup        open the settings menu first
+  -checkdata    check the five data files against the installed ones, then
+                exit (error level 1 if one is not as installed)
   -mode M       video mode: auto, vga, svga320, svga640, 320x200, 13h,
                 modey, vesa200, ega, vga16
   -vga          same as -mode vga

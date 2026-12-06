@@ -5,7 +5,7 @@
 #   Linux reference; make sdl-check -> ./ut_sdl_chk, the self-checking build (all three: see below)
 
 CORE = value.c data.c code.c vm.c bvars.c inst.c room.c step.c collide.c gfx.c draw.c inflate.c audio.c input.c \
-       bi_core.c bi_game.c bi_draw.c bi_ds.c bi_file.c bi_sys.c main.c setup.c options.c prof.c win200.c ffast.c natives.c \
+       bi_core.c bi_game.c bi_draw.c bi_ds.c bi_file.c bi_sys.c main.c setup.c datacheck.c options.c prof.c win200.c ffast.c natives.c \
        dfile.c dr.c ega.c
 
 DJGPP_DIR ?= ../tools/djgpp/djgpp

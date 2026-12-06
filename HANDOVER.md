@@ -69,6 +69,15 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.26 in short
+"Check the game files": SETUP's new item and `UNDERTAL -checkdata` (engine/src/datacheck.c: size and CRC-32 of the
+five DAT files; its table must change if the converter's output ever does), and the installers' "Check a DOS
+folder..." / `--check FOLDER` (SHA-256, the converter's EXPECTED table, plus the DOS programs against the
+installer's own). Tested: Linux, DOSBox (the DOS programs and SETUP's screen via UT_SETUP_KEYS / UT_SETUP_DUMP /
+UT_SETUP_DUMPCHECK), the frozen Linux installer on the command line and its window under Xvfb. The game itself
+is unchanged (battles and the Flowey fight identical to 6.25). The installers were made with installer-update
+(the script entry recompiled with Python 3.12.10).
+
 ## 6.25 in short (details in dos/README.TXT)
 The game-specific speed-ups were rewritten from scratch (clean room, CLEANROOM.md): the same game as 6.24
 (every battle and room, the Flowey fight in every mode, frame by frame; the battle HUD letters at 320x240 were

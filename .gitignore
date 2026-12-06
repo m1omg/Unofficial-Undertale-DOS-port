@@ -7,3 +7,7 @@ __pycache__/
 data.win
 game.unx
 *.ogg
+engine/src/build/
+engine/src/ut_sdl*
+engine/out/
+engine/tools
