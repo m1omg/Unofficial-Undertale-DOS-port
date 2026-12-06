@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Install UNDERTALE DOS 6.25 using the player's original game data."""
+"""Install UNDERTALE DOS 6.26 using the player's original game data, or check an installed copy."""
 import argparse
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -241,7 +242,7 @@ class Installation:
                 self.log("Installation cancelled.")
                 return 130
             if result == 1:
-                self.log("Installation stopped because the data differ from the verified DOS data hashes (the same for 6.24 and 6.25).")
+                self.log("Installation stopped because the data differ from the verified DOS data hashes (the same since 6.22).")
                 return 1
             if result != 0:
                 self.log(f"Conversion failed (exit {result}).")
@@ -275,6 +276,72 @@ class Installation:
         self.log(f'DOSBox: mount c "{plan.dest}", switch to C:, then run PLAY.BAT.')
         self.log("Real DOS PC: copy the installed folder to the PC, open it in DOS and run PLAY.BAT.")
         return 0
+
+
+PROGRAMS = ("UNDERTAL.EXE", "UTNOFPU.EXE", "SAVECONV.EXE")
+
+
+def check_folder(folder, log, cancelled=None):
+    """Compare an installed DOS folder (or a copy of it: a CF card, a floppy set copied back) with the verified
+    data (SHA-256 of the five DAT files) and the DOS programs with this installer's. Returns the number of DAT
+    files that are missing or differ, or -1 if the check was stopped."""
+    folder = Path(folder).expanduser()
+    if not folder.is_dir():
+        raise ValueError(f"{folder} is not a folder.")
+    files = {path.name.upper(): path for path in folder.iterdir() if path.is_file()}
+    log(f"Checking the game files in {folder}")
+    bad = 0
+    for name, expected in EXPECTED.items():
+        if cancelled is not None and cancelled.is_set():
+            log("The check was stopped.")
+            return -1
+        path = files.get(name)
+        if path is None:
+            log(f"{name:11} MISSING")
+            bad += 1
+            continue
+        try:
+            with path.open("rb") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        except OSError as exc:
+            log(f"{name:11} CANNOT BE READ ({exc})")
+            bad += 1
+            continue
+        log(f"{name:11} {actual}  {'IDENTICAL' if actual == expected else 'DIFFERS'}")
+        bad += actual != expected
+    payload = Path(getattr(sys, "_MEIPASS", HERE)) / "dos-files"
+    others = 0
+    for name in PROGRAMS:
+        reference = payload / name if getattr(sys, "frozen", False) else HERE.parent / name
+        path = files.get(name)
+        if path is None:
+            log(f"{name:12} missing")
+            others += 1
+        elif not reference.is_file() or path.read_bytes() != reference.read_bytes():
+            log(f"{name:12} differs from this installer's (another version, or damaged)")
+            others += 1
+        else:
+            log(f"{name:12} the same as this installer's")
+    if bad:
+        log(f"{bad} of the five DAT files {'is' if bad == 1 else 'are'} missing or differ: copy "
+            f"{'it' if bad == 1 else 'them'} again from the folder the installer made, or install again.")
+    else:
+        log("All five DAT files are identical to the verified ones.")
+    if others:
+        log("Some DOS programs are missing or differ from this installer's: install again to update them.")
+    return bad
+
+
+def check_cli(folder):
+    try:
+        bad = check_folder(folder, lambda line: print(line, flush=True))
+    except KeyboardInterrupt:
+        print("The check was stopped.")
+        return 130
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}")
+        return 2
+    return 1 if bad else 0
 
 
 def cli(args):
@@ -371,7 +438,7 @@ def gui(game, dest):
         log.configure(state="normal")
         log.delete("1.0", "end")
         log.configure(state="disabled")
-        for widget in (*fields, install_button):
+        for widget in (*fields, install_button, check_button):
             widget.state(["disabled"])
         cancel_button.state(["!disabled"])
         progress.start(16)
@@ -389,6 +456,40 @@ def gui(game, dest):
 
         Thread(target=work, name="installation").start()
 
+    class CheckRun:
+        def __init__(self):
+            self.cancelled = Event()
+
+        def cancel(self):
+            self.cancelled.set()
+
+    def check():
+        nonlocal running
+        current = Path(folders[1].get().strip() or Path.home()).expanduser()
+        folder = filedialog.askdirectory(parent=root, title="Choose the DOS game folder to check",
+                                         initialdir=current if current.is_dir() else Path.home())
+        if not folder:
+            return
+        log.configure(state="normal")
+        log.delete("1.0", "end")
+        log.configure(state="disabled")
+        for widget in (*fields, install_button, check_button):
+            widget.state(["disabled"])
+        cancel_button.state(["!disabled"])
+        progress.start(16)
+        status.set("Checking the game files...")
+        running = CheckRun()
+
+        def work(run=running):
+            try:
+                result = check_folder(Path(folder), lambda line: events.put(("log", line)), run.cancelled)
+            except (OSError, ValueError) as exc:
+                events.put(("log", f"Error: {exc}"))
+                result = -2
+            events.put(("checked", result))
+
+        Thread(target=work, name="check").start()
+
     def poll():
         nonlocal running
         try:
@@ -399,6 +500,19 @@ def gui(game, dest):
                     log.insert("end", value + "\n")
                     log.see("end")
                     log.configure(state="disabled")
+                elif kind == "checked":
+                    running = None
+                    if closing:
+                        root.destroy()
+                        return
+                    progress.stop()
+                    cancel_button.state(["disabled"])
+                    for widget in (*fields, install_button, check_button):
+                        widget.state(["!disabled"])
+                    status.set("All five DAT files are identical to the verified ones." if value == 0 else
+                               "The check was stopped." if value == -1 else
+                               "The check failed. See the log." if value < 0 else
+                               f"{value} of the five DAT files are missing or differ. See the log.")
                 elif kind == "commit":
                     cancel_button.state(["disabled"])
                     status.set("Installing verified files...")
@@ -409,7 +523,7 @@ def gui(game, dest):
                         return
                     progress.stop()
                     cancel_button.state(["disabled"])
-                    for widget in (*fields, install_button):
+                    for widget in (*fields, install_button, check_button):
                         widget.state(["!disabled"])
                     status.set({
                         0: "Installation complete. All five DAT files are identical.",
@@ -422,6 +536,8 @@ def gui(game, dest):
 
     buttons = ttk.Frame(content)
     buttons.grid(row=5, column=0, columnspan=3, sticky="e", pady=(12, 0))
+    check_button = ttk.Button(buttons, text="Check a DOS folder...", command=check)
+    check_button.pack(side="left", padx=(0, 8))
     install_button = ttk.Button(buttons, text="Install", command=start)
     install_button.pack(side="left", padx=(0, 8))
     cancel_button = ttk.Button(buttons, text="Cancel", command=cancel, state="disabled")
@@ -433,7 +549,7 @@ def gui(game, dest):
 
 
 def main():
-    if os.name == "nt" and ({"--cli", "--help", "-h", "--_convert"} & set(sys.argv[1:])):
+    if os.name == "nt" and ({"--cli", "--help", "-h", "--_convert", "--check"} & set(sys.argv[1:])):
         from installer_win import connect_stdio
 
         connect_stdio(attach="--_convert" not in sys.argv[1:])
@@ -445,7 +561,11 @@ def main():
     parser.add_argument("--game", type=Path, help="UNDERTALE installation or assets folder")
     parser.add_argument("--dest", type=Path, default=default_dest(), help="DOS destination folder")
     parser.add_argument("--replace", action="store_true", help="CLI only: approve replacing listed game files")
+    parser.add_argument("--check", type=Path, metavar="FOLDER",
+                        help="check an installed DOS folder (or a copy of it) instead of installing")
     args = parser.parse_args()
+    if args.check is not None:
+        return check_cli(args.check)
     if args.cli:
         if args.game is None:
             parser.error("--cli requires --game")

@@ -1,11 +1,10 @@
-# Unofficial UNDERTALE DOS port - 6.25 (bring your own game data)
+# Unofficial UNDERTALE DOS port - 6.26 (bring your own game data)
 
 An unofficial MS-DOS runtime for UNDERTALE, made for 386/486-era PCs with VGA.
 **All rights to UNDERTALE belong to Toby Fox.** This repository contains no game
 data: you need your own copy of UNDERTALE (Steam/GOG). The installer converts
 your copy into the DOS data files (GAME.DAT, GFX.DAT, SFX.DAT, MUSIC.DAT,
-MUSIC11.DAT) and checks them against the verified hashes (6.25 uses the same data
-files as 6.24).
+MUSIC11.DAT) and checks them against the verified hashes (the same data files since 6.22).
 
 ## Install
 
@@ -18,9 +17,12 @@ Pick your UNDERTALE folder and a destination, press Install, and wait until all
 five files say IDENTICAL. Then run `PLAY.BAT` in DOSBox or copy the folder to a
 DOS PC. Existing saves in the destination are kept.
 
-Already have 6.24? Run the 6.25 installer on the same folder (it keeps saves and settings), or copy
+Already have 6.24 or 6.25? Run the new installer on the same folder (it keeps saves and settings), or copy
 UNDERTAL.EXE, UTNOFPU.EXE, SAVECONV.EXE and README.TXT from the package zip over yours: the data files are
 the same.
+
+To check a copy of the game (a CF card, floppies), use the installer's **Check a DOS folder...** button
+(or `--check FOLDER`); on the DOS PC, SETUP's **Check the game files**.
 
 Without the installers: `dos/make-data/make_dos_data.py` (Python 3.11+, NumPy,
 Pillow, zlib-ng, FFmpeg 7.x) - see `dos/HOW-TO-PLAY.TXT`.

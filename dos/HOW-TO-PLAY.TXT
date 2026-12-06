@@ -1,4 +1,4 @@
-UNDERTALE DOS 6.25 - bring your own game data
+UNDERTALE DOS 6.26 - bring your own game data
 =============================================
 
 Run the installer for your system
@@ -22,6 +22,11 @@ In DOSBox, run mount c "path to your installed DOS folder", then C:
 and PLAY.BAT. On a real DOS PC, copy the installed folder to that PC and
 run PLAY.BAT from the copied folder. See README.TXT for DOS requirements,
 controls and settings.
+
+To check a copy (a CF card, a floppy set, a network copy), choose "Check
+a DOS folder..." in the installer and pick the copied folder, or run the
+installer with --check "path to the folder". On the DOS PC itself, SETUP
+has "Check the game files" (slower: a few minutes on a 386).
 
 For a terminal install on Linux:
   ./UNDERTALE-DOS-Installer-Linux --cli --game "/path/to/Undertale" --dest "/path/to/DOS game"

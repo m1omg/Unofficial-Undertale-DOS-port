@@ -94,6 +94,7 @@ static int opt_geoint = -1;
 #endif
 static int lp_v, lp_drawn, lp_rem;      /* the clock's steps a second; pictures and time this second */
 static uint32_t lp_t0;
+static int opt_checkdata;   /* -checkdata: the five data files against the verified set (datacheck.c), then exit */
 static int opt_video = -1, opt_vsync = -1, opt_setup = 0, opt_sound = -1, opt_rate_set = 0, opt_lores_set = -1, opt_dither_set = -1;
 static const char *opt_profile = NULL;
 int g_text_still;                 /* -stilltext N (gfx.h) */
@@ -776,6 +777,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-vsync")) opt_vsync = 1;
         else if (!strcmp(argv[i], "-novsync")) opt_vsync = 0;
         else if (!strcmp(argv[i], "-setup")) opt_setup = 1;
+        else if (!strcmp(argv[i], "-checkdata")) opt_checkdata = 1;
         else if (!strcmp(argv[i], "-rate") && i + 1 < argc) { g_plat.rate = atoi(argv[++i]); opt_rate_set = 1; }
         else if (!strcmp(argv[i], "-vesa") || !strcmp(argv[i], "-svga")) opt_video = VIDEO_SVGA640;
         else if (!strcmp(argv[i], "-dither")) opt_dither_set = 1;
@@ -901,6 +903,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!g_save_dir[0]) strcpy(g_save_dir, g_data_dir);
+    if (opt_checkdata) { extern int datacheck_cli(const char *dir); return datacheck_cli(g_data_dir) ? 1 : 0; }
 #ifdef __DJGPP__
     {
         /* UNDERTAL.CFG (written by SETUP) supplies defaults; the command line wins */

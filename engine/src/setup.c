@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include "plat.h"
 #include "setup.h"
+#include "datacheck.h"
 
 void settings_default(Settings *s) {
     s->video = VIDEO_AUTO;
@@ -187,6 +188,86 @@ static void fill_line(int y, int attr) {
     cputs(b);
 }
 
+static void dump_screen(const char *var) {   /* test hook: save the text screen (char + attribute pairs) */
+    static char scr[80 * 25 * 2];
+    FILE *df;
+    if (!getenv(var)) return;
+    df = fopen(getenv(var), "wb");
+    gettext(1, 1, 80, 25, scr);
+    if (df) { fwrite(scr, 1, sizeof scr, df); fclose(df); }
+}
+
+/* test hook: UT_SETUP_KEYS gives the keys (a letter each: u d l r = arrows, e = Enter, x = Esc, else itself) */
+static int key(void) {
+    static const char *next;
+    if (!next) next = getenv("UT_SETUP_KEYS") ? getenv("UT_SETUP_KEYS") : "";
+    if (*next) {
+        static int pending;
+        int c;
+        if (pending) { c = pending; pending = 0; return c; }
+        c = *next++;
+        switch (c) {
+        case 'u': pending = 72; return 0;
+        case 'd': pending = 80; return 0;
+        case 'l': pending = 75; return 0;
+        case 'r': pending = 77; return 0;
+        case 'e': return 13;
+        case 'x': return 27;
+        default: return c;
+        }
+    }
+    return getch();
+}
+
+/* "Check the game files": the five data files against the verified set (datacheck.c) */
+static int check_progress(int file, uint32_t done, uint32_t total, void *ctx) {
+    int *last = ctx, pct = (int)((done / 1024) * 100 / (total / 1024 ? total / 1024 : 1));
+    if (pct != *last) {
+        char b[40];
+        *last = pct;
+        sprintf(b, "checking... %3d%%      ", pct);
+        put_at(20, 7 + 2 * file, A_BG, b);
+    }
+    if (kbhit()) {
+        int k = getch();
+        if (k == 0) getch();
+        else if (k == 27) return 1;
+    }
+    return 0;
+}
+
+static void check_files(char *status) {
+    extern char g_data_dir[256];
+    char b[100];
+    int k, bad = 0, stopped = 0;
+    textattr(A_BG);
+    clrscr();
+    fill_line(1, A_TITLE);
+    put_at(3, 1, A_TITLE, "UNDERTALE for DOS  -  Check the game files");
+    put_at(3, 3, A_BG, "The five data files are read and compared with the ones the installer made");
+    put_at(3, 4, A_BG, "(about 160 MB: a few minutes on a 386).  Esc stops the check.");
+    for (k = 0; k < DC_NFILES; k++) put_at(5, 7 + 2 * k, A_BG, g_dataref[k].name);
+    fill_line(25, A_SEL);
+    put_at(2, 25, A_SEL, "Esc: stop the check");
+    for (k = 0; k < DC_NFILES; k++) {
+        int last = -1, r = stopped ? DC_CANCEL : datacheck_file(g_data_dir, k, check_progress, &last);
+        if (r == DC_CANCEL) stopped = 1;
+        else if (r != DC_OK) bad++;
+        sprintf(b, "%-11s %-45s", datacheck_word(r), datacheck_why(r));
+        put_at(20, 7 + 2 * k, r == DC_OK ? A_BG : A_WARN, b);
+    }
+    if (stopped) sprintf(status, "The check was stopped.");
+    else if (!bad) sprintf(status, "All five game files are as installed.");
+    else sprintf(status, "%d of the five game files %s not as installed: copy %s again.", bad, bad == 1 ? "is" : "are",
+                 bad == 1 ? "it" : "them");
+    put_at(5, 19, stopped || bad ? A_WARN : A_BG, status);
+    if (bad) put_at(5, 20, A_BG, "Copy from the folder the installer made, or run the installer again there.");
+    fill_line(25, A_SEL);
+    put_at(2, 25, A_SEL, "Any key: back to the menu");
+    dump_screen("UT_SETUP_DUMPCHECK");
+    if (key() == 0) key();
+}
+
 /* returns 1 = play, 0 = back to DOS */
 int setup_menu(const char *cfgpath, Settings *s) {
     static const char *video_name[] = {"Automatic", "VGA 320x240 (mode X)", "SVGA 640x480 (VESA)", "SVGA 320x240 (VESA)",
@@ -203,7 +284,8 @@ int setup_menu(const char *cfgpath, Settings *s) {
     char buf[100], status[100] = "", rec_text[120];
     int fam, mhz, has640, has320, has200, sel = 0, i, done = -1;
     Settings orig = *s;
-    const int nitems = 15;
+    const int nitems = 16;
+    enum { I_REC = 11, I_CHECK, I_PLAY, I_SAVE, I_QUIT };
     static const char *snow_name[] = {"Exact", "Simple dots (faster)", "Plain cover (fastest)"};
     Settings rec;
     static const char *still_name[] = {"Shaking (as made)", "Still in battles", "Still everywhere"};
@@ -264,10 +346,11 @@ int setup_menu(const char *cfgpath, Settings *s) {
             case 8: label = "Typing"; value = typing_name[s->fasttext >= 0 && s->fasttext < 3 ? s->fasttext : 0]; break;
             case 9: label = "Scenery effects"; value = s->lite ? "Reduced (faster)" : "Full"; break;
             case 10: label = "Motion"; value = motion_name[s->motion ? 1 : 0]; break;
-            case 11: label = "Use the settings recommended for this PC"; break;
-            case 12: label = "Save and start the game"; break;
-            case 13: label = "Save and exit to DOS"; break;
-            case 14: label = "Exit without saving"; break;
+            case I_REC: label = "Use the settings recommended for this PC"; break;
+            case I_CHECK: label = "Check the game files"; break;
+            case I_PLAY: label = "Save and start the game"; break;
+            case I_SAVE: label = "Save and exit to DOS"; break;
+            case I_QUIT: label = "Exit without saving"; break;
             }
             if (value) sprintf(buf, "  %-15s < %-28s >  ", label, value);
             else sprintf(buf, "  %-49s  ", label);
@@ -326,26 +409,21 @@ int setup_menu(const char *cfgpath, Settings *s) {
                                  "Full scenery animations and fades as made (slower on a 386)."; break;
         case 10: help = s->motion ? "Every Nth frame shown: each step the same, fewer pictures. Same game." :
                                     "A frame is left out whenever the PC is behind: uneven steps if slow."; break;
-        case 11: help = rec_text; break;
-        case 12: help = "Writes UNDERTAL.CFG and runs the game."; break;
-        case 13: help = "Writes UNDERTAL.CFG. Command line options still override it."; break;
-        case 14: help = "Leaves UNDERTAL.CFG unchanged."; break;
+        case I_REC: help = rec_text; break;
+        case I_CHECK: help = "Reads the data files and compares them with the installed ones (minutes)."; break;
+        case I_PLAY: help = "Writes UNDERTAL.CFG and runs the game."; break;
+        case I_SAVE: help = "Writes UNDERTAL.CFG. Command line options still override it."; break;
+        case I_QUIT: help = "Leaves UNDERTAL.CFG unchanged."; break;
         }
-        put_at(5, 22, A_HELP, help);
+        put_at(5, 23, A_HELP, help);
         put_at(5, 24, A_WARN, status);
         fill_line(25, A_SEL);
         put_at(2, 25, A_SEL, "Up/Down: select   Left/Right/Enter: change   Esc: exit without saving");
-        if (getenv("UT_SETUP_DUMP")) {
-            /* test hook: save the text screen (char + attribute pairs) */
-            static char scr[80 * 25 * 2];
-            FILE *df = fopen(getenv("UT_SETUP_DUMP"), "wb");
-            gettext(1, 1, 80, 25, scr);
-            if (df) { fwrite(scr, 1, sizeof scr, df); fclose(df); }
-        }
-        k = getch();
+        dump_screen("UT_SETUP_DUMP");
+        k = key();
         if (k == 0) {   /* extended key (DJGPP getch uses INT 21h AH=07: prefix 0) */
             int dir = 0;
-            k = getch();
+            k = key();
             if (k == 72) sel = (sel + nitems - 1) % nitems;
             else if (k == 80) sel = (sel + 1) % nitems;
             else if (k == 75) dir = -1;
@@ -384,11 +462,13 @@ int setup_menu(const char *cfgpath, Settings *s) {
                 case 9: s->lite = !s->lite; break;
                 case 10: s->motion = !s->motion; break;
                 }
-            } else if (sel == 11) {
+            } else if (sel == I_REC) {
                 s->profile = rec.profile; s->snowlite = rec.snowlite; s->stilltext = rec.stilltext; s->fasttext = rec.fasttext;
                 s->floweyfast = rec.floweyfast; s->lite = rec.lite;
                 strcpy(status, "Recommended settings chosen - Save to keep them.");
-            } else if (sel == 14) {
+            } else if (sel == I_CHECK) {
+                check_files(status);
+            } else if (sel == I_QUIT) {
                 *s = orig;
                 done = 0;
             } else if (!settings_save(cfgpath, s)) {
@@ -397,7 +477,7 @@ int setup_menu(const char *cfgpath, Settings *s) {
                 char lp[300];
                 settings_last_path(lp, cfgpath);
                 remove(lp);                 /* (the game's last settings give way to these) */
-                done = sel == 12;
+                done = sel == I_PLAY;
             }
         }
     }
