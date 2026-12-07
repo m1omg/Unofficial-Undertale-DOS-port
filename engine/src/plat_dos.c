@@ -1230,14 +1230,19 @@ static inline uint32_t plane4(const uint8_t *q) {
 static void wait_flip_done(void);
 static int ring_nowait;          /* this present writes the page the last flip shows (a still picture) */
 extern int g_flite_col;           /* ffast.c enables it only in the Lite fight */
-static void ring_flush_from(const uint8_t *copy) {
+/* The spans and cell rows go to the card a band of screen rows at a time (RING_BAND ring pixels: 8 rows), each band's four
+ * planes one after the other.  A picture that stands still is written into the page on show (a battle, the Flowey
+ * fight, a dialogue box): written a plane at a time for the whole frame, the screen showed for up to a refresh what
+ * moved with one, two or three of its four planes new - 4-pixel vertical stripes over everything that moved (the
+ * user, PCem ET4000, 6.27).  A band's planes follow each other within a fraction of a millisecond, so at most the
+ * rows the beam passes meanwhile tear, as in mode 13h.  (The same bytes at the same addresses; 4 map-mask writes a
+ * band.) */
+#define RING_BAND (8u * 320u)
+static void ring_write_spans(const uint8_t *copy, int k0, int k1, int lite) {
     int p, k;
-    int lite = g_flite_col;
-    if (flip_pending && !ring_nowait) wait_flip_done();   /* (two pages: the page written may be shown until the last flip latched) */
-    _farsetsel(_dos_ds);
     for (p = 0; p < 4; p++) {
         outportw(0x3C4, ((1 << p) << 8) | 0x02);
-        for (k = 0; k < ring_ns; k++) {
+        for (k = k0; k < k1; k++) {
             uint32_t a = ring_sa[k], b = a + ring_sn[k], first = a + ((uint32_t)(p - (int)a) & 3), n, j;
             unsigned long va;
             const uint8_t *q;
@@ -1267,11 +1272,37 @@ static void ring_flush_from(const uint8_t *copy) {
             }
             g_st_vbytes += (unsigned long)n;
         }
-        for (k = 0; k < ring_ncr; k++) {
+    }
+}
+static void ring_write_cells(const uint8_t *copy, int c0, int c1) {
+    int p, k;
+    for (p = 0; p < 4; p++) {
+        outportw(0x3C4, ((1 << p) << 8) | 0x02);
+        for (k = c0; k < c1; k++) {
             /* (the plane's two pixels of the cell row: e + q and e + q + 4, at consecutive addresses) */
             uint32_t e = ring_cr[k] + ((uint32_t)(p - (int)ring_cr[k]) & 3);
             _farnspokew(0xA0000 + (e >> 2), (uint16_t)(copy[e] | (copy[e + 4] << 8)));
         }
+    }
+}
+int g_ring_band = 1;             /* -noringband (test): each plane for the whole list, as before 6.29 */
+static void ring_flush_from(const uint8_t *copy) {
+    int lite = g_flite_col, k0, k1;
+    if (flip_pending && !ring_nowait) wait_flip_done();   /* (two pages: the page written may be shown until the last flip latched) */
+    _farsetsel(_dos_ds);
+    /* spans and cell rows each in bands: a band ends where the list goes past RING_BAND pixels from its first entry
+     * (or back: the ring wrapped, or another page) */
+    for (k0 = 0; k0 < ring_ns; k0 = k1) {
+        uint32_t a0 = ring_sa[k0];
+        for (k1 = k0 + 1; k1 < ring_ns && g_ring_band && ring_sa[k1] >= a0 && ring_sa[k1] - a0 < RING_BAND; k1++) ;
+        if (!g_ring_band) k1 = ring_ns;
+        ring_write_spans(copy, k0, k1, lite);
+    }
+    for (k0 = 0; k0 < ring_ncr; k0 = k1) {
+        uint32_t a0 = ring_cr[k0];
+        for (k1 = k0 + 1; k1 < ring_ncr && g_ring_band && ring_cr[k1] >= a0 && ring_cr[k1] - a0 < RING_BAND; k1++) ;
+        if (!g_ring_band) k1 = ring_ncr;
+        ring_write_cells(copy, k0, k1);
     }
     g_st_vbytes += (unsigned long)ring_ncr * 8;
     g_st_vspans += (unsigned long)ring_ns;

@@ -768,6 +768,7 @@ int main(int argc, char **argv) {
 #ifdef __DJGPP__
         else if (!strcmp(argv[i], "-noscroll")) { extern int g_ring_opt; g_ring_opt = 0; }   /* mode Y: copy rows, no ring */
         else if (!strcmp(argv[i], "-ring1")) { extern int g_ring_pages; g_ring_pages = 1; }   /* mode Y ring: one page (as before) */
+        else if (!strcmp(argv[i], "-noringband")) { extern int g_ring_band; g_ring_band = 0; }   /* (test) mode Y ring: planes for the whole frame */
         else if (!strcmp(argv[i], "-ringflip")) { extern int g_ring_still; g_ring_still = 0; }   /* (test) mode Y: a still picture flips too */
         else if (!strcmp(argv[i], "-ringcheck")) { extern int g_ring_check; g_ring_check = 1; }  /* (test) mode Y: ring = frame = card */
 #endif

@@ -649,6 +649,21 @@ What differs:
         picture changes anyway, and draws directly: about 9 % less work in
         Toriel's heaviest attack.  The same pictures and the same game.
       - Lite draws the same pictures as before.
+  * Version 6.29 (2026-12-07):
+      - VGA 320x200 paged (mode Y) without vsync: no more vertical
+        stripes, 4 pixels apart, over things that move (the user, PCem
+        with an ET4000).  The program wrote the whole picture's first
+        plane, then the second, the third and the fourth, while the card
+        was showing that page: for a moment moving things had some of
+        their four pixel columns new and some old.  It now writes a band
+        of 8 rows at a time with all four planes, so at most a few rows
+        tear for a moment, as in mode 13h.  The same picture once
+        written, at the same speed.  (-noringband gives the old order.)
+      - What paged mode gains: without vsync it moves the picture with the
+        card's start address when a room scrolls, so it sends far fewer
+        bytes there than mode 13h; in battles and the last Flowey fight,
+        where the picture stands still, it sends about as much as 13h.
+        With vsync it gives a tear-free picture.
 
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).

@@ -69,6 +69,14 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.29 in short
+Mode Y's scrolling ring (VGA 320x200 paged, no vsync) wrote its span and cell lists a plane at a time for the whole
+frame; a still picture goes into the page on show, so on the user's PCem ET4000 moving things showed 4-pixel
+vertical stripes (some planes new, some old) for up to a refresh. plat_dos.c ring_flush_from now writes bands of
+8 rows (RING_BAND), all four planes each (-noringband: the old order). DOSBox: the card's memory the same as 13h
+(Snowdin walk, 5 frames) and as the drawn frame (Flowey 386 level, 3 frames, UNDERTAL.EXE and UTNOFPU.EXE). Not
+seen on PCem yet (the user has no 386 setup at the moment).
+
 ## 6.28 in short
 Plain takes the 386 level's attack cuts (ffast.c F386_* from `g_flowey_fast >= 3`): Plain is faster than Lite
 everywhere (heavy attacks 34-70 % of Lite's work, knife 97.6 %, soul segments 83.5-99.96 %); the 386 level is Plain
@@ -149,7 +157,5 @@ allocated at first use).
    battle with a bubble. Session A has a private bytecode disassembler (scratch: UT_DISASM=name in a copy of the
    engine with dis.c; fullbin cleanroom/acheck/dis.c) to write such specs.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.
-7. Paged mode (VGA 320x200 paged = mode Y) without vsync: vertical bands while things move (user, 2026-12-06).
-   DOSBox: the card's memory matches mode 13h at five frames of the Snowdin walk, vsync on and off (so a
-   timing effect: the scrolling ring writes a moved picture's new edge into the window still shown until the
-   next retrace). Without vsync it saves bytes only in scrolling rooms.
+7. (Done 6.29: paged mode's stripes. They were the plane-at-a-time writes into the shown page, not a scroll
+   timing effect; fixed by writing bands of rows. To confirm on the user's PCem ET4000.)
