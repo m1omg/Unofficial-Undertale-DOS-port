@@ -504,7 +504,10 @@ static size_t span_bytes(const Gfx *g) {
 
 /* half-size copies of static images (see blit_half): halves[gid][parity y * 2 + parity x], the
  * four-entry blocks allocated only for images that are drawn at half size */
-typedef struct { uint8_t *pix; uint32_t *srow; uint16_t *runs; int w, h; size_t bytes; } Half;
+/* nm: for a narrow copy with holes (16 columns or fewer: blit_half tests each pixel), a byte a pixel: 0xFF where the
+ * copy's pixel is 0, else 0 - four pixels at a time are then (d & nm) | s, the bytes the test writes */
+typedef struct { uint8_t *pix, *nm; uint32_t *srow; uint16_t *runs; int w, h; size_t bytes; } Half;
+typedef uint32_t __attribute__((may_alias, aligned(1))) u32u;
 static Half **halves;
 static size_t half_mem;            /* the bytes of all half-size copies (also counted in gfx_mem) */
 static void half_free(int gid) {
@@ -516,6 +519,7 @@ static void half_free(int gid) {
         gfx_mem -= hv->bytes;
         half_mem -= hv->bytes;
         free(hv->pix);
+        free(hv->nm);
         free(hv->srow);
         free(hv->runs);
         memset(hv, 0, sizeof *hv);
@@ -1029,6 +1033,11 @@ static Half *half_get(int gid, int px, int py) {
         hv->bytes = sz + build_spans(&tmp);
         hv->srow = tmp.srow;
         hv->runs = tmp.runs;
+        if (hv->srow && w2 <= 16 && (hv->nm = (uint8_t *)malloc(sz)) != NULL) {
+            size_t q;
+            for (q = 0; q < sz; q++) hv->nm[q] = hv->pix[q] ? 0 : 0xFF;
+            hv->bytes += sz;
+        }
         gfx_mem += hv->bytes;
         half_mem += hv->bytes;
         g_st_halfbuilds++;
@@ -1046,10 +1055,18 @@ static void __attribute__((noinline)) blit_half(const Half *hv, int i0, int j0, 
         uint8_t *drow = dst - i0;
         uint32_t kk, k1;
         if (hv->srow && n <= 16) {
-            /* narrow: testing each pixel beats searching the runs */
+            /* narrow: testing each pixel beats searching the runs (with the mask: four pixels a step, the same bytes) */
             const uint8_t *s = src + i0;
-            int q;
-            if (mode == MODE_DIRECT) { for (q = 0; q < n; q++) if (s[q]) dst[q] = s[q]; }
+            int q = 0;
+            if (mode == MODE_DIRECT && hv->nm) {
+                const uint8_t *m = hv->nm + (size_t)j * hv->w + i0;
+                for (; q + 4 <= n; q += 4) {
+                    u32u *d4 = (u32u *)(dst + q);
+                    *d4 = (*d4 & *(const u32u *)(m + q)) | *(const u32u *)(s + q);
+                }
+                for (; q < n; q++) if (s[q]) dst[q] = s[q];
+            }
+            else if (mode == MODE_DIRECT) { for (q = 0; q < n; q++) if (s[q]) dst[q] = s[q]; }
             else if (mode == MODE_LUT) { for (q = 0; q < n; q++) if (s[q]) dst[q] = lut[s[q]]; }
             else { for (q = 0; q < n; q++) if (s[q]) dst[q] = fixed; }
             continue;
@@ -1443,6 +1460,7 @@ extern Instance *g_draw_inst;     /* draw.c: the instance whose Draw event (or d
 static RotXf rotxf[NROTXF];
 unsigned long g_st_rotxf_miss;    /* (statistics) transforms computed */
 int g_no_rotdda;                  /* test switch -norotdda: every rotated blit by the double code */
+int g_no_rotjump;                 /* test switch -norotjump: big turned sprites walked pixel by pixel (no rot_walk24j) */
 unsigned long g_st_rotslow;       /* pixels the walk left to the doubles */
 /* v * 2^n rounded to nearest, for |v| < 2^(62 - n); 0 for larger values, inf and nan */
 static int dfixn(double v, int n, int64_t *out) {
@@ -1660,7 +1678,7 @@ static void __attribute__((destructor)) rot_check_report(void) {
  * at a pixel near a whole number (mask) - the caller's double code - or at de.  A function of its own with its constants
  * in one block: inside blit_rot_dda the 386's few registers held none of them (~30 instructions a pixel; Asgore's spear,
  * ~11000 pixels a frame) */
-typedef struct { int32_t su, sv; uint32_t mask; unsigned F; const uint8_t *map; } RotWalk;
+typedef struct { int32_t su, sv; uint32_t mask; unsigned F; const uint8_t *map; const uint8_t *jt; } RotWalk;
 static const uint8_t *rw_rowp[2048];          /* src + iv * w for the rows the walk can reach (a fixed address: no register) */
 static __attribute__((noinline)) uint8_t *rot_walk24(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalk *k) {
     uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv;
@@ -1675,6 +1693,99 @@ static __attribute__((noinline)) uint8_t *rot_walk24(uint8_t *dp, uint8_t *de, i
     *pu = (int32_t)uu;
     *pv = (int32_t)vv;
     return dp;
+}
+/* A big turned sprite with much empty space (Asgore's spear, 230 x 47 at -25 degrees: ~12000 pixels walked a frame, three
+ * in four of them transparent): rot_walk24 that jumps over pixels that certainly draw nothing.  rw_crow holds the image's
+ * pixels with their distance field: pixel | d << 8, d = min(63, max(|du|, |dv|) to the nearest pixel that is not 0).  A
+ * pixel j steps on reads (the walk's floor, or the double code's next to a whole number: that or the one before) within
+ * ceil(j S) + 1 of this one's, S the larger step per pixel; so where the distance is d >= 3, the next jt[d] pixels
+ * (j - 1 <= (d - 3) / S) read only zeros - they draw nothing, whatever their test near a whole number would say - and
+ * are passed (tsu, tsv: j steps).  Every other pixel as rot_walk24 does it.  (At the row's end the walk's values are not
+ * used again: a jump past it ends the row.) */
+#define RJ_MAX 31
+static const uint16_t *rw_crow[2048];         /* the rows of the image's pixels with their distances (rot_walk24j) */
+static uint8_t rj_jt[64], rj_map[256];        /* this blit's jumps by distance, its colour map (fixed addresses) */
+static uint32_t rj_tsu[RJ_MAX + 1], rj_tsv[RJ_MAX + 1];     /* j steps; [1]: one */
+static __attribute__((noinline)) uint8_t *rot_walk24j(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalk *k) {
+    uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv;
+    const uint32_t mask = k->mask;
+    const unsigned F = k->F;
+    while (dp < de) {
+        unsigned w;
+        if (!(uu & mask) || !(vv & mask)) break;
+        w = rw_crow[vv >> F][uu >> F];
+        if (w >= 3u << 8) {
+            const unsigned j = rj_jt[w >> 8];
+            if (j >= (unsigned)(de - dp)) { dp = de; break; }
+            dp += j;
+            uu += rj_tsu[j];
+            vv += rj_tsv[j];
+            continue;
+        }
+        if (w & 0xFF) *dp = rj_map[w];          /* (a pixel that is not 0 is at distance 0: w is the pixel) */
+        dp++;
+        uu += rj_tsu[1];
+        vv += rj_tsv[1];
+    }
+    *pu = (int32_t)uu;
+    *pv = (int32_t)vv;
+    return dp;
+}
+/* the fields of the last few static images walked so (gid, its pixels' address: a reloaded image is made anew): w x h
+ * entries, pixel | min(63, the chessboard distance to the nearest pixel that is not 0) << 8 - two passes */
+#define RDF_N 4
+static struct { int gid; const uint8_t *pix; int w, h; uint16_t *d; unsigned use; } rdf[RDF_N];
+static unsigned rdf_clock;
+static const uint16_t *rot_dist_field(int gid, const uint8_t *pix, int w, int h) {
+    int i, x, y, best = 0;
+    uint8_t *d;
+    uint16_t *c;
+    for (i = 0; i < RDF_N; i++)
+        if (rdf[i].d && rdf[i].gid == gid && rdf[i].pix == pix && rdf[i].w == w && rdf[i].h == h) {
+            rdf[i].use = ++rdf_clock;
+            return rdf[i].d;
+        }
+    for (i = 1; i < RDF_N; i++) if (rdf[i].use < rdf[best].use) best = i;
+    free(rdf[best].d);
+    rdf[best].d = NULL;
+    rdf[best].gid = -1;
+    d = (uint8_t *)malloc((size_t)w * h);
+    c = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)w * h);
+    if (!d || !c) { free(d); free(c); return NULL; }
+    for (i = 0; i < w * h; i++) d[i] = pix[i] ? 0 : 63;
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++) {
+            uint8_t *q = d + y * w + x;
+            int m = *q;
+            if (!m) continue;
+            if (x > 0 && q[-1] + 1 < m) m = q[-1] + 1;
+            if (y > 0) {
+                const uint8_t *u = q - w;
+                if (u[0] + 1 < m) m = u[0] + 1;
+                if (x > 0 && u[-1] + 1 < m) m = u[-1] + 1;
+                if (x + 1 < w && u[1] + 1 < m) m = u[1] + 1;
+            }
+            *q = (uint8_t)m;
+        }
+    for (y = h - 1; y >= 0; y--)
+        for (x = w - 1; x >= 0; x--) {
+            uint8_t *q = d + y * w + x;
+            int m = *q;
+            if (!m) continue;
+            if (x + 1 < w && q[1] + 1 < m) m = q[1] + 1;
+            if (y + 1 < h) {
+                const uint8_t *u = q + w;
+                if (u[0] + 1 < m) m = u[0] + 1;
+                if (x > 0 && u[-1] + 1 < m) m = u[-1] + 1;
+                if (x + 1 < w && u[1] + 1 < m) m = u[1] + 1;
+            }
+            *q = (uint8_t)m;
+        }
+    for (i = 0; i < w * h; i++) c[i] = (uint16_t)(pix[i] | d[i] << 8);
+    free(d);
+    rdf[best].d = c;
+    rdf[best].gid = gid; rdf[best].pix = pix; rdf[best].w = w; rdf[best].h = h; rdf[best].use = ++rdf_clock;
+    return c;
 }
 /* 1 if the rotated blit was done here (or draws nothing), 0 to leave it to the double code.  (Not inlined:
  * inside blit_image_q it changed the compiler's choices for the unrotated paths.) */
@@ -1910,7 +2021,31 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
             V1 = nv < cap ? (int32_t)(nv << F) + 2 * (int32_t)m24 : (int32_t)(cap << F);
             for (k = 0, c = 0; k < (int)(nv < cap ? nv : cap); k++, c += w) rowo[k] = c;
             if (opq) for (k = 0; k < (int)(nv < cap ? nv : cap); k++) rw_rowp[k] = src + rowo[k];
-            W.su = su; W.sv = sv; W.mask = mask24; W.F = (unsigned)F; W.map = map;
+            W.su = su; W.sv = sv; W.mask = mask24; W.F = (unsigned)F; W.map = map; W.jt = NULL;
+#ifndef ROT_CHECK
+            if (opq && g_blit_gid >= 0 && g_blit_gid < gfx_static && n * nrow >= 4096 && !g_no_rotjump) {
+                /* (rot_walk24j: the image's distance field, the jumps' table for these steps) */
+                const uint16_t *df = rot_dist_field(g_blit_gid, pix, w, h);
+                if (df) {
+                    uint8_t *const jt = rj_jt;
+                    const uint32_t au = su < 0 ? (uint32_t)-(int64_t)su : (uint32_t)su, av = sv < 0 ? (uint32_t)-(int64_t)sv : (uint32_t)sv;
+                    const uint64_t smax = au > av ? au : av;
+                    uint64_t lim = 0;
+                    const uint16_t *dsrc = df + (iv0 - ty) * w + (iu0 - tx);
+                    unsigned j = 1;
+                    int dd;
+                    for (dd = 0; dd < 3; dd++) jt[dd] = 0;
+                    for (dd = 3; dd < 64; dd++, lim += (uint64_t)1 << F) {
+                        while (j < RJ_MAX && (uint64_t)j * smax <= lim) j++;      /* j - 1 <= (dd - 3) / S */
+                        jt[dd] = (uint8_t)j;
+                    }
+                    for (j = 0; j <= RJ_MAX; j++) { rj_tsu[j] = (uint32_t)su * j; rj_tsv[j] = (uint32_t)sv * j; }
+                    for (k = 0; k < (int)(nv < cap ? nv : cap); k++) rw_crow[k] = dsrc + rowo[k];
+                    memcpy(rj_map, map, sizeof rj_map);
+                    W.jt = jt;
+                }
+            }
+#endif
             ur = (int32_t)(ru >> (32 - F)) + (int32_t)m24;
             vr = (int32_t)(rv >> (32 - F)) + (int32_t)m24;
             ua = ue = ur;
@@ -1985,7 +2120,7 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
                         unsigned iu, iv;
                         int a_, b_;
                         uint8_t p;
-                        dp = rot_walk24(dp, de, &uu, &vv, &W);
+                        dp = W.jt ? rot_walk24j(dp, de, &uu, &vv, &W) : rot_walk24(dp, de, &uu, &vv, &W);
                         if (dp >= de) break;
                         g_st_rotslow++;
                         if (!have_c) { cxo = x * g_xs + g_xo; cyo = y * g_ys + g_yo; have_c = 1; }
@@ -3436,6 +3571,24 @@ static int quick_spr(int spr, const double *sub, const double *x, const double *
         /* draw_solid: the box's fill (fill_fb_box cuts it to dr.c's rectangle) */
         uint8_t ci = g->solid;
         if (col != 0xFFFFFF) ci = tint_lut(col)[ci];
+        if (!gc_on && !dr_dry && c0 >= 0 && r0 >= 0 && c1 <= T.w && r1 <= T.h && c1 - c0 <= 4 && r1 - r0 <= 4 &&
+            T.w > 4 && T.h > 4 && flowey_row_step() == 1) {
+            /* a few pixels inside the target, no clip (a monster's dust: ~1000 particles a frame, each a pixel or
+             * four): fill_fb_box's rows at once - the same pixels */
+            if (c0 < c1 && r0 < r1) {
+                uint8_t *d = T.pix + r0 * T.w + c0;
+                const int n = c1 - c0;
+                int r;
+                gfx_flush();
+                g_st_fill += (unsigned long)n * (r1 - r0);
+                for (r = r0; r < r1; r++, d += T.w) {
+                    d[0] = ci;
+                    if (n > 1) { d[1] = ci; if (n > 2) { d[2] = ci; if (n > 3) d[3] = ci; } }
+                }
+            }
+            g_st_quick[0]++;
+            return 1;
+        }
         PROF_PUSH(P_FILL);
         fill_fb_box(c0, c1, r0, r1, ci, 256);
         PROF_POP();
@@ -3462,7 +3615,18 @@ static int quick_spr(int spr, const double *sub, const double *x, const double *
         Half *hv;
         if (uf < u0 || uf + 2 * (n - 1) > u1 - 1 || vf < v0 || vf + 2 * (r1 - r0 - 1) > v1 - 1) return 0;
         if (g_w200_glyph == 2 && T.pix == g_screen.pix && T.h == 240 && soul_is(gid)) return 0;
-        if (!(hv = half_get(gid, (uf - g->tx) & 1, (vf - g->ty) & 1))) return 0;
+        {
+            /* (the last copy asked for again - Asgore's ~250 fire balls are one image: half_get's answer while that copy
+             * is there, without its tests) */
+            static Half *qh_hv;
+            static int qh_gid = -1, qh_par;
+            const int par = ((vf - g->ty) & 1) << 1 | ((uf - g->tx) & 1);
+            if (gid == qh_gid && par == qh_par && qh_hv->pix) hv = qh_hv;
+            else {
+                if (!(hv = half_get(gid, par & 1, par >> 1))) return 0;
+                qh_hv = hv; qh_gid = gid; qh_par = par;
+            }
+        }
         g_st_blits++;
         PROF_PUSH(P_BLIT);
         blit_half(hv, (uf - g->tx) >> 1, (vf - g->ty) >> 1, n, r1 - r0, T.pix + r0 * T.w + c0, T.w, lut ? MODE_LUT : MODE_DIRECT,
@@ -3693,8 +3857,8 @@ void gfx_flush(void) {
                 uint8_t *d = pf_pix + y * pf_w;
                 for (k = 0; k < 4; k++) if (brow[k] < thr) m |= 0xFFu << (8 * k);
                 v = ((pf_ci * 0x01010101u) & ~m) | ((pd_ci * 0x01010101u) & m);
-                for (x = 0; x + 4 <= pf_w; x += 4) memcpy(d + x, &v, 4);
-                for (; x < pf_w; x++) d[x] = (uint8_t)(v >> (8 * (x & 3)));
+                fill_pat32(d, v, pf_w >> 2);
+                for (x = pf_w & ~3; x < pf_w; x++) d[x] = (uint8_t)(v >> (8 * (x & 3)));
             }
             pd_rows = 0;
             PROF_POP();

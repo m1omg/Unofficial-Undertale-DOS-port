@@ -62,4 +62,15 @@ static inline void fill_run(uint8_t *d, uint8_t v, int n) {
     memset(d, v, (size_t)n);
 #endif
 }
+/* n4 words of the 4-byte pattern v from d on (a dithered row: its pattern repeats every 4 pixels) - one string store on
+ * a 386: ~5 clocks a word, where the loop of single word stores was ~13 */
+static inline void fill_pat32(uint8_t *d, uint32_t v, int n4) {
+#if defined(__DJGPP__) || (defined(__i386__) && !defined(__x86_64__))
+    int c = n4;
+    if (c > 0) __asm__ __volatile__("rep stosl" : "+D"(d), "+c"(c) : "a"(v) : "memory");
+#else
+    int k;
+    for (k = 0; k < n4; k++) memcpy(d + 4 * k, &v, 4);
+#endif
+}
 #endif

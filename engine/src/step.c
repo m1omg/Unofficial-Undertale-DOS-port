@@ -135,6 +135,35 @@ static inline __attribute__((always_inline)) void do_alarms(void) {
 void path_update(Instance *in);
 
 
+/* The gravity's step where its direction is straight up or down (a monster's dust: 90, ~960 particles; sin is exactly
+ * +-1, cos a tiny number): gy = gravity * +-1 is +-gravity, and hspeed + gravity * cos is hspeed itself where that
+ * product is below half a unit of hspeed's last place - told from the top 21 bits of the two factors, a bound above the
+ * product.  The same values as the two products and the sum (no FPU: three library calls less a particle); 0: not so. */
+static inline int grav_quick(Instance *in, double gc, double gs) {
+    const uint32_t ch = DBL_HI(&gc), gh = DBL_HI(&in->gravity), hh = DBL_HI(&in->hspeed);
+    const int ec = (int)((ch >> 20) & 0x7FF), eg = (int)((gh >> 20) & 0x7FF), eh = (int)((hh >> 20) & 0x7FF);
+    double gy;
+    int sh;
+    if ((DBL_HI(&gs) & 0x7FFFFFFFu) != 0x3FF00000u || DBL_LO(&gs)) return 0;           /* sin: +-1 */
+    if (!ec || ec == 0x7FF || !eg || eg == 0x7FF || !eh || eh == 0x7FF) return 0;    /* normal numbers only */
+    /* |gravity * cos| < (mg + 1)(mc + 1) 2^(eg + ec - 2 * 1023 - 40); half hspeed's last place is 2^(eh - 1023 - 53) */
+    sh = eh - eg - ec + 1023 - 13;
+    if (sh < 42) {
+        uint64_t m = (uint64_t)((gh & 0xFFFFFu) | 0x100000u) + 1, mc = (uint64_t)((ch & 0xFFFFFu) | 0x100000u) + 1;
+        if (sh < 0 || m * mc >= (uint64_t)1 << sh) return 0;
+    }
+    gy = in->gravity;
+    if ((int32_t)DBL_HI(&gs) < 0) ((DBits *)&gy)->w[1] ^= 0x80000000u;                  /* gravity * -1 */
+#ifdef UT_SELFCHECK
+    {
+        double wx = in->hspeed + in->gravity * gc, wy = in->gravity * gs;
+        SELFCHECK(dbl_same(&wx, &in->hspeed) && dbl_same(&wy, &gy), "gravity up/down");
+    }
+#endif
+    inst_set_hv(in, in->hspeed, in->vspeed - gy);
+    return 1;
+}
+
 /* park: the Lite / Plain Flowey fight leaves its parked eye shots where they are (natives.c, spec 070) */
 static inline __attribute__((always_inline)) void do_motion_(const int park) {
     Instance *in;
@@ -170,9 +199,11 @@ static inline __attribute__((always_inline)) void do_motion_(const int park) {
                 gd = in->gravity_direction;
                 gd_ok = 1;
             }
-            gx = in->gravity * gc;
-            gy = in->gravity * gs;
-            inst_set_hv(in, in->hspeed + gx, in->vspeed - gy);
+            if (!(UT_FIXED_PATHS && grav_quick(in, gc, gs))) {
+                gx = in->gravity * gc;
+                gy = in->gravity * gs;
+                inst_set_hv(in, in->hspeed + gx, in->vspeed - gy);
+            }
         }
         if (in->path_index >= 0) path_update(in);
         if (dbl_nonzero(&in->hspeed)) in->x += in->hspeed;
@@ -194,6 +225,7 @@ extern int g_geo_int;                                  /* gfx.c: the 387 is slow
 extern int g_ffast_on;
 int inst_far_apart(Instance *a, Instance *b);
 int inst_bbox_valid(const Instance *in);
+int inst_room_side_moved(Instance *in, int w, int h);  /* collide.c: inst_bbox_valid(in) ? 0 : inst_room_side(in, w, h) */
 int flite_hit(Instance *a, Instance *b);               /* collide.c: Lite's Flowey fight, anything against the heart */
 extern int g_flite_col, g_flite_cmp;
 int flite_cmp(Instance *a, Instance *b, int fh);
@@ -244,7 +276,7 @@ static inline __attribute__((always_inline)) void do_outside_(const int fight) {
             /* (the Flowey fight: always the reach test, its reach is cached per instance; battles: the
              * True Lab rule above) */
             side = fight && g_reach_rejects ? inst_room_side(in, R.w, R.h)
-                 : !rr || (rr == 2 && dzero(in->image_angle)) || inst_bbox_valid(in) ? 0 : inst_room_side(in, R.w, R.h);
+                 : !rr || (rr == 2 && dzero(in->image_angle)) ? 0 : inst_room_side_moved(in, R.w, R.h);
             if (side) {
                 SELFCHECK(!inst_bbox(in, &bb) || (side < 0) == (bb.r < 0 || bb.l > R.w || bb.b < 0 || bb.t > R.h), "room side");
                 if (side < 0) { event_perform_handler(in, in, h); g_noop_inv = -1; }
@@ -326,7 +358,11 @@ static inline __attribute__((always_inline)) void do_collisions_(const int fight
                     if (!inst_bbox_cached(b)) continue;
                     if (a->bi_ok && b->bi_ok) {
                         if (a->bi_l > b->bi_r || b->bi_l > a->bi_r || a->bi_t > b->bi_b || b->bi_t > a->bi_b) continue;
-                    } else if (a->bc_l > b->bc_r || b->bc_l > a->bc_r || a->bc_t > b->bc_b || b->bc_t > a->bc_b) continue;
+                    } else {
+                        inst_bc_dbl(a);
+                        inst_bc_dbl(b);
+                        if (a->bc_l > b->bc_r || b->bc_l > a->bc_r || a->bc_t > b->bc_b || b->bc_t > a->bc_b) continue;
+                    }
                     if (!collide_inst_inst(a, b)) continue;
                 hit:
                     if (a->solid || b->solid) {

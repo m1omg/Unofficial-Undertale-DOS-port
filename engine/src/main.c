@@ -294,6 +294,8 @@ static int opt_statedump;
 static int opt_stategame;     /* -stategame (test): the state without the decorating body layers of the Flowey fight */
 static int opt_statenodust;   /* -statenodust (test): the state without the dust particles (obj_whtpxlgrav), which
                                * Scenery: Reduced leaves out at creation (natives.c, spec 078) */
+static int opt_statenoember;  /* -statenoember (test): the state without Asgore's embers (obj_orangeparticle), which
+                               * Scenery: Reduced leaves out at creation (natives.c, spec 080) */
 static uint32_t st_mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
 static uint32_t st_val(const RValue *v, int depth) {
     uint32_t h = 2166136261u;
@@ -354,13 +356,15 @@ static void state_dump(int full) {
         decor = (uint8_t *)xcalloc((size_t)G.nobj, 1);
         for (k = 0; k < (int)(sizeof nm / sizeof nm[0]); k++) { int o = find_object(nm[k]); if (o >= 0) decor[o] = 1; }
     }
-    static int dust_obj = -2;
+    static int dust_obj = -2, ember_obj = -2;
     if (dust_obj == -2) dust_obj = opt_statenodust ? find_object("obj_whtpxlgrav") : -1;
-    for (in = g_inst_first; in; in = in->next) if (dust_obj < 0 || in->obj != dust_obj) n++;
+    if (ember_obj == -2) ember_obj = opt_statenoember ? find_object("obj_orangeparticle") : -1;
+    for (in = g_inst_first; in; in = in->next) if ((dust_obj < 0 || in->obj != dust_obj) && (ember_obj < 0 || in->obj != ember_obj)) n++;
     for (in = g_inst_first; in; in = in->next) {
         uint32_t hv = 0, hf = 2166136261u;
         if (decor && opt_stategame && decor[in->obj]) continue;
         if (dust_obj >= 0 && in->obj == dust_obj) continue;
+        if (ember_obj >= 0 && in->obj == ember_obj) continue;
         const double *fl[] = {&in->x, &in->y, &in->xprevious, &in->yprevious, &in->xstart, &in->ystart, &in->hspeed,
                               &in->vspeed, &in->friction, &in->gravity, &in->gravity_direction, &in->image_index,
                               &in->image_speed, &in->image_xscale, &in->image_yscale, &in->image_angle, &in->image_alpha,
@@ -801,6 +805,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-statedump") && i + 1 < argc) opt_statedump = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-stategame")) opt_stategame = 1;
         else if (!strcmp(argv[i], "-statenodust")) opt_statenodust = 1;
+        else if (!strcmp(argv[i], "-statenoember")) opt_statenoember = 1;
         else if (!strcmp(argv[i], "-pinvar") && i + 1 < argc) { if (npin_args < NPIN) pin_args[npin_args++] = argv[i + 1]; i++; }
         else if (!strcmp(argv[i], "-skipuntil") && i + 1 < argc) opt_skipuntil = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-statfrom") && i + 1 < argc) opt_statfrom = atoi(argv[++i]);
@@ -834,6 +839,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-nofastfill")) { extern int g_no_fastfill; g_no_fastfill = 1; }
         else if (!strcmp(argv[i], "-noamap")) { extern int g_no_amap; g_no_amap = 1; }
         else if (!strcmp(argv[i], "-norotdda")) { extern int g_no_rotdda; g_no_rotdda = 1; }
+        else if (!strcmp(argv[i], "-norotjump")) { extern int g_no_rotjump; g_no_rotjump = 1; }
         else if (!strcmp(argv[i], "-thintext")) { extern int g_thin_text; g_thin_text = 1; }
         else if (!strcmp(argv[i], "-nosharp")) { gfx_set_battle_text(BT_REDUCED); opt_nosharp = 1; }
         else if (!strcmp(argv[i], "-btext") && i + 1 < argc) {

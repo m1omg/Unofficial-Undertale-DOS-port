@@ -199,6 +199,9 @@ BI(collision_point) {
         Instance *in = l[i];
         if (notme && in == g_self) continue;
         if (!inst_bbox_cached(in)) continue;
+#ifdef UT_SELFCHECK
+        inst_bc_dbl(in);                /* (the checks below read the doubles) */
+#endif
         if (ints && in->bi_ok) {
             /* (for whole l, r: x < l is floor(x) < l, x >= r + 1 is floor(x) > r - the box is [l, r + 1), as in
              * collide_inst_point_p; Gemini 4 Neon's review of 6.14 caught ceil here, wrong for x between r and r + 1) */
@@ -211,7 +214,10 @@ BI(collision_point) {
                 if (collide_inst_point_hit(in, x, y, prec)) { ret_real(ret, in->id); break; }
                 continue;
             }
-        } else if (x < in->bc_l || x >= in->bc_r + 1 || y < in->bc_t || y >= in->bc_b + 1) continue;
+        } else {
+            inst_bc_dbl(in);
+            if (x < in->bc_l || x >= in->bc_r + 1 || y < in->bc_t || y >= in->bc_b + 1) continue;
+        }
         if (collide_inst_point_p(in, x, y, prec)) { ret_real(ret, in->id); break; }
     }
     if (l) inst_free_list(l);
@@ -237,6 +243,9 @@ BI(collision_rectangle) {
         Instance *in = l[i];
         if (notme && in == g_self) continue;
         if (!inst_bbox_cached(in)) continue;
+#ifdef UT_SELFCHECK
+        inst_bc_dbl(in);                /* (the checks below read the doubles) */
+#endif
         if (ints && in->bi_ok) {
             /* (for whole l, r: l > x2 is l > floor(x2), x1 >= r + 1 is floor(x1) > r - the box is [l, r + 1), as in
              * collide_inst_rect_p; ceil(x1) here, as in 6.14, was wrong for x1 between r and r + 1) */
@@ -249,7 +258,10 @@ BI(collision_rectangle) {
                 if (collide_inst_rect_hit(in, x1, y1, x2, y2, prec)) { ret_real(ret, in->id); break; }
                 continue;
             }
-        } else if (in->bc_l > x2 || x1 >= in->bc_r + 1 || in->bc_t > y2 || y1 >= in->bc_b + 1) continue;
+        } else {
+            inst_bc_dbl(in);
+            if (in->bc_l > x2 || x1 >= in->bc_r + 1 || in->bc_t > y2 || y1 >= in->bc_b + 1) continue;
+        }
         if (collide_inst_rect_p(in, x1, y1, x2, y2, prec)) { ret_real(ret, in->id); break; }
     }
     if (l) inst_free_list(l);

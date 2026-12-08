@@ -95,6 +95,7 @@ static uint8_t *dr_base;            /* the frame ops draw into (g_fb320; a scrat
 static int dr_rest;                 /* frames still drawn at once */
 static int dr_bad;                  /* frames in a row not worth it */
 static int dr_rests;                /* rests in a row (each one longer) */
+static int rep_last, rep_ops;       /* the last compared frame's ops drawn again, and its ops */
 static int fr_unmatched;            /* compare(): this frame's ops without a match */
 #define DR_REST 30
 /* a 320x200 frame with boxes (win200.c: the boxes moved to the screen's edge, the picture under them kept): its text is
@@ -1191,6 +1192,63 @@ static int rect_box_fast(DrOp *o, const DrHead *h, const DrState *s, const doubl
     o->flags |= DRF_BOX;
     return 1;
 }
+/* a whole number at least |*v| * r (r < 2^17), from the top 21 bits of v; -1: |v| is 2^10 or more, or not a number */
+static int scale_ceil(const double *v, int r) {
+    const uint32_t hi = DBL_HI(v) & 0x7FFFFFFFu;
+    const int e = (int)(hi >> 20) - 1023;
+    if (e >= 10) return -1;
+    if (e < -30) return 1;                          /* (zero, subnormal, tiny: below 1) */
+    return (int)(((uint64_t)(unsigned)r * (((hi & 0xFFFFFu) | 0x100000u) + 1)) >> (20 - e)) + 1;
+}
+/* rect_box of a turned sprite without floating point (its sine and cosine were most of a turned tear's box without a
+ * 387: Napstablook's ~25 a frame): the square about (x, y) that holds the circle through the sprite's farthest corner -
+ * r, its distance from the origin, rounded up, times the larger |scale| - holds the rectangle at any turn, so it holds
+ * rect_box's box (a few more cells may count as changed: the same pixels drawn).  View scales 1/2, 1 or 2, places
+ * below 2^20, scales below 2^10; 0: rect_box does it */
+static int turned_box_fast(DrOp *o, const DrHead *h, const DrState *s, const double *x, const double *y, int r,
+                           const double *xs, const double *ys, int m) {
+    int k3, n3, k4, n4, ix, iy, gx, gy, a0, a1, b0, b1, R, R2;
+    if (r < 0 || r > (1 << 16) || !dpow2_p(&s->xs, &k3, &n3) || !dpow2_p(&s->ys, &k4, &n4) || n3 || n4 || k3 < -1 || k3 > 1 ||
+        k4 < -1 || k4 > 1)
+        return 0;
+    if ((R = scale_ceil(xs, r)) < 0 || (R2 = scale_ceil(ys, r)) < 0) return 0;
+    if (R2 > R) R = R2;
+    if (R > (1 << 20) || !dfloor_p(x, &ix) || !dfloor_p(y, &iy) || !dfloor_p(&h->xo, &gx) || !dfloor_p(&h->yo, &gy)) return 0;
+    if (ix < -(1 << 20) || ix > (1 << 20) || iy < -(1 << 20) || iy > (1 << 20)) return 0;
+    /* the room's x in [ix - R, ix + 1 + R), y alike; in view pixels as rect_box_fast */
+    a0 = ix - R - 1; a1 = ix + R + 2;
+    b0 = iy - R - 1; b1 = iy + R + 2;
+#define LO(v, k) ((k) > 0 ? (v) * 2 : (k) < 0 ? ((v) >> 1) : (v))
+#define HI(v, k) ((k) > 0 ? (v) * 2 : (k) < 0 ? (((v) + 1) >> 1) : (v))
+    a0 = LO(a0, k3); a1 = HI(a1, k3);
+    b0 = LO(b0, k4); b1 = HI(b1, k4);
+#undef LO
+#undef HI
+    a0 += gx - m; a1 += gx + 1 + m; b0 += gy - m; b1 += gy + 1 + m;
+    o->x0 = a0; o->x1 = a1;
+    o->y0 = b0 + h->trow; o->y1 = b1 + h->trow;
+    o->flags |= DRF_BOX;
+    return 1;
+}
+/* a sprite's farthest corner from its origin, rounded up (turned_box_fast), kept by sprite */
+static int spr_corner_r(int spr) {
+    static int32_t *rr;
+    const Sprite *sp;
+    if (!rr) rr = (int32_t *)xcalloc((size_t)G.nspr + 1, sizeof(int32_t));
+    if (spr < 0 || spr >= G.nspr) return -1;
+    if (!rr[spr]) {
+        int64_t cx0, cx1, cy0, cy1, r2, r = 0;
+        sp = &G.spr[spr];
+        cx0 = -(int64_t)sp->ox; cx1 = (int64_t)sp->w - sp->ox; cy0 = -(int64_t)sp->oy; cy1 = (int64_t)sp->h - sp->oy;
+        if (cx0 * cx0 < cx1 * cx1) cx0 = cx1;
+        if (cy0 * cy0 < cy1 * cy1) cy0 = cy1;
+        r2 = cx0 * cx0 + cy0 * cy0;
+        if (r2 > ((int64_t)1 << 32)) r = 1 << 17;   /* (too big: rect_box) */
+        else while (r * r < r2) r++;
+        rr[spr] = (int32_t)r + 1;
+    }
+    return rr[spr] - 1;
+}
 /* a transformed rectangle (room units): corners (u - ox) * xs, (v - oy) * ys turned by rot about (x, y) */
 static void rect_box(DrOp *o, const DrHead *h, const DrState *s, double x, double y, double ox, double oy, double rl,
                      double rt, double rw, double rh, double xs, double ys, double rot, int m) {
@@ -1434,7 +1492,8 @@ static void op_box(const DrList *L, DrOp *o) {
     case DR_SPRX: {
         const ASprX *a = (const ASprX *)p;
         const Sprite *sp = &G.spr[a->spr];
-        if (dzero_p(&a->rot) && rect_box_fast(o, h, s, &a->x, &a->y, sp->ox, sp->oy, 0, 0, sp->w, sp->h, &a->xs, &a->ys, 2))
+        if (dzero_p(&a->rot) ? rect_box_fast(o, h, s, &a->x, &a->y, sp->ox, sp->oy, 0, 0, sp->w, sp->h, &a->xs, &a->ys, 2)
+                             : turned_box_fast(o, h, s, &a->x, &a->y, spr_corner_r(a->spr), &a->xs, &a->ys, 2 + 2))
             break;
         rect_box(o, h, s, a->x, a->y, sp->ox, sp->oy, 0, 0, sp->w, sp->h, a->xs, a->ys, a->rot, 2);
         break;
@@ -2915,9 +2974,14 @@ void dr_frame_end(void) {
                 /* most of the target: drawn whole (fewer set-ups) */
                 if (cells * 4 > tc * 3) cmp = 0;
                 /* not worth it here (see dr_rest): three such frames in a row */
+                /* (6.34: in a battle, also where the last frame drew three in four of its ops again: bullets all over a
+                 * small picture - Napstablook's tears, Toriel's fire - redraw most of it, cut to many rectangles; the
+                 * comparison and the cut set-ups cost a 386 more than drawing it at once: DOS harness, nap20t 18.1 ->
+                 * 14.7 ms of drawing with a 387, tor22 17.8 -> 16.2) */
                 if (g_dr_opt == 1 && !lay_ok && !(lay_stable >= 1 && lay_c1 - lay_c0 >= 8 && lay_made_room < 4) &&
                     ((!g_dr_relax && fr_unmatched > 32 && (gfx_room_battle() ? fr_unmatched * 2 > B->n : fr_unmatched * 3 > B->n * 2)) ||
-                     cells * 2 > tc)) {
+                     cells * 2 > tc ||
+                     (!g_dr_relax && gfx_room_battle() && fr_unmatched > 4 && rep_ops > 8 && rep_last * 4 > rep_ops * 3))) {
                     /* (a place that stays so rests longer each time: 1, 4, 16, 64 s) */
                     if (++dr_bad >= 3) { dr_rest = DR_REST << (2 * dr_rests); dr_bad = 0; if (dr_rests < 3) dr_rests++; }
                 } else { dr_bad = 0; dr_rests = 0; }
@@ -3060,6 +3124,8 @@ void dr_frame_end(void) {
     }
     st_cells += (unsigned long)cells;
     st_replayed += (unsigned long)replayed;
+    if (cmp) { rep_last = replayed; rep_ops = B->n; }
+    else rep_last = rep_ops = 0;
     if (g_dr_check && !fr_full) {
         /* the same ops drawn whole over the last frame, as drawing at once would have: the same target pixels? */
         static unsigned long bad;

@@ -230,6 +230,7 @@ static int dl_slot_index(int slot) {
 extern int g_null_render;
 extern uint8_t *g_flite_vis;
 extern uint8_t *g_lite_plain;               /* (below: -lite's per-object rules) */
+extern const uint32_t g_lite_ember_mask;
 extern int g_lite_dust;
 static void build_list(void) {
     Instance *in;
@@ -342,13 +343,13 @@ static void build_list(void) {
         static uint64_t *qd;
         static int qn = -1, qcap;
         int same = 1, sdep = 1, i;
-        /* (-lite: the dust's particles left out but one in 2^g_lite_dust, Asgore's embers but one in two - lite_plain_tab's
+        /* (-lite: the dust's particles left out but one in 2^g_lite_dust, Asgore's embers but one in four - lite_plain_tab's
          * bits 16 and 32: no Draw event, so the game is the same; never sorted nor dispatched) */
         const uint32_t dmask = g_lite_plain ? (1u << g_lite_dust) - 1 : 0;
         for (in = g_inst_first; in; in = in->next)
             if (!in->marked && in->active && dln < dlcap) {
                 if (g_lite_plain && (unsigned)in->obj < (unsigned)G.nobj && (g_lite_plain[in->obj] & 48) &&
-                    ((uint32_t)in->id & (g_lite_plain[in->obj] & 16 ? dmask : 1u)))
+                    ((uint32_t)in->id & (g_lite_plain[in->obj] & 16 ? dmask : g_lite_ember_mask)))
                     continue;
                 if (same) {
                     if (dln >= qn || ql[dln] != in || qr[dln] != in->serial) same = 0;
@@ -535,8 +536,10 @@ static const struct { const char *name; uint8_t frames, alpha; } lite_hold_tab[]
  *  16 a monster's dust: one particle in 2^g_lite_dust drawn (6.32: 2, one in four; -litedust N, 0 all), by instance
  *     id - ~960 a frame where a monster turns to dust, each a fill; the others are left out of the draw list
  *     (build_list); the particles move and exist as before (natives.c, spec 078: those of a run are not even made)
- *  32 Asgore's embers: one in two drawn, by instance id, the others left out of the draw list (as 16; ~90 a frame of
- *     scaled translucent sparks, ~260 us each on a 386 with a 387, ~600 without) */
+ *  32 Asgore's embers: one in four drawn (6.33: one in two), by instance id (g_lite_ember_mask), the others left out
+ *     of the draw list (as 16; ~90 a frame of scaled translucent sparks, ~170 us each to draw on a 386 with a 387, ~460
+ *     without; natives.c, spec 080: the others are not even made - their steps were ~290 us each without a 387) */
+const uint32_t g_lite_ember_mask = 3;
 static const struct { const char *name; uint8_t bits; } lite_plain_tab[] = {
     {"obj_bouncersteam", 1}, {"obj_steamplume2", 1}, {"obj_normalplink", 2}, {"obj_normaldrop", 4},
     {"obj_face_torieltalk", 8}, {"obj_face_floweytalk", 8}, {"obj_face_sans", 8}, {"obj_face_papyrus", 8},

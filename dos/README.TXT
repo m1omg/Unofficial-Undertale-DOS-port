@@ -740,6 +740,40 @@ What differs:
         draw are not made at all (the picture is 6.32's), and Asgore's
         orange embers are drawn one in two.  The game is the same.
 
+  * Version 6.34 (2026-12-08):
+      - Busy battles faster on a 386.  At about a 386DX-40's speed, a
+        frame (step, draw and show) with the 386 options:
+                                       with a 387     without a 387
+          Asgore's fire                127 ->  98 ms  204 -> 144 ms
+          a monster turning to dust     38 ->  34 ms   50 ->  44 ms
+          Toriel's fire                 32 ->  30 ms   41 ->  36 ms
+          Napstablook's tears           28 ->  24 ms   51 ->  41 ms
+          Napstablook's speech bubbles  24 ->  24 ms   38 ->  32 ms
+        and in the default game (no Slow PC options):
+          Asgore's fire                 81 ->  69 ms  161 -> 146 ms
+          a monster turning to dust     59 ->  57 ms   83 ->  74 ms
+        Asgore's orange embers are made by the program itself instead of
+        the game's own interpreted code.  Asgore's fire: the sines that
+        its fireballs share are now really worked out once (6.33's store
+        of them missed every time), the test whether a fireball is near
+        your SOUL uses whole numbers, the turned spear's pixel walk
+        jumps over the empty parts of the picture (about 5400 steps a
+        frame instead of 12000), and the screen's fade is written four
+        pixels at a time.  Falling dust and embers move without their
+        two multiplications; the box of a turned sprite (Napstablook's
+        tears) is found without sine and cosine; waving text (in
+        Napstablook's speech bubbles) turns and places its letters with
+        whole numbers; Toriel's flames keep their sines.  In busy
+        battles a frame is drawn whole when comparing it with the last
+        one would cost more than it saves.  The game and its pictures
+        are the same (checked against 6.33 in every battle and room,
+        frame by frame).
+      - Scenery effects: Reduced: Asgore's embers are made and drawn one
+        in four (6.33: drawn one in two).  Where a battle frame is drawn
+        whole, a fade over the whole screen steps instead of fading
+        smoothly (the end of Undyne's spears in Waterfall).  The game is
+        the same.
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 

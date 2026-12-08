@@ -434,9 +434,9 @@ typedef struct Instance {
     /* bbox cache (valid while the inputs below are unchanged) */
     double bc_x, bc_y, bc_xs, bc_ys, bc_ang;
     int bc_spr, bc_ok;
-    double bc_l, bc_t, bc_r, bc_b;
+    double bc_l, bc_t, bc_r, bc_b;   /* (made from bi_l.. when first read: inst_bc_dbl) */
     int bi_l, bi_t, bi_r, bi_b;      /* the same box as integers; valid when bi_ok */
-    int bi_ok;
+    int bi_ok, bc_lazy;              /* bc_lazy: bc_l.. not made yet (bi_ok holds) */
     /* collide.c reach_at: the far-apart tests' reach (from the mask and scales) and whole position (from
      * x and y), and what they were made from */
     uint64_t rq_x, rq_y, rq_xs, rq_ys;
@@ -780,6 +780,17 @@ static inline void dbl_copy(double *dst, const double *src) {
 /* The bounding box of an instance is cached with the values it was computed from; this is the
  * test that the cache (bc_l.., bi_l..) still holds: 1 = usable, 0 = no mask sprite. */
 int inst_bbox_update(Instance *in);          /* computes the cached box; 0 = no mask sprite */
+/* the box's doubles bc_l .. bc_b, made from the integers where the box was made as integers (a moving bullet's box is
+ * made every step, mostly only for its integers' overlap tests) */
+static inline void inst_bc_dbl(Instance *in) {
+    if (__builtin_expect(in->bc_lazy, 0)) {
+        in->bc_lazy = 0;
+        dbl_set_int(&in->bc_l, in->bi_l);
+        dbl_set_int(&in->bc_t, in->bi_t);
+        dbl_set_int(&in->bc_r, in->bi_r);
+        dbl_set_int(&in->bc_b, in->bi_b);
+    }
+}
 static inline int inst_bbox_cached(Instance *in) {
     int si = in->mask_index >= 0 ? in->mask_index : in->sprite_index;
     if (in->bc_ok && in->bc_spr == si && dbl_same(&in->bc_x, &in->x) && dbl_same(&in->bc_y, &in->y) &&

@@ -562,8 +562,24 @@ static void upd_from_hv_any(Instance *in) {
 }
 /* speed_, direction_ -> hspeed, vspeed (both pairs are up to date here) */
 extern int g_ffast_on;          /* ffast.c: this frame is the last Flowey fight's with the reduced picture */
+/* the cosine and sine of a whole number of degrees 0..359, as fd_sincos gives them for direction * M_PI / 180.0 (a pure
+ * function of the direction: kept once made) - things that turn by whole degrees and back (a waving text's writer: two
+ * turns a letter) find them here */
+static struct { double s, c; uint8_t ok; } deg_trig[360];
+static inline void dir_sincos(const double *dir, double *sn, double *cs) {
+    int d;
+    if (dbl_get_int(dir, &d) && (unsigned)d < 360u) {
+        if (!deg_trig[d].ok) {
+            fd_sincos(*dir * M_PI / 180.0, &deg_trig[d].s, &deg_trig[d].c);
+            deg_trig[d].ok = 1;
+        }
+        *sn = deg_trig[d].s;
+        *cs = deg_trig[d].c;
+        return;
+    }
+    fd_sincos(*dir * M_PI / 180.0, sn, cs);
+}
 static void upd_from_sd(Instance *in) {
-    double r;
     if (UT_FIXED_PATHS && !dbl_nonzero(&in->speed_) && (DBL_HI(&in->direction_) & 0x7FF00000u) < 0x7FD00000u) {
         /* speed 0 (in any direction that is a finite angle in radians too): both components are 0 */
         in->hspeed = 0;
@@ -577,8 +593,7 @@ static void upd_from_sd(Instance *in) {
          * its cos and sin are fdlibm's polynomials, thousands of clocks on a real 387, and the fight's
          * 73 accelerating eye shots set their speed every step (17 ms of a 386DX-40's step) */
         if (!in->trig_ok || !dbl_same(&in->trig_dir, &in->direction_)) {
-            r = in->direction_ * M_PI / 180.0;
-            fd_sincos(r, &in->trig_sin, &in->trig_cos);      /* (6.24: the library's cos and sin, one reduction) */
+            dir_sincos(&in->direction_, &in->trig_sin, &in->trig_cos);   /* (6.24: the library's cos and sin, one reduction) */
             dbl_copy(&in->trig_dir, &in->direction_);
             in->trig_ok = 1;
         }
@@ -595,12 +610,11 @@ static void upd_from_sd(Instance *in) {
 #undef TINY
         return;
     }
-    r = in->direction_ * M_PI / 180.0;
     {
         /* (6.24: cos and sin from one argument reduction, fdsincos.h - the library's bits; ~40 us a turn on a 386DX-40
          * with a 387: battle bullets that turn every step) */
         double cs, sn;
-        fd_sincos(r, &sn, &cs);
+        dir_sincos(&in->direction_, &sn, &cs);
         in->hspeed = in->speed_ * cs;
         in->vspeed = -in->speed_ * sn;
     }
@@ -647,8 +661,35 @@ void inst_set_speed(Instance *in, double v) { *inst_speed(in) = v; upd_from_sd(i
 void inst_set_direction(Instance *in, double v) {
     /* 0 <= v < 360 (360 is 40768000 00000000) is left as it is by the lines below */
     if (!(UT_FIXED_PATHS && DBL_HI(&v) < 0x40768000u)) {
-        v = fmod(v, 360.0);
-        if (v < 0) v += 360;
+        int64_t f;
+        int n;
+        if (UT_FIXED_PATHS && dbl_get_int(&v, &n) && n > -(1 << 30) && n < (1 << 30) && n) {
+            /* a whole number (a text's waving letters turn the writer by 10-30 degrees a letter, twice: fmod was ~a
+             * thousand instructions of soft float a time): the same remainder, 360 added below 0 - whole numbers */
+            int r = n % 360;
+            double res;
+            if (r < 0) r += 360;
+            res = r ? int_dbl(r) : (DBL_HI(&v) >> 31 ? -0.0 : 0.0);
+#ifdef UT_SELFCHECK
+            { double w = fmod(v, 360.0); if (w < 0) w += 360; SELFCHECK(dbl_same(&w, &res), "direction mod 360"); }
+#endif
+            v = res;
+        } else if (UT_FIXED_PATHS && dfix(v, &f) && f) {
+            /* a multiple of 2^-12 below 2^24: the same on v * 2^24 (fmod is exact; so is the sum, a multiple of 2^-24
+             * below 360) */
+            const int64_t m = (int64_t)360 << 24;
+            int64_t r = f % m;
+#ifdef UT_SELFCHECK
+            double w = fmod(v, 360.0);
+            if (w < 0) w += 360;
+#endif
+            if (r < 0) r += m;
+            v = r ? fx_to_d(r) : (DBL_HI(&v) >> 31 ? -0.0 : 0.0);
+            SELFCHECK(dbl_same(&w, &v), "direction mod 360 (fixed)");
+        } else {
+            v = fmod(v, 360.0);
+            if (v < 0) v += 360;
+        }
     }
     *inst_direction(in) = v;
     upd_from_sd(in);

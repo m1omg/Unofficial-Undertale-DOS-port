@@ -13,6 +13,7 @@ int inst_mask_sprite(Instance *in) {
 /* integer inclusive bbox like GameMaker */
 int inst_bbox(Instance *in, BBox *bb) {
     if (!inst_bbox_cached(in)) return 0;
+    inst_bc_dbl(in);
     bb->l = in->bc_l;
     bb->t = in->bc_t;
     bb->r = in->bc_r;
@@ -254,17 +255,15 @@ int inst_bbox_update(Instance *in) {
         bbox_fp(in, s, bb);
         SELFCHECK(bb->l == b4[0] && bb->t == b4[1] && bb->r == b4[2] && bb->b == b4[3], "bbox");
 #endif
-        dbl_set_int(&in->bc_l, b4[0]);
-        dbl_set_int(&in->bc_t, b4[1]);
-        dbl_set_int(&in->bc_r, b4[2]);
-        dbl_set_int(&in->bc_b, b4[3]);
         in->bi_l = b4[0];
         in->bi_t = b4[1];
         in->bi_r = b4[2];
         in->bi_b = b4[3];
         in->bi_ok = 1;
+        in->bc_lazy = 1;                /* (the doubles when read: inst_bc_dbl) */
         return 1;
     }
+    in->bc_lazy = 0;
     if (UT_FIXED_PATHS && !dzero(in->image_angle) && bbox_rot_fixed(in, s, b4)) {
 #ifdef UT_SELFCHECK
         bbox_fp(in, s, bb);
@@ -550,6 +549,22 @@ static int reach(Instance *in, int64_t *out) {
     rc[k].si = si + 1; rc[k].b1 = b1; rc[k].b2 = b2; rc[k].r = *out;
     return 1;
 }
+/* dfloor_i(*v): for 1 <= |v| < 2^20 - a place in a room - the whole part from the high word and the fraction's test
+ * by 32-bit operations (on a 386 dfloor_i's 64-bit shifts were most of the work: a moving instance's whole position is
+ * made again every step) */
+static inline int dfloor_w(const double *v, int *out) {
+    const uint32_t hi = DBL_HI(v), lo = DBL_LO(v);
+    const unsigned e = ((hi >> 20) & 0x7FFu) - 1023u;
+    if (e <= 19u) {
+        const uint32_t m = (hi & 0xFFFFFu) | 0x100000u;
+        const unsigned sh = 20u - e;                    /* 1 .. 20: the fraction's bits at the bottom of m */
+        const uint32_t ip = m >> sh;
+        const int frac = ((m << (32u - sh)) | lo) != 0;
+        *out = (int32_t)hi < 0 ? -(int)ip - frac : (int)ip;
+        return 1;
+    }
+    return dfloor_i(*v, out);
+}
 /* the whole position and the reach of an instance, kept with the instance: the reach while its
  * scales and mask are the same bits, the position while x and y are (the outside test and the
  * collision test of a step ask for the same ones); 0 when they cannot be made */
@@ -565,7 +580,7 @@ static int reach_at(Instance *in, int *x, int *y, int64_t *r) {
     by = dbits(in->y);
     if (!(in->rq_fok && in->rq_x == bx && in->rq_y == by)) {
         in->rq_x = bx; in->rq_y = by;
-        in->rq_fok = dfloor_i(in->x, &in->rq_fx) && dfloor_i(in->y, &in->rq_fy) ? 1 : -1;
+        in->rq_fok = dfloor_w(&in->x, &in->rq_fx) && dfloor_w(&in->y, &in->rq_fy) ? 1 : -1;
     }
     if (in->rq_fok < 0) return 0;
     *x = in->rq_fx;
@@ -585,11 +600,29 @@ int inst_room_side(Instance *in, int w, int h) {
     return 0;
 }
 /* the box is cached and still right (inst_bbox_cached would not recompute it) */
-int inst_bbox_valid(const Instance *in) {
+static inline int bbox_valid_(const Instance *in) {
     int si = in->mask_index >= 0 ? in->mask_index : in->sprite_index;
     return in->bc_ok && in->bc_spr == si && dbl_same(&in->bc_x, &in->x) && dbl_same(&in->bc_y, &in->y) &&
            dbl_same(&in->bc_xs, &in->image_xscale) && dbl_same(&in->bc_ys, &in->image_yscale) &&
            dbl_same(&in->bc_ang, &in->image_angle);
+}
+int inst_bbox_valid(const Instance *in) { return bbox_valid_(in); }
+/* the outside test's question for an instance (step.c): 0 if its box is cached and right, else inst_room_side - in one
+ * call, the box's 32-bit compares where the reach is below 2^28 (a monster's dust: ~1000 moving particles a step) */
+int inst_room_side_moved(Instance *in, int w, int h) {
+    int64_t r;
+    int x, y;
+    if (bbox_valid_(in) || !reach_at(in, &x, &y, &r)) return 0;
+    if (!((uint64_t)r >> 28)) {
+        /* (x, y in [-2^30, 2^30): no 32-bit overflow) */
+        const int32_t r2 = (int32_t)r + 2;
+        if (x - r2 >= 0 && x + r2 <= w && y - r2 >= 0 && y + r2 <= h) return 1;
+        if (x + r2 < 0 || x - r2 > w || y + r2 < 0 || y - r2 > h) return -1;
+        return 0;
+    }
+    if (x - r - 2 >= 0 && x + r + 2 <= w && y - r - 2 >= 0 && y + r + 2 <= h) return 1;
+    if (x + r + 2 < 0 || x - r - 2 > w || y + r + 2 < 0 || y - r - 2 > h) return -1;
+    return 0;
 }
 /* worth asking only when a box would have to be made (cached boxes compare cheaper), and only in
  * the room it was made for (ffast.c sets it): elsewhere the test of the cached boxes costs more
@@ -599,6 +632,11 @@ int inst_far_apart(Instance *a, Instance *b) {
     int64_t ra, rb, dx, dy;
     int xa, ya, xb, yb;
     if (!reach_at(a, &xa, &ya, &ra) || !reach_at(b, &xb, &yb, &rb)) return 0;
+    if (!((uint64_t)ra >> 28) && !((uint64_t)rb >> 28)) {
+        /* (the whole positions lie in [-2^30, 2^30): their differences fit 32 bits, and so do reaches below 2^28) */
+        const int32_t d = (int32_t)ra + (int32_t)rb + 2, ex = xa - xb, ey = ya - yb;
+        return (ex < 0 ? -ex : ex) > d || (ey < 0 ? -ey : ey) > d;
+    }
     dx = (int64_t)xa - xb;
     dy = (int64_t)ya - yb;
     if (dx < 0) dx = -dx;

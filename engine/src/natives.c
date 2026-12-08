@@ -46,19 +46,19 @@ static const char *const vnames[] = {
     "blk", "bmenuno", "boff", "booky", "booky2", "c", "canquit", "cc", "charname", "cntr", "coff", "con",
     "control_new_state", "control_pressed", "control_state", "counter", "d", "darkmode", "dcon", "dd", "debug",
     "debug_r", "desperate", "dn", "dodraw", "down", "dr", "drawbinfo", "drawhp", "drawrect", "facechange", "facechoice",
-    "faceemotion", "factor", "finishedreading", "flag", "flash", "fog_alpha", "fog_r", "frozen", "glove", "gloveang",
-    "growth", "growth2", "growth3", "h", "halt", "hh", "hp", "hpwrite", "ht_a", "ht_b", "ht_c", "htextscale", "i",
+    "faceemotion", "factor", "finishedreading", "flag", "flash", "fog_alpha", "fog_r", "frozen", "gg", "glove", "gloveang",
+    "goalsize", "growth", "growth2", "growth3", "h", "halt", "hh", "hp", "hpwrite", "ht_a", "ht_b", "ht_c", "htextscale", "i",
     "idealborder", "idle", "idle_time", "inita", "introcon", "ioff", "j", "j_ch", "jt", "l", "language", "lastx",
     "laugh", "laughtimer", "left", "line", "ll", "loadtimer", "lv", "magicfactor", "magicfactor2", "magicfactor3",
     "maxhp", "maximum", "maxnum", "md", "mega", "memorymode", "mnfight", "mode", "moveme", "moving", "msin", "msin2",
     "msin3", "my_hp", "my_inv", "mychar", "mycolor", "mydata", "myfight", "myfont", "myinteract", "myread", "myvapor",
     "myx", "myy", "num", "offs", "offs2", "offv", "offv2", "offx", "offx2", "offy", "offy2", "on", "onoff", "oo", "op",
     "originalstring", "osflavor", "ourang", "overnoiser", "paused", "pd", "plot", "quit", "radius", "relx", "rely",
-    "right", "rot", "rotbonus", "rotx", "roty", "s", "savetimer", "shake", "shakeboy", "shudder", "siner", "siner2",
+    "right", "rot", "rotbonus", "rotx", "roty", "rr", "s", "savetimer", "shake", "shakeboy", "shudder", "siner", "siner2",
     "sinerfactor", "size", "slower", "snowx", "snowy", "soul_rescue", "spacing", "spec", "spec_rtimer", "ss", "ssx",
     "ssx2", "ssx3", "ssy", "started", "starx", "stary", "stringpos", "stsp", "t", "text_data_ja", "textspeed", "time",
     "try_down", "try_left", "try_right", "try_up", "tt", "turntimer", "turnturn", "tvmode", "type", "typer", "up",
-    "vspacing", "vtext", "vtextscale", "w", "wd", "width", "word", "writingx", "writingxend", "writingy", "ww", "x1",
+    "vspacing", "vtext", "vtextscale", "vv", "w", "wd", "width", "word", "writingx", "writingxend", "writingy", "ww", "x1",
     "x2", "xbonus", "xox", "xr", "xx", "y1", "y2", "ybonus", "yoy", "ysin", "ysin2", "ysin3", "yy",
 };
 #define NVNAMES ((int)(sizeof vnames / sizeof vnames[0]))
@@ -294,6 +294,7 @@ static int native_snowfloor_draw(Instance *self) {
     if (n < 0 && one && (one == self || !inst_bbox_cached(one))) one = NULL;      /* (not tested, or it has no box: no hit) */
     if (one) {
         /* one player with a box: a dot more than its radius and a pixel away from the box misses it */
+        inst_bc_dbl(one);
         plx0 = one->bc_l - 4; plx1 = one->bc_r + 5; ply0 = one->bc_t - 4; ply1 = one->bc_b + 5;
     }
 
@@ -899,8 +900,21 @@ static int native_writer_draw(Instance *self) {
                 if (k43) oy = 0 + vs * d07; else oy = 0 + vs;
                 inst_set_direction(self, *inst_direction(self) - m);
             } else ox = oy = 0.0;
-            if (dbl_nonzero(&d)) { X = floor((lx + ox) * d + 0.5) / d; Y = floor((v[W_MYY]->r + oy) * d + 0.5) / d; }
-            else X = Y = 0;
+            {
+                /* whole pens and offsets at d = 1 or 2 (the still options: the motion read as 0): round(v * d) / d is v,
+                 * a 0 of either sign +0 - the same numbers without soft float */
+                int t1, t2, t3, t4;
+                if (dpow12 && dbl_get_int(&lx, &t1) && dbl_get_int(&ox, &t2) && dbl_get_int(&v[W_MYY]->r, &t3) &&
+                    dbl_get_int(&oy, &t4) && t1 > -(1 << 28) && t1 < (1 << 28) && t2 > -(1 << 28) && t2 < (1 << 28) &&
+                    t3 > -(1 << 28) && t3 < (1 << 28) && t4 > -(1 << 28) && t4 < (1 << 28)) {
+                    X = tx_dbl(t1 + t2);
+                    Y = tx_dbl(t3 + t4);
+                    SELFCHECK(dbl_same(&X, &(double){floor((lx + ox) * d + 0.5) / d}) &&
+                              dbl_same(&Y, &(double){floor((v[W_MYY]->r + oy) * d + 0.5) / d}), "waving letter pen");
+                }
+                else if (dbl_nonzero(&d)) { X = floor((lx + ox) * d + 0.5) / d; Y = floor((v[W_MYY]->r + oy) * d + 0.5) / d; }
+                else X = Y = 0;
+            }
         } else if (still) {
             /* drawn still: the two numbers are not looked at - the generator moves as the two calls move it; a pen of
              * whole numbers at d = 1 or 2 is on the display's grid already (round(v * d) / d is v) */
@@ -2759,18 +2773,42 @@ static int native_musicnote_step(Instance *self) {
     return 1;
 }
 
-/* ------------------------------------------------------------ spec 073: blt_minihelix, Step (Toriel's fire) */
+/* ------------------------------------------------------------ spec 073: blt_minihelix, Step (Toriel's fire)
+ * h is a whole number (each flame counts its steps): sin(h / 5) * 8 and (-sin(h / 5)) * 8 kept by h (a pure function
+ * of it: the same doubles), h + 1 as an integer - a division, a sine's look-up and two products less a flame
+ * (~90 a frame; without a 387 each was a library call) */
+static struct { int h, ok; double p8, n8; } mhm[128];
 static int native_minihelix_step(Instance *self) {
     static int k_h = -2, k_r = -2;
     static const double d5 = 5, d8 = 8;
     RValue *h, *r;
-    double sn;
+    double p8, n8;
+    int hi;
     if (k_h == -2) { k_h = key_of("h"); k_r = key_of("r"); }
     if (!real_var(self, k_h, &h) || !real_var(self, k_r, &r)) return 0;
-    sn = gm_trig(0, h->r / d5);
-    inst_set_hspeed(self, sn * d8);
-    if (num_is0(&r->r)) inst_set_hspeed(self, (-sn) * d8);    /* (not r != 0: a second write, as the VM's) */
-    h->r = h->r + 1;
+    if (dbl_get_int(&h->r, &hi) && hi > -(1 << 20) && hi < (1 << 20)) {
+        typeof(&mhm[0]) e = &mhm[hi & 127];
+        if (!e->ok || e->h != hi) {
+            const double sn = gm_trig(0, h->r / d5);
+            e->p8 = sn * d8;
+            e->n8 = (-sn) * d8;
+            e->h = hi;
+            e->ok = 1;
+        }
+        p8 = e->p8;
+        n8 = e->n8;
+        inst_set_hspeed(self, p8);
+        if (num_is0(&r->r)) inst_set_hspeed(self, n8);         /* (not r != 0: a second write, as the VM's) */
+        h->r = tx_dbl(hi + 1);
+        SELFCHECK(dbl_same(&p8, &(double){gm_trig(0, (double)hi / d5) * d8}), "minihelix memo");
+        return 1;
+    }
+    {
+        const double sn = gm_trig(0, h->r / d5);
+        inst_set_hspeed(self, sn * d8);
+        if (num_is0(&r->r)) inst_set_hspeed(self, (-sn) * d8);    /* (not r != 0: a second write, as the VM's) */
+        h->r = h->r + 1;
+    }
     return 1;
 }
 
@@ -2808,10 +2846,13 @@ static int native_crybullet2_step(Instance *self) {
  * The collision test as spec 033's: a heart whose box the helix's cannot reach is not found, and with every heart so the
  * builtin's answer is "none"; else the builtin itself with the bbox values as the builtin variables give them. */
 static struct { int init, ok, retry, heart, k[3], rh_h; double rh; BuiltinFn coll; } sh;
-/* sin(s / sv) * sf by the bits of s, sv and sf (a pure function of them): the helixes of a wave share s, and sv is +-4 -
- * ~250 helixes a frame ask for ~32 values (each a division, a sine and a product, soft float without a 387) */
+/* sin(s / sv) * sf by the bits of s, sv and sf (a pure function of them): the helixes of a wave share s and sf, and sv
+ * is +4 and -4 by turns - ~250 helixes a frame ask for a few values (each a division, a sine and a product, soft float
+ * without a 387).  The last two values first (consecutive helixes), then a table.  (Its index once dropped the sign of
+ * sv - bit 31 of the hash: +4 and -4 took the same entry by turns and it never hit.) */
 typedef struct { uint32_t k[6]; double t; int ok; } HxMemo;
-static HxMemo hxm[64];
+static HxMemo hxm[64], hxr[2];
+static int hxr_last;
 static int native_asghelix_step(Instance *self) {
     static const double d100 = 100;
     RValue **v, *sv_s, *sv_sv, *sv_sf;
@@ -2835,13 +2876,24 @@ static int native_asghelix_step(Instance *self) {
     {
         const uint32_t a0 = DBL_LO(&sv_s->r), a1 = DBL_HI(&sv_s->r), b0 = DBL_LO(&sv_sv->r), b1 = DBL_HI(&sv_sv->r);
         const uint32_t c0 = DBL_LO(&sv_sf->r), c1 = DBL_HI(&sv_sf->r);
-        unsigned hh = (a0 * 0x9E3779B1u) ^ (a1 * 0x85EBCA77u) ^ (b1 * 0xC2B2AE3Du) ^ b0 ^ (c1 * 0x27D4EB2Fu) ^ c0;
-        HxMemo *e = &hxm[(hh ^ (hh >> 15) ^ (hh >> 23)) & 63];
-        if (e->ok && e->k[0] == a0 && e->k[1] == a1 && e->k[2] == b0 && e->k[3] == b1 && e->k[4] == c0 && e->k[5] == c1) t = e->t;
+#define HX_IS(e) ((e)->ok && (e)->k[0] == a0 && (e)->k[1] == a1 && (e)->k[2] == b0 && (e)->k[3] == b1 && (e)->k[4] == c0 && \
+                  (e)->k[5] == c1)
+        if (HX_IS(&hxr[0])) { t = hxr[0].t; hxr_last = 0; }
+        else if (HX_IS(&hxr[1])) { t = hxr[1].t; hxr_last = 1; }
         else {
-            t = gm_trig(0, sv_s->r / sv_sv->r) * sv_sf->r;
-            e->k[0] = a0; e->k[1] = a1; e->k[2] = b0; e->k[3] = b1; e->k[4] = c0; e->k[5] = c1; e->t = t; e->ok = 1;
+            unsigned hh = (a0 * 0x9E3779B1u) ^ (a1 * 0x85EBCA77u) ^ (b1 * 0xC2B2AE3Du) ^ b0 ^ (c1 * 0x27D4EB2Fu) ^ c0;
+            HxMemo *e;
+            hh ^= hh >> 16;
+            e = &hxm[(hh ^ (hh >> 6) ^ (hh >> 12)) & 63];
+            if (HX_IS(e)) t = e->t;
+            else {
+                t = gm_trig(0, sv_s->r / sv_sv->r) * sv_sf->r;
+                e->k[0] = a0; e->k[1] = a1; e->k[2] = b0; e->k[3] = b1; e->k[4] = c0; e->k[5] = c1; e->t = t; e->ok = 1;
+            }
+            hxr_last ^= 1;                  /* (the one not used last makes room) */
+            hxr[hxr_last] = *e;
         }
+#undef HX_IS
     }
     self->x = self->x + t;
     if (sh.rh_h != R.h) { sh.rh_h = R.h; sh.rh = tx_dbl(R.h) + d100; }
@@ -2897,6 +2949,87 @@ static int native_orangeparticle_step(Instance *self) {
     fd_sincos(q, &sn, &cs);
     self->x = self->x + sn * v[OP_RR]->r;
     self->y = self->y + cs * v[OP_VV]->r;
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 080: Asgore's embers made - obj_orangeparticle's Create,
+ * obj_orangeparticlegen's Step (one ember a frame).  Scenery: Reduced (g_lite): an ember that Scenery: Reduced does not
+ * draw (draw.c lite_plain bit 32: an id that is not a multiple of 4 - spec 080's odd ids, and half of the even ones, a
+ * thinner Scenery: Reduced) is not made at all: its id and its Create's nine random draws are used up as if it were.  Only while
+ * nothing can tell: the ember's only events are this Create and spec 076's Step (both done here, their hashes checked),
+ * it has no parent, and no object has a collision event with it. */
+extern const uint32_t g_lite_ember_mask;    /* draw.c */
+enum { OC_SIZE, OC_GOALSIZE, OC_SINER, OC_RR, OC_VV, OC_GG, OC_N };
+static struct { int init, k[OC_N]; } ocr;
+static int native_orangeparticle_create(Instance *self) {
+    static const char *const nm[OC_N] = {"size", "goalsize", "siner", "rr", "vv", "gg"};
+    static const double d04 = 0.4, d08 = 0.8, d02 = 0.2, d14 = 1.4, d09 = 0.9, dm01 = -0.1, d01 = 0.1, d2 = 2, dm4 = -4,
+                        dm1 = -1, d360 = 360, d05 = 0.5, d025 = 0.25, d4 = 4, d8 = 8;
+    double v;
+    int i;
+    if (!ocr.init) { ocr.init = 1; for (i = 0; i < OC_N; i++) ocr.k[i] = key_of(nm[i]); }
+    for (i = 0; i < OC_N; i++) if (ocr.k[i] < 0) return 0;
+    /* (the variables made in this order, as the VM makes them; each written right after it is made: making one may
+     * move the others) */
+    v = d04 + gm_random(d08);
+    var_num(ivar_make(self, ocr.k[OC_SIZE]), v);
+    v = d02 + gm_random(d14);
+    var_num(ivar_make(self, ocr.k[OC_GOALSIZE]), v);
+    self->image_alpha = d09;
+    self->gravity = dm01 + gm_random(d01);
+    inst_set_hspeed(self, d2 + gm_random(dm4));
+    inst_set_vspeed(self, dm1);
+    v = gm_random(d360);
+    var_num(ivar_make(self, ocr.k[OC_SINER]), v);
+    v = gm_random(d05) - d025;
+    var_num(ivar_make(self, ocr.k[OC_RR]), v);
+    v = gm_random(d05) - d025;
+    var_num(ivar_make(self, ocr.k[OC_VV]), v);
+    v = d2 + gm_random(d4);
+    var_num(ivar_make(self, ocr.k[OC_GG]), v);
+    self->image_speed = d025;
+    self->image_index = gm_random(d8);
+    return 1;
+}
+static int event_code(const char *obj, int slot);
+static struct { int init, ok, lite_ok, obj; } ogen;
+static void orangegen_init(void) {
+    int ci, cs, o, i, e, okev;
+    ogen.init = 1;
+    ogen.obj = find_object("obj_orangeparticle");
+    if (ogen.obj != 486) return;                /* (the object the maker's byte code makes) */
+    ogen.ok = 1;
+    ci = event_code("obj_orangeparticle", EV_CREATE);
+    cs = event_code("obj_orangeparticle", EV_STEP);
+    if (ci < 0 || cs < 0 || !g_native || g_native[ci] != native_orangeparticle_create || g_native[cs] != native_orangeparticle_step)
+        return;
+    {
+        const int par = G.obj[ogen.obj].parent;
+        if (par >= 0 && par < G.nobj) return;
+    }
+    okev = 1;
+    for (e = 0; e < EV_SLOTS; e++)
+        if (((G.obj[ogen.obj].evmask[e >> 5] >> (e & 31)) & 1) && e != EV_CREATE && e != EV_STEP) okev = 0;
+    for (i = 0; i < SUB_KINDS; i++) if (G.obj[ogen.obj].nsub[i]) okev = 0;
+    for (o = 0; o < G.nobj && okev; o++)
+        for (i = 0; i < G.obj[o].nsub[SUB_COLLISION]; i++)
+            if (obj_is_a(ogen.obj, G.obj[o].sub[SUB_COLLISION][i].sub)) okev = 0;
+    ogen.lite_ok = okev;
+}
+static int native_orangeparticlegen_step(Instance *self) {
+    static const double dm100 = -100;
+    double w, py, px;
+    if (!ogen.init) orangegen_init();
+    if (!ogen.ok) return 0;
+    py = tx_dbl(R.h + 10);                      /* room_height + 10 */
+    w = tx_dbl(R.w + 200);                      /* room_width + 200 */
+    px = dm100 + gm_random(w);
+    if (g_lite && ogen.lite_ok && ((uint32_t)g_next_inst_id & g_lite_ember_mask)) {
+        g_next_inst_id++;                       /* (left out: its id and its Create's nine draws used up) */
+        gm_random_skipn(9);
+        return 1;
+    }
+    inst_create(ogen.obj, px, py, 0, 1, self);  /* instance_create (its value unused): the Create above runs in it */
     return 1;
 }
 
@@ -3643,6 +3776,8 @@ void natives_init(void) {
         {"blt_crybullet2", EV_STEP, 0x4D6192AEu, native_crybullet2_step},
         {"obj_sinefire_asghelix", EV_STEP, 0xB4EF90CEu, native_asghelix_step},
         {"obj_orangeparticle", EV_STEP, 0x32955AB3u, native_orangeparticle_step},
+        {"obj_orangeparticle", EV_CREATE, 0x470108DAu, native_orangeparticle_create},
+        {"obj_orangeparticlegen", EV_STEP, 0x318CC701u, native_orangeparticlegen_step},
         {"obj_whtpxlgrav", EV_CREATE, 0x0D4D0117u, native_whtpxl_create},
         {"obj_whtpxlgrav", EV_OTHER(OTHER_OUTSIDE), 0x3F7CD205u, native_kill_object},
         {"obj_whtpxlgrav", EV_OTHER(OTHER_ANIM_END), 0x3F7CD205u, native_kill_object},

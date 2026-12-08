@@ -74,6 +74,30 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.34 in short
+B's round after 6.33 (clean a05b538, from A's spec 080): Asgore's embers made in C (obj_orangeparticlegen's Step, an
+ember's Create; under Scenery: Reduced the undrawn embers not made, ids and the nine random draws used up;
+-statenoember leaves them out of the state dump). Exact: the helix sine memo of 6.33 (8ea8ea3) never hit (sv = +4 and
+-4 differ only in bit 31, which its index dropped) - now it does; the heart's far test in 32 bits; native one-entry
+events called straight from vm_run_event; rot_walk24j (the turned walk jumps empty space by a distance field: the spear
+~12000 -> ~5400 steps a frame); the merged clear + dithered band with rep stosl (fade flushes 9.1 -> 3.7 ms); narrow
+half-size copies 4 pixels a step; gravity straight up/down without its products (dust, embers); dr.c a turned op's box
+from its bounding circle (no sin/cos: Napstablook's tears); inst_set_direction mod 360 in integers and the waving
+writer's whole-number pens; sin/cos of whole-degree directions in a 360-entry table; spec 073's flame sine kept by its
+step count; the dust's outside test in one call and <= 4x4 particles filled at once; a moving instance's box doubles
+made only when read; dr.c's rest rule also in battles where the last compared frame redrew 3/4 of its ops (drawing at
+once was cheaper there). Lossy, -lite only: embers made and drawn one in four. Also by design under -lite: a full-screen
+fade is a palette fade while dr records (gfx.c lite_fade -> dr_pfade_note) and the stepped one when drawn at once, so
+where the rest rule now draws at once (walk_water_undynebridgeend frames 619-622, 784-787: the end of Undyne's spear
+attack) the fade steps; dr and -nodr have differed there under -lite since 6.25 (frames 40-58 too), not a fault.
+Harness, ms a frame (387 / no FPU), 386 options: asg100 127 -> 98 / 204 -> 144, dust24 38 -> 34 / 50 -> 44, tor22 32 -> 30
+/ 41 -> 36, nap20t 28 -> 24 / 51 -> 41, nap20b 24 -> 24 / 38 -> 32; default options: asg100d 81 -> 69 / 161 -> 146, dust24d 59 -> 57 / 83 -> 74. Checked
+against 6.33's engine (run_634.sh): hc default, portable and -nonative 592/592 identical; with the 386 options
+(-statenodust -statenoember on both sides; the reference is 0c79cf6 with only -statenoember added) the states identical
+in all 592, the pictures too except battle 101 (embers) and walk_water_undynebridgeend (the fade); the busy battles
+played long: default identical, 386 options states identical (pictures differ in 100 and 101: embers); d24 with
+-litedust 0 identical. No x87 in the no-FPU assembly (the image's 91 x87-looking bytes are jump tables in .text).
+
 ## 6.33 in short
 B's round after 6.32 (clean 0c79cf6, from A's specs 077-079): a monster's dust in C (natives.c: the particle's Create,
 the vaporizer's Draw, the events that are only action_kill_object(), found by their bytes); with Scenery: Reduced the
@@ -211,12 +235,19 @@ allocated at first use).
      scale 1 with whole numbers, Asgore's sines memoized, far-off turned sprites skipped, a shorter turned walk,
      Asgore's embers drawn one in two under Scenery: Reduced. asg100 127 / 204 ms, dust24 38 / 50, dust24d 59 / 83,
      tor22 32 / 41; Napstablook unchanged (nap20t 27 / 50).
-   - Running (2026-12-08, a fresh B on clean c831c45): spec 080 (Asgore's embers made in C; under Scenery: Reduced
-     the undrawn half not made, ids and the nine random draws kept), then asg100's rest (the helixes' Step ~33 / 67 ms
-     for ~500 calls, the spear's turned walk, the fireballs' half-size copies, fade flushes 9 ms, soft-float motion),
-     Napstablook's tears (the turned and scaled tears' set-up), the default dust's motion and Outside Room test,
-     Toriel's fire. Also asked: why hc against -nonative with the 386 options differs (since 6.32 at least: 86
-     scenarios in pictures, the states in tundra3A, tundra_town and fogroom).
+   - 6.34: Asgore's embers made in C (spec 080; under Scenery: Reduced made and drawn one in four), the helix memo
+     that hits, the heart's far test in 32 bits, the spear's turned walk jumping empty space, the fade's dithered band
+     with rep stosl, gravity straight down without products, integer boxes for turned ops, the waving writer's
+     whole-number pens, Toriel's flame sines kept, dr.c's rest rule in battles. asg100 98 / 144 ms, asg100d 69 / 146,
+     dust24 34 / 44, dust24d 57 / 74, tor22 30 / 36, nap20t 24 / 41, nap20b 24 / 32. The -nonative differences with the
+     386 options are by design (B): spec 039's Lite sine table for obj_waterdivot_test (the states in tundra3A,
+     tundra_town, fogroom) and the still text that only the native writer does (spec 035; the 86 picture-only).
+   - Running (2026-12-08, a fresh B on clean c4aa5ad): spec 081 (the MERCY button's 22 pieces: their Step in C; under
+     Scenery: Reduced a piece removed once it can never be seen again - falling for ever and 1000 px below every view -
+     instead of left out at creation, so the break still shows them; their friction is ~12-15 ms of asg100 without a
+     387), then asg100's rest (spear walk, fireballs' set-up, helix and ember steps without a 387), nap20t's turned
+     tears' set-up (rot_xf misses), the waving writer's soft float. A runs a DOS survey of 49 battle groups (bosses and
+     busy fights, 386 options, both programs, per-frame log) to send B the slowest next.
    - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
      changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.

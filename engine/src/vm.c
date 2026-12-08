@@ -913,7 +913,7 @@ L_JC_TT_##C: { \
     NEXT(LEN); \
 }
 
-static void vm_exec(int ci, RValue *result);
+static void vm_exec_body(int ci, RValue *result);
 extern int g_objprof;
 int objprof_begin(void);
 void objprof_end(int obj, int slot, uint32_t t0, int n);
@@ -928,6 +928,22 @@ static inline NativeFn native_of(int ci) {
     NativeFn fn = g_native[ci];
     if (__builtin_expect(fn == native_probe, 0)) fn = native_first_run(ci);
     return fn;
+}
+/* run code entry ci for the current g_self / g_other / g_args: an event done by a C translation (natives.c), else the
+ * byte code (vm_exec_body) */
+static inline void vm_exec(int ci, RValue *result) {
+    if ((unsigned)ci >= (unsigned)G.ncode) {
+        if (result) *result = rv_real(0);
+        return;
+    }
+    if (g_native) {
+        NativeFn fn = native_of(ci);
+        if (fn && fn(g_self)) {
+            if (result) set_real_bits(result, 0);
+            return;
+        }
+    }
+    vm_exec_body(ci, result);
 }
 
 void vm_run(int ci, Instance *self, Instance *other, int argc, RValue *args, RValue *result) {
@@ -1006,6 +1022,19 @@ void vm_run_event(Handler *h, int obj, Instance **list, int n) {
     g_event_obj = h->obj;
     g_event_slot = h->slot;
     g_event_sub = h->sub;
+    if (h->n == 1 && g_native && (unsigned)h->code < (unsigned)G.ncode) {
+        /* one code entry: vm_exec inline for each instance - an event done in C (the Step of ~250 fire helixes a frame
+         * in Asgore's battle) without a call of the interpreter's frame around each */
+        const int ci = h->code;
+        for (j = 0; j < n; j++) {
+            Instance *in = list[j];
+            NativeFn fn;
+            if (in->marked || !in->active || in->obj != obj) continue;
+            g_self = g_other = in;
+            fn = native_of(ci);
+            if (!fn || !fn(in)) vm_exec_body(ci, NULL);
+        }
+    } else
     for (j = 0; j < n; j++) {
         Instance *in = list[j];
         if (in->marked || !in->active || in->obj != obj) continue;
@@ -1023,8 +1052,8 @@ void vm_run_event(Handler *h, int obj, Instance **list, int n) {
     g_argc = sv_argc;
 }
 
-/* run code entry ci for the current g_self / g_other / g_args */
-static void vm_exec(int ci, RValue *result) {
+/* the byte code of code entry ci (vm_exec: no C translation took it) */
+static void vm_exec_body(int ci, RValue *result) {
     static const void *const disp[256] = {
 #define L(n) [OP_##n] = &&L_##n
         L(NOP), L(PUSHI8), L(PUSHI8_2), L(PUSHI16), L(PUSHC), L(PUSHS), L(PUSHUNDEF),
@@ -1054,18 +1083,6 @@ static void vm_exec(int ci, RValue *result) {
     const int depth0 = g_vm_depth;      /* where this call started: deeper frames are scripts called from here */
     int i;
 
-    if ((unsigned)ci >= (unsigned)G.ncode) {
-        if (result) *result = rv_real(0);
-        return;
-    }
-    /* an event done by a C translation (natives.c) */
-    if (g_native) {
-        NativeFn fn = native_of(ci);
-        if (fn && fn(g_self)) {
-            if (result) set_real_bits(result, 0);
-            return;
-        }
-    }
     if (depth0 >= DEPTH_MAX) fatal("VM recursion too deep in %s", code_name(ci));
     ce = &G.code[ci];
     sp = stack_base = g_sp;
