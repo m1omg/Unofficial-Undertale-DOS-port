@@ -847,6 +847,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-noamap")) { extern int g_no_amap; g_no_amap = 1; }
         else if (!strcmp(argv[i], "-norotdda")) { extern int g_no_rotdda; g_no_rotdda = 1; }
         else if (!strcmp(argv[i], "-norotjump")) { extern int g_no_rotjump; g_no_rotjump = 1; }
+        else if (!strcmp(argv[i], "-norotaxis")) { extern int g_no_rotaxis; g_no_rotaxis = 1; }
         else if (!strcmp(argv[i], "-thintext")) { extern int g_thin_text; g_thin_text = 1; }
         else if (!strcmp(argv[i], "-nosharp")) { gfx_set_battle_text(BT_REDUCED); opt_nosharp = 1; }
         else if (!strcmp(argv[i], "-btext") && i + 1 < argc) {

@@ -336,15 +336,22 @@ static void am_run(AMap *am, uint8_t *dst, const uint8_t *sp, int n, const uint8
 }
 
 /* tint lookup tables (cache) */
-#define NTINT 16
+#define NTINT 64
 static struct { uint32_t col; uint32_t use; uint8_t lut[256]; } tints[NTINT];
+/* (a colour's table by a hash of the colour, checked: Asriel's battle tints ~25 colours a frame - a rainbow trail and the
+ * walls - and 16 kept tables were made anew ~24 times a frame, ~5 K instructions each) */
+static uint8_t tint_hash[256];
 static uint32_t tint_clock;
 static const uint8_t *tint_lut(uint32_t col) {
     int i, best = 0;
+    const unsigned h = (col * 2654435761u) >> 24;
+    i = tint_hash[h];
+    if (tints[i].use && tints[i].col == col) { tints[i].use = ++tint_clock; return tints[i].lut; }
     for (i = 0; i < NTINT; i++)
-        if (tints[i].use && tints[i].col == col) { tints[i].use = ++tint_clock; return tints[i].lut; }
+        if (tints[i].use && tints[i].col == col) { tints[i].use = ++tint_clock; tint_hash[h] = (uint8_t)i; return tints[i].lut; }
     for (i = 1; i < NTINT; i++)
         if (tints[i].use < tints[best].use) best = i;
+    tint_hash[h] = (uint8_t)best;
     {
         int cr = col & 0xFF, cg = (col >> 8) & 0xFF, cb = (col >> 16) & 0xFF;
         tints[best].col = col;
@@ -1462,6 +1469,7 @@ static RotXf rotxf[NROTXF];
 unsigned long g_st_rotxf_miss;    /* (statistics) transforms computed */
 int g_no_rotdda;                  /* test switch -norotdda: every rotated blit by the double code */
 int g_no_rotjump;                 /* test switch -norotjump: big turned sprites walked pixel by pixel (no rot_walk24j) */
+int g_no_rotaxis;                 /* test switch -norotaxis: quarter and half turns walked pixel by pixel too */
 unsigned long g_st_rotslow;       /* pixels the walk left to the doubles */
 /* v * 2^n rounded to nearest, for |v| < 2^(62 - n); 0 for larger values, inf and nan */
 static int dfixn(double v, int n, int64_t *out) {
@@ -1726,6 +1734,220 @@ static int rot_px(RotXf *q, double cxo, double cyo, double ox, double oy, double
     return 1;
     }
 }
+
+#if UT_FIXED_PATHS
+/* ---- a turned sprite's pixel next to a whole number, when the transform is a quarter turn or a half turn.  At an angle
+ * that is a multiple of 90 degrees the library's sine and cosine are 1 and 6.1e-17 or so: one of the pixel's two source
+ * coordinates is a whole number plus a tiny amount at every pixel - the double code's floor depends on how its sums
+ * round - and the walk leaves every pixel to the double code (Sans's Gaster Blasters: ~12000 pixels a frame, ~10
+ * library calls each without a 387).  That coordinate is fl(fl(P + T) + o) for P a whole number (a product with +-1),
+ * T tiny and o whole (the origin): its floor from the bits, as round-to-nearest-even gives it (nw_floor); the other
+ * coordinate is the walk's, which is not next to a whole number.  Anything else: rot_px. */
+/* the gap from the whole number n (|n| >= 1) down to the next double below it: 2^result */
+static inline int nw_gap(int64_t n) {
+    const uint64_t a = n < 0 ? (uint64_t)-n : (uint64_t)n;
+    int e = 63 - __builtin_clzll(a);
+    return (n > 0 && !(a & (a - 1))) ? e - 53 : e - 52;
+}
+/* floor(fl(fl(p1 + p2) + o)) for one of p1, p2 a whole number below 2^30 (or a zero) and the other below 2^-30 in size,
+ * o whole: 1 and *out; 0 when the values are not so */
+static int nw_floor(double p1, double p2, double o, int *out) {
+    int w, oo;
+    int64_t W, V, k;
+    double t;
+    uint64_t tb, m;
+    unsigned et;
+    int eg1, eg2, sh, e;
+    if (!(dbits(p1) << 1)) w = 0, t = p2;
+    else if (!(dbits(p2) << 1)) w = 0, t = p1;
+    else if (dbl_get_int(&p1, &w)) t = p2;
+    else if (dbl_get_int(&p2, &w)) t = p1;
+    else return 0;
+    if (!(dbits(o) << 1)) oo = 0;
+    else if (!dbl_get_int(&o, &oo)) return 0;
+    tb = dbits(t);
+    et = (unsigned)(tb >> 52) & 0x7FF;
+    if (et > 1023u - 31u) return 0;                      /* |t| >= 2^-30, inf, NaN */
+    W = w;
+    V = W + oo;
+    /* (a whole number given as the other one and t a zero: then the sum is that number, as below) */
+    if (!(tb << 1) || !(tb >> 63)) { *out = (int)V; return 1; }   /* t >= 0: fl(..) >= W, the result >= V */
+    m = (tb & 0xFFFFFFFFFFFFFull) | (et ? 1ull << 52 : 0);         /* |t| = m 2^(e' - 1075), e' = max(et, 1) */
+    if (!et) et = 1;
+    if (W == 0) {
+        /* fl(0 + t) = t: d = |t|; then fl(V - d) */
+        if (V == 0) { *out = -1; return 1; }
+        eg2 = nw_gap(V);
+        e = eg2 - 1 - ((int)et - 1075);                   /* |t| > 2^(eg2 - 1) <=> m > 2^e */
+        *out = (int)(e < 0 || (e < 64 && m > (1ull << e)) ? V - 1 : V);
+        return 1;
+    }
+    /* fl(W + t), t < 0: W - k g1, k = |t| / g1 rounded to even (g1 = 2^eg1: the gap below W) */
+    eg1 = nw_gap(W);
+    sh = eg1 - ((int)et - 1075);
+    if (sh <= 0) return 0;
+    if (sh >= 54) k = 0;                                 /* (m < 2^53: below half a gap) */
+    else {
+        const uint64_t rem = m & ((1ull << sh) - 1), half = 1ull << (sh - 1);
+        k = (int64_t)(m >> sh);
+        if (rem > half || (rem == half && (k & 1))) k++;
+    }
+    if (!k) { *out = (int)V; return 1; }
+    /* fl(V - d), d = k 2^eg1: below V when d is more than half the gap below V (a tie keeps V: its mantissa is even) */
+    if (V == 0) { *out = -1; return 1; }
+    eg2 = nw_gap(V);
+    e = eg2 - 1 - eg1;
+    *out = (int)(e < 0 || (e < 63 && (uint64_t)k > (1ull << e)) ? V - 1 : V);
+    return 1;
+}
+#endif
+#if UT_FIXED_PATHS
+/* rot_px for a pixel of the 8.24 walk (uu, vv its values, mask its "next to a whole number" bits): a coordinate next to a
+ * whole number is nw_floor's - fl(fl(i10 dx + i11 dy) + oy) or u's alike - from the row's products and the column's
+ * (each kept for the blit; dx a whole number and the coefficient +-1: without a product); one that is not, the walk's.
+ * Where nw_floor cannot (neither product a whole number), rot_px.  (Both coordinates next to a whole number: a Gaster
+ * Blaster at 90 degrees and scale 1.5, every third column of every third row) */
+static struct { int kx_ok, kx, cx_set, ky_ok, ky, cy_set; } nwc;
+static uint32_t nwc_blit = 1, nwc_cst[2048], nwc_rst[2048];     /* (blit_rot_dda's T.w and T.h are at most 2048) */
+static double nwc_cu[2048], nwc_cv[2048], nwc_ru[2048], nwc_rv[2048];
+/* a new blit: nothing kept (its transform's slot may hold another transform now) */
+static inline void nwc_reset(void) { nwc.cx_set = 0; nwc.cy_set = 0; nwc_blit++; }
+static inline double rot_cmul(double a, double d) {
+    const uint64_t ab = dbits(a);
+    return ab == 0x3FF0000000000000ull ? d : ab == 0xBFF0000000000000ull ? -d : a * d;
+}
+static void nwc_col(const RotXf *q, double cxo, int c) {
+    double dx;
+    if (!nwc.cx_set) {
+        /* (cxo - 0.5 whole: dx = c + 0.5 - cxo is c - that exactly) */
+        const double k = cxo - 0.5;
+        nwc.cx_set = 1;
+        nwc.kx_ok = dbl_get_int(&k, &nwc.kx) && nwc.kx > -(1 << 20) && nwc.kx < (1 << 20);
+    }
+    dx = nwc.kx_ok ? int_dbl(c - nwc.kx) : c + 0.5 - cxo;
+    nwc_cu[c] = rot_cmul(q->i00, dx);
+    nwc_cv[c] = rot_cmul(q->i10, dx);
+    nwc_cst[c] = nwc_blit;
+}
+static void nwc_row(const RotXf *q, double cyo, int r) {
+    double dy;
+    if (!nwc.cy_set) {
+        const double k = cyo - 0.5;
+        nwc.cy_set = 1;
+        nwc.ky_ok = dbl_get_int(&k, &nwc.ky) && nwc.ky > -(1 << 20) && nwc.ky < (1 << 20);
+    }
+    dy = nwc.ky_ok ? int_dbl(r - nwc.ky) : r + 0.5 - cyo;
+    nwc_ru[r] = rot_cmul(q->i01, dy);
+    nwc_rv[r] = rot_cmul(q->i11, dy);
+    nwc_rst[r] = nwc_blit;
+}
+/* the double code's floor of u (k = 0) or v (k = 1) at (c, r) by nw_floor: 1 and *f, 0 if it cannot */
+static int nwc_ev(const RotXf *q, double cxo, double cyo, double o, int k, int c, int r, int *f) {
+    if (nwc_cst[c] != nwc_blit) nwc_col(q, cxo, c);
+    if (nwc_rst[r] != nwc_blit) nwc_row(q, cyo, r);
+    return k ? nw_floor(nwc_cv[c], nwc_rv[r], o, f) : nw_floor(nwc_cu[c], nwc_ru[r], o, f);
+}
+static int rot_px_w(RotXf *q, double cxo, double cyo, double ox, double oy, double u0, double v0, double u1, double v1,
+                    int c, int r, uint32_t uu, uint32_t vv, uint32_t mask, unsigned F, unsigned nu, unsigned nv, int iu0,
+                    int iv0, int *iu, int *iv) {
+    const int un = !(uu & mask), vn = !(vv & mask);
+    int f, g;
+    if (__builtin_expect(!q->dbl, 0)) rot_xf_need_dbl(q);
+    if (un) {
+        if (!nwc_ev(q, cxo, cyo, ox, 0, c, r, &f)) return rot_px(q, cxo, cyo, ox, oy, u0, v0, u1, v1, c, r, iu, iv);
+        if (f < iu0 || (unsigned)(f - iu0) >= nu) return 0;
+    } else {
+        const unsigned a = uu >> F;
+        if (a >= nu) return 0;
+        f = iu0 + (int)a;
+    }
+    if (vn) {
+        if (!nwc_ev(q, cxo, cyo, oy, 1, c, r, &g)) return rot_px(q, cxo, cyo, ox, oy, u0, v0, u1, v1, c, r, iu, iv);
+        if (g < iv0 || (unsigned)(g - iv0) >= nv) return 0;
+    } else {
+        const unsigned b = vv >> F;
+        if (b >= nv) return 0;
+        g = iv0 + (int)b;
+    }
+    *iu = f;
+    *iv = g;
+#ifdef UT_SELFCHECK
+    {
+        int a2, b2, ok = rot_px(q, cxo, cyo, ox, oy, u0, v0, u1, v1, c, r, &a2, &b2);
+        SELFCHECK(ok && a2 == *iu && b2 == *iv, "turned pixel next to a whole number");
+    }
+#endif
+    return 1;
+}
+#define ROT_PXW(c_, r_, uu_, vv_, a_, b_) rot_px_w(q, cxo, cyo, ox, oy, u0, v0, u1, v1, c_, r_, (uint32_t)(uu_), (uint32_t)(vv_), \
+                                                   mask24, F, nu, nv, iu0, iv0, a_, b_)
+#else
+#define ROT_PXW(c_, r_, uu_, vv_, a_, b_) rot_px(q, cxo, cyo, ox, oy, u0, v0, u1, v1, c_, r_, a_, b_)
+#endif
+/* ---- a quarter or half turn's walk by lines (blit_rot_dda's 8.24 walk where one coordinate's step along the row is 0
+ * and the other's down the rows is 0: u by row and v by column, or the other way).  Each coordinate is then the double
+ * code's value of one line of pixels plus a tiny term of the other (the sine or cosine ~6e-17): along a line of pixels
+ * across that term, monotonic (each rounding is) and moving by under 2^-10 - one floor up to a pixel, the next one (or
+ * the same) from there.  Where the walk's value is not next to a whole number its integer part is that floor for the
+ * whole line; where it is, the pixel where the floor steps is found by halving over the blit's box with the program's
+ * own value of the coordinate (rot_fl: rot_px's expression; the no-FPU program and Linux by nw_floor, rot_fl where it
+ * cannot).  A row's coordinate once a row, a column's once a column for the blit; then each pixel looks its two floors
+ * up (Sans's Gaster Blasters: every pixel next to a whole number in one coordinate or both - ~6000 a frame, each a
+ * call to the double code or nw_floor) */
+static int rot_fl(const RotXf *q, double cxo, double cyo, double o, int k, int c, int r) {
+    double dx = c + 0.5 - cxo, dy = r + 0.5 - cyo;
+    double u = k ? q->i10 * dx + q->i11 * dy + o : q->i00 * dx + q->i01 * dy + o;
+    return ifloor(u);
+}
+static int ax_ev(RotXf *q, double cxo, double cyo, double o, int k, int c, int r) {
+#if UT_FIXED_PATHS
+    int f;
+    if (nwc_ev(q, cxo, cyo, o, k, c, r, &f)) return f;
+#endif
+    return rot_fl(q, cxo, cyo, o, k, c, r);
+}
+/* coordinate k's floor along row fix (byrow: c from lo to hi) or column fix (r from lo to hi): *va before index *t, *vb
+ * from there (*t past hi: one floor); 0 if it is not so.  hint: the index where the line before stepped - if the floor
+ * steps there (from hint - 1), that is the step: the floors before are the one at hint - 1 and after the one at hint
+ * (monotonic, and they differ by 1 at most) */
+static int ax_find(RotXf *q, double cxo, double cyo, double o, int k, int byrow, int fix, int lo, int hi, int hint, int *va,
+                   int *vb, int *t) {
+    int a, b, m, fm;
+#define AXE(i) (byrow ? ax_ev(q, cxo, cyo, o, k, (i), fix) : ax_ev(q, cxo, cyo, o, k, fix, (i)))
+    if (hint > lo && hint <= hi) {
+        a = AXE(hint - 1);
+        b = AXE(hint);
+        if (a + 1 == b || a - 1 == b) { *va = a; *vb = b; *t = hint; return 1; }
+        if (a != b) return 0;
+    }
+    a = AXE(lo);
+    b = AXE(hi);
+    if (a != b && a + 1 != b && a - 1 != b) return 0;
+    while (hi - lo > 1 && a != b) {
+        m = lo + (hi - lo) / 2;
+        fm = AXE(m);
+        if (fm == a) lo = m;
+        else if (fm == b) hi = m;
+        else return 0;
+    }
+#undef AXE
+    *va = a;
+    *vb = b;
+    *t = a == b ? 1 << 30 : hi;
+    return 1;
+}
+typedef struct { int va, vb, t; } AxCol;
+static AxCol axc[640];                    /* a column's floor of its coordinate (relative to the rectangle): va above row t */
+static int ax_rowo[2048];                 /* iv * w for every row of the source rectangle */
+/* at the current row, by column: u by row - the source row's start (ax_zero where v is outside); v by row - u (-1
+ * outside).  ax_head[r - r0]: the columns whose floor steps at row r (linked by ax_next) */
+static const uint8_t *axp[640];
+static int axi[640], ax_next[640], ax_head[2048];
+static const uint8_t ax_zero[2048];
+static inline void ax_set(int k, int cf, int byu, const uint8_t *src, unsigned nu, unsigned nv) {
+    if (byu) axp[k] = (unsigned)cf < nv ? src + ax_rowo[cf] : ax_zero;
+    else axi[k] = (unsigned)cf < nu ? cf : -1;
+}
 #define RMRG (1u << 14)
 #ifdef ROT_CHECK
 /* test build: the walk's decision for a pixel (in: inside the source rectangle, iu/iv relative to u0/v0)
@@ -1779,6 +2001,29 @@ static __attribute__((noinline)) uint8_t *rot_walk24(uint8_t *dp, uint8_t *de, i
  * are passed (tsu, tsv: j steps).  Every other pixel as rot_walk24 does it.  (At the row's end the walk's values are not
  * used again: a jump past it ends the row.) */
 #define RJ_MAX 31
+/* the blended modes' walk (alpha, and the fixed colour at alpha: lt all that colour): as rot_walk24, each pixel that is
+ * not 0 blended as ROT_PX24 does it - bl_s of lt[p] plus bl_d of the target, through inv565.  (Glyde's shots at alpha:
+ * ~30000 pixels a frame, ~30 instructions each inside blit_rot_dda on a 386) */
+typedef struct { int32_t su, sv; uint32_t mask; unsigned F; const uint8_t *lt; const uint32_t *bs, *bd; } RotWalkA;
+static __attribute__((noinline)) uint8_t *rot_walk24a(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalkA *k) {
+    uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv;
+    const uint32_t mask = k->mask;
+    const unsigned F = k->F;
+    const uint8_t *const lt = k->lt, *const inv = G.inv565;
+    const uint32_t *const bs = k->bs, *const bd = k->bd;
+    for (; dp < de; dp++, uu += (uint32_t)k->su, vv += (uint32_t)k->sv) {
+        uint8_t p;
+        if (!(uu & mask) || !(vv & mask)) break;
+        p = rw_rowp[vv >> F][uu >> F];
+        if (p) {
+            const uint32_t v_ = bs[lt[p]] + bd[*dp];
+            *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+        }
+    }
+    *pu = (int32_t)uu;
+    *pv = (int32_t)vv;
+    return dp;
+}
 static const uint16_t *rw_crow[2048];         /* the rows of the image's pixels with their distances (rot_walk24j) */
 static uint8_t rj_jt[64], rj_map[256];        /* this blit's jumps by distance, its colour map (fixed addresses) */
 static uint32_t rj_tsu[RJ_MAX + 1], rj_tsv[RJ_MAX + 1];     /* j steps; [1]: one */
@@ -1881,7 +2126,7 @@ static const uint16_t *rot_dist_field(int gid, const uint8_t *pix, int w, int h)
 static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int h, int tx, int ty, const double *uv,
                         const BlitArgs *restrict ba, int mode, const uint8_t *lut, uint8_t fixed, int a256) {
     RotXf *q;
-    int iu0, iu1, iv0, iv1, iox, ioy, c0, c1, r0, r1, r, c, nrow, have_c = 0;
+    int iu0, iu1, iv0, iv1, iox, ioy, c0, c1, r0, r1, r, c, nrow, have_c = 0, ax = 0, ax_hr = -1;
     double cxo = 0, cyo = 0;
     int64_t U, V, OX, OY;
     const int64_t lim = (int64_t)1 << 61;          /* 2^11 in 2^-50 units */
@@ -1894,6 +2139,9 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
     q = rot_xf(rot, xs, ys);
     if (!q->ok) return 1;                           /* the double code returns: nothing is drawn */
     if (!q->fx) return 0;
+#if UT_FIXED_PATHS
+    nwc_reset();
+#endif
     /* (v << 50 of a negative v through unsigned: the same bits, without C's undefined shift - UBSan, room sweep) */
     if (dint(ox, &iox) && iox > -2048 && iox < 2048) OX = (int64_t)((uint64_t)(int64_t)iox << 50);
     else if (!dfixn(ox, 50, &OX) || OX <= -lim || OX >= lim) return 0;
@@ -2092,13 +2340,16 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
             const uint8_t *inv = G.inv565;
             static int rowo[2048];                           /* iv * w for the rows the walk can reach */
             RotWalk W;
+            RotWalkA WA;
             while (m24 < (uint32_t)(n + nrow) + 12) m24 <<= 1;
             mask24 = ((1u << F) - 1) & ~(2 * m24 - 1);
             U1 = nu < cap ? (int32_t)(nu << F) + 2 * (int32_t)m24 : (int32_t)(cap << F);
             V1 = nv < cap ? (int32_t)(nv << F) + 2 * (int32_t)m24 : (int32_t)(cap << F);
             for (k = 0, c = 0; k < (int)(nv < cap ? nv : cap); k++, c += w) rowo[k] = c;
-            if (opq) for (k = 0; k < (int)(nv < cap ? nv : cap); k++) rw_rowp[k] = src + rowo[k];
+            for (k = 0; k < (int)(nv < cap ? nv : cap); k++) rw_rowp[k] = src + rowo[k];
             W.su = su; W.sv = sv; W.mask = mask24; W.F = (unsigned)F; W.map = map; W.jt = NULL;
+            WA.su = su; WA.sv = sv; WA.mask = mask24; WA.F = (unsigned)F; WA.bs = bs; WA.bd = bd; WA.lt = lt;
+            if (!opq && mode != MODE_ALPHA) { memset(maskmap, fixed, sizeof maskmap); WA.lt = maskmap; }
 #ifndef ROT_CHECK
             if (opq && g_blit_gid >= 0 && g_blit_gid < gfx_static && n * nrow >= 4096 && !g_no_rotjump) {
                 /* (rot_walk24j: the image's distance field, the jumps' table for these steps) */
@@ -2127,6 +2378,45 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
             vr = (int32_t)(rv >> (32 - F)) + (int32_t)m24;
             ua = ue = ur;
             va = ve = vr;
+#ifndef ROT_CHECK
+            /* (a quarter or half turn: lines; ax 1: u by row, v by column; 2: v by row, u by column) */
+            ax = 0;
+            if (((su == 0 && svr == 0 && sv != 0 && sur != 0) || (sv == 0 && sur == 0 && su != 0 && svr != 0)) && nv <= 2048 && nu <= 2048 &&
+                !g_no_rotaxis) {
+                const int byu = su == 0;                         /* u by row */
+                const int kc = byu ? 1 : 0;                      /* the columns' coordinate */
+                const int32_t cs = byu ? sv : su;
+                int32_t cv = byu ? vr : ur;                      /* (the same at every row: its step down the rows is 0) */
+                /* only where a column or a row is next to a whole number: else the walk never stops (a small sprite's
+                 * tables cost more than they spare - Glyde's shots) */
+                {
+                    int32_t t = cv, rr = byu ? ur : vr;
+                    const int32_t rs = byu ? sur : svr;
+                    for (k = 0; k < n && !ax; k++, t += cs) if (!((uint32_t)t & mask24)) ax = 1;
+                    for (k = 0; k < nrow && !ax; k++, rr += rs) if (!((uint32_t)rr & mask24)) ax = 1;
+                }
+                if (ax) ax = byu ? 1 : 2;
+                if (ax && !have_c) { cxo = x * g_xs + g_xo; cyo = y * g_ys + g_yo; have_c = 1; }
+                if (ax && __builtin_expect(!q->dbl, 0)) rot_xf_need_dbl(q);
+                ax_hr = -1;
+                for (k = 0, c = -1; k < n && ax; k++, cv += cs) {
+                    if ((uint32_t)cv & mask24) { axc[k].va = axc[k].vb = (int)((uint32_t)cv >> F); axc[k].t = 1 << 30; }
+                    else if (ax_find(q, cxo, cyo, kc ? oy : ox, kc, 0, c0 + k, r0, r1 - 1, c, &axc[k].va, &axc[k].vb, &axc[k].t)) {
+                        axc[k].va -= kc ? iv0 : iu0;
+                        axc[k].vb -= kc ? iv0 : iu0;
+                        if (axc[k].t < r1) c = axc[k].t;         /* (the next near column's hint) */
+                    } else ax = 0;
+                }
+                if (ax) {
+                    for (k = 0, c = 0; k < (int)nv; k++, c += w) ax_rowo[k] = c;
+                    for (k = 0; k < nrow; k++) ax_head[k] = -1;
+                    for (k = 0; k < n; k++) {
+                        ax_set(k, axc[k].t > r0 ? axc[k].va : axc[k].vb, byu, src, nu, nv);
+                        if (axc[k].t > r0 && axc[k].t < r1) { ax_next[k] = ax_head[axc[k].t - r0]; ax_head[axc[k].t - r0] = k; }
+                    }
+                }
+            }
+#endif
 #define RIN(a, b) ((uint32_t)(a) < (uint32_t)U1 && (uint32_t)(b) < (uint32_t)V1)
             /* (ua, va): the walk's values at column ca of this row, (ue, ve) at column ce; both columns stay in
              * [0, n) (every value there is in range) */
@@ -2134,6 +2424,9 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
                 uint8_t *dst = T.pix + r * T.w + c0, *dp, *de;
                 int32_t uu, vv;
                 int found = 0, dir = 0;
+#ifndef ROT_CHECK
+                if (ax) for (k = ax_head[r - r0]; k >= 0; k = ax_next[k]) ax_set(k, axc[k].vb, ax == 1, src, nu, nv);
+#endif
                 /* ca: a column inside, by the side each value is out on (both monotonic in the column): from an
                  * outside column the interval lies on the side the first violated bound points to, and a bound
                  * pointing back later means there is none */
@@ -2171,6 +2464,68 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
                 vv = va;
                 dp = dst + ca;
                 de = dst + ce + 1;
+#ifndef ROT_CHECK
+                if (ax) {
+                    /* the row's coordinate: one floor, or two split at a column (rt, of the box) */
+                    const uint32_t rv_ = (uint32_t)(ax == 1 ? uu : vv);
+                    int ra, rb, rt, sg;
+                    if (rv_ & mask24) { ra = rb = (int)(rv_ >> F); rt = n; }
+                    else if (ax_find(q, cxo, cyo, ax == 1 ? ox : oy, ax == 1 ? 0 : 1, 1, r, c0, c1 - 1, ax_hr, &ra, &rb, &rt)) {
+                        ra -= ax == 1 ? iu0 : iv0;
+                        rb -= ax == 1 ? iu0 : iv0;
+                        if (rt < c1) ax_hr = rt;                     /* (the next near row's hint) */
+                        rt -= c0;
+                    } else goto ax_walk;
+                    for (sg = 0; sg < 2; sg++) {
+                        const int rf = sg ? rb : ra;
+                        const int k0 = sg ? (rt > ca ? rt : ca) : ca, k1 = sg ? ce + 1 : (rt < ce + 1 ? rt : ce + 1);
+                        int kk;
+                        if (k0 >= k1) continue;
+#ifdef UT_SELFCHECK
+                        for (kk = k0; kk < k1; kk++) {
+                            const int cf = r < axc[kk].t ? axc[kk].va : axc[kk].vb;
+                            const int fu = ax == 1 ? rf : cf, fv = ax == 1 ? cf : rf;
+                            int a2, b2, ok = rot_px(q, cxo, cyo, ox, oy, u0, v0, u1, v1, c0 + kk, r, &a2, &b2);
+                            SELFCHECK(ok == ((unsigned)fu < nu && (unsigned)fv < nv) && (!ok || (a2 - iu0 == fu && b2 - iv0 == fv)),
+                                      "quarter-turn walk by lines");
+                            SELFCHECK(ax == 1 ? axp[kk] == ((unsigned)cf < nv ? src + ax_rowo[cf] : ax_zero)
+                                              : axi[kk] == ((unsigned)cf < nu ? cf : -1), "quarter-turn walk's columns");
+                        }
+#endif
+                        if ((unsigned)rf >= (ax == 1 ? nu : nv)) continue;
+#define AX_LOOP(STORE)                                                                                     \
+                        if (ax == 1) {                                                                     \
+                            const uint8_t *const *cp = axp;                                                \
+                            for (kk = k0; kk < k1; kk++) {                                                 \
+                                const uint8_t p = cp[kk][rf];                                              \
+                                if (p) { uint8_t *const dp_ = dst + kk; STORE; }                           \
+                            }                                                                              \
+                        } else {                                                                           \
+                            const uint8_t *srow = src + ax_rowo[rf];                                       \
+                            const int *ci = axi;                                                           \
+                            for (kk = k0; kk < k1; kk++) {                                                 \
+                                const int cf = ci[kk];                                                     \
+                                uint8_t p;                                                                 \
+                                if (cf < 0) continue;                                                      \
+                                p = srow[cf];                                                              \
+                                if (p) { uint8_t *const dp_ = dst + kk; STORE; }                           \
+                            }                                                                              \
+                        }
+                        if (opq) { AX_LOOP(*dp_ = map[p]) }
+                        else if (mode == MODE_ALPHA) {
+                            AX_LOOP({ uint32_t v_ = bs[lt[p]] + bd[*dp_];
+                                      *dp_ = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)]; })
+                        } else {
+                            const uint32_t fs = bs[fixed];
+                            AX_LOOP({ uint32_t v_ = fs + bd[*dp_];
+                                      *dp_ = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)]; })
+                        }
+#undef AX_LOOP
+                    }
+                    continue;
+                }
+            ax_walk:
+#endif
 #define ROT_PX24(STORE)                                                                                    \
                 for (; dp < de; dp++, uu += su, vv += sv) {                                                \
                     unsigned iu, iv;                                                                       \
@@ -2179,7 +2534,7 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
                         int a_, b_;                                                                        \
                         g_st_rotslow++;                                                                    \
                         if (!have_c) { cxo = x * g_xs + g_xo; cyo = y * g_ys + g_yo; have_c = 1; }         \
-                        if (!rot_px(q, cxo, cyo, ox, oy, u0, v0, u1, v1, c0 + (int)(dp - dst), r, &a_, &b_)) continue; \
+                        if (!ROT_PXW(c0 + (int)(dp - dst), r, uu, vv, &a_, &b_)) continue;              \
                         iu = (unsigned)(a_ - iu0);                                                         \
                         iv = (unsigned)(b_ - iv0);                                                         \
                         p = src[iv * w + iu];                                                              \
@@ -2201,7 +2556,7 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
                         if (dp >= de) break;
                         g_st_rotslow++;
                         if (!have_c) { cxo = x * g_xs + g_xo; cyo = y * g_ys + g_yo; have_c = 1; }
-                        if (rot_px(q, cxo, cyo, ox, oy, u0, v0, u1, v1, c0 + (int)(dp - dst), r, &a_, &b_)) {
+                        if (ROT_PXW(c0 + (int)(dp - dst), r, uu, vv, &a_, &b_)) {
                             iu = (unsigned)(a_ - iu0);
                             iv = (unsigned)(b_ - iv0);
                             p = src[iv * w + iu];
@@ -2212,6 +2567,33 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
                         vv += sv;
                     }
                 }
+#ifndef ROT_CHECK
+                else {
+                    /* (the walk in rot_walk24a; a pixel near a whole number here, as ROT_PX24 does it) */
+                    const uint8_t *const blt = WA.lt;
+                    for (;;) {
+                        unsigned iu, iv;
+                        int a_, b_;
+                        uint8_t p;
+                        dp = rot_walk24a(dp, de, &uu, &vv, &WA);
+                        if (dp >= de) break;
+                        g_st_rotslow++;
+                        if (!have_c) { cxo = x * g_xs + g_xo; cyo = y * g_ys + g_yo; have_c = 1; }
+                        if (ROT_PXW(c0 + (int)(dp - dst), r, uu, vv, &a_, &b_)) {
+                            iu = (unsigned)(a_ - iu0);
+                            iv = (unsigned)(b_ - iv0);
+                            p = src[iv * w + iu];
+                            if (p) {
+                                const uint32_t v_ = bs[blt[p]] + bd[*dp];
+                                *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+                            }
+                        }
+                        dp++;
+                        uu += su;
+                        vv += sv;
+                    }
+                }
+#else
                 else if (mode == MODE_ALPHA) {
                     ROT_PX24({ uint32_t v_ = bs[lt[p]] + bd[*dp];
                                *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)]; })
@@ -2220,6 +2602,7 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
                     ROT_PX24({ uint32_t v_ = fs + bd[*dp];
                                *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)]; })
                 }
+#endif
 #undef ROT_PX24
             }
 #undef RIN
@@ -2832,11 +3215,27 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
             uint8_t *drow = T.pix + (size_t)r0 * T.w + c0;
             const int tw = T.w;
             const int *cm = colmap;
+            /* stretched taller than it is (|dvf| below a row): a row that shows the same source row as the one above
+             * gets the same pixels in the same places - copied from it under the row's mask of drawn columns (rm_m:
+             * 0xFF where the source pixel is not 0), four at a time (Asriel's walls, 7700 rows a frame at 10 columns) */
+            static uint8_t rm_m[2048 + 4];
+            const int reuse = (dvf < 65536 && dvf > -65536) && n >= 4;
+            const int reuse2 = dvf <= 32768 && dvf >= -32768;
+            int lastv = iv0 - 1;
             for (r = r0; r < r1; r++, vf += dvf, drow += tw) {
                 int v = (vf >> 16) - 8192;
                 const uint8_t *src;
                 if (v < iv0) v = iv0;
                 if (v > iv1) v = iv1;
+                if (reuse && v == lastv) {
+                    const uint8_t *up = drow - tw;
+                    for (k = 0; k + 4 <= n; k += 4) {
+                        const uint32_t m = *(const u32u *)(rm_m + k);
+                        *(u32u *)(drow + k) = (*(const u32u *)(drow + k) & ~m) | (*(const u32u *)(up + k) & m);
+                    }
+                    for (; k < n; k++) if (rm_m[k]) drow[k] = up[k];
+                    continue;
+                }
                 src = pix + (v - ty) * w;
                 if (mode == MODE_MASK) {
                     for (k = 0; k < n; k++) if (src[cm[k]]) drow[k] = fixed;
@@ -2844,6 +3243,20 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                     for (k = 0; k < n; k++) { uint8_t p = src[cm[k]]; if (p) drow[k] = p; }
                 } else
                     for (k = 0; k < n; k++) { uint8_t p = src[cm[k]]; if (p) drow[k] = lut[p]; }
+                if (reuse && r + 1 < r1 && n <= 2048) {
+                    /* (at a stretch of 2 or more the next row shows this source row too; below 2 the mask only when
+                     * it does: most rows do not, and the mask was dearer than the row it spared - Glyde at 1.5) */
+                    int vn = v;
+                    if (!reuse2) {
+                        vn = ((int32_t)(vf + dvf) >> 16) - 8192;
+                        if (vn < iv0) vn = iv0;
+                        if (vn > iv1) vn = iv1;
+                    }
+                    if (vn == v) {
+                        for (k = 0; k < n; k++) rm_m[k] = src[cm[k]] ? 0xFF : 0;
+                        lastv = v;
+                    }
+                }
             }
             return;
         }
@@ -3345,7 +3758,12 @@ static int frame_of(Sprite *s, double sub) {
     return f;
 }
 
-static void draw_sprite_general_q(int spr, double sub, const BlitArgs *restrict b);
+static inline __attribute__((always_inline)) void draw_sprite_general_q(int spr, double sub, const BlitArgs *restrict b);
+/* (draw_sprite_general_q for spec 082's walls: its own copy, so that draw_sprite_general keeps the body inline - with
+ * four callers it had become a call of its own for every sprite drawn, ~0.4 - 0.7 ms of a 386's frame) */
+static __attribute__((noinline)) void draw_sprite_general_qw(int spr, double sub, const BlitArgs *restrict b);
+static int asriel_wall(int spr, double sub, BlitArgs *b);
+static int aw_spr = -2;                    /* spr_asrielbg's index (-1: none), -2 before asriel_wall's first call */
 void draw_sprite_general(int spr, double sub, double rl, double rt, double rw, double rh,
                          double x, double y, double ox, double oy, double xs, double ys, double rot,
                          uint32_t col, double alpha) {
@@ -3369,10 +3787,16 @@ void draw_sprite_general(int spr, double sub, double rl, double rt, double rw, d
     b.iw = (UT_FIXED_PATHS || g_geo_int) &&
            dwhole21(&b.rl, &b.irl) && dwhole21(&b.rt, &b.irt) && dwhole21(&b.rw, &b.irw) && dwhole21(&b.rh, &b.irh) &&
            dwhole21(&b.ox, &b.iox) && dwhole21(&b.oy, &b.ioy);
+    if (__builtin_expect(g_lite != 0, 0) && (spr == aw_spr || aw_spr == -2) && g_draw_inst) {
+        /* (a copy: b's address does not leave this function on the usual way, so its fields can stay in registers) */
+        BlitArgs bw = b;
+        if (asriel_wall(spr, sub, &bw)) return;
+    }
     PROF_PUSH(P_SPRSETUP);
     draw_sprite_general_q(spr, sub, &b);
     PROF_POP();
 }
+
 /* draw_solid's box for a view at half scale (a 640x480 room drawn at 320x240: battles, where monsters turn to dust)
  * with the sprite at scale 1, whole rectangle and origin (b->iw), a whole view offset, and a position whose fractions
  * are not within 2^-20 of a whole number (dbl_floor_guard_any; the dust's are random).  The double code below gives
@@ -3573,7 +3997,7 @@ int blit_srow(int spr, int gid, int cx, int step, int k0, int k1, int cy, int a2
     return 1;
 }
 static void draw_sprite_frame(int spr, int f, const BlitArgs *restrict b);
-static void draw_sprite_general_q(int spr, double sub, const BlitArgs *restrict b) {
+static inline __attribute__((always_inline)) void draw_sprite_general_q(int spr, double sub, const BlitArgs *restrict b) {
     int f;
     if (g_null_render || spr < 0 || spr >= G.nspr) return;
     f = frame_of(&G.spr[spr], sub);
@@ -4184,6 +4608,111 @@ static void __attribute__((noinline)) pc_down(void) {
     pc_fn();
     T = sv;
 }
+/* ---- Scenery: Reduced (g_lite), spec 082: Asriel's rainbow tunnel walls.  obj_roundedge (the first fight) draws 78
+ * stretched strips of spr_asrielbg a frame at alpha 0.5, each over the ones before - up to 13 layers blended, ~1.8 M pixels
+ * a frame at 640x480 (800-1050 ms of a 386's frame).  With -lite each strip is drawn opaque (still tinted) and only on
+ * the columns the next strip on its side does not cover - the right strip on room columns [x, x + wp), the left one on
+ * [x - wp, x), wp = the part's width / |xscale| - so every wall pixel is written once, by the strip on top there, with
+ * the pixel that strip gives it (the blit clipped to those columns: dr.c's clip, the whole blit's sampling).  Calls that
+ * do not fit the pattern (|xscale| = |yscale| not 0, the part from row 0 and at least the sprite's height, wp > 0,
+ * unturned, alpha above 0) are drawn as before.  Only the picture of these decorating walls changes. */
+static __attribute__((noinline)) void draw_sprite_general_qw(int spr, double sub, const BlitArgs *restrict b) { draw_sprite_general_q(spr, sub, b); }
+static struct { int init, spr, edge, fin; } aw;
+static int asriel_final_wall(int spr, double sub, BlitArgs *b);
+static int asriel_wall(int spr, double sub, BlitArgs *b) {
+    double ax, wp, lo, hi;
+    int c0, c1, sg, sx0, sy0, sx1, sy1;
+    if (!aw.init) {
+        int i;
+        aw.init = 1;
+        aw.spr = -1;
+        for (i = 0; i < G.nspr; i++)
+            if (G.spr[i].name && !strcmp(G.spr[i].name->s, "spr_asrielbg")) { aw.spr = i; break; }
+        aw_spr = aw.spr;                         /* (draw_sprite_general calls this only for that sprite from now on) */
+        aw.edge = find_object("obj_roundedge");
+        aw.fin = find_object("obj_afinal_body");
+    }
+    if (spr != aw.spr || spr < 0 || (unsigned)g_draw_inst->obj >= (unsigned)G.nobj) return 0;
+    if (g_draw_inst->obj == aw.fin) return asriel_final_wall(spr, sub, b);
+    if (g_draw_inst->obj != aw.edge) return 0;
+    if (!(b->alpha > 0) || !dzero(b->rot) || !(b->rt == 0) || !(b->rh >= G.spr[spr].h) || !(b->rw > 0)) return 0;
+    ax = fabs(b->xs);
+    if (!(ax > 0) || !(ax == fabs(b->ys)) || !(g_xs > 0)) return 0;
+    wp = b->rw / ax;
+    if (!(wp > 0)) return 0;
+    if (b->xs > 0) { lo = b->x; hi = b->x + wp; } else { lo = b->x - wp; hi = b->x; }
+    /* the band's target columns, as the blit rounds its own box: ceil(X - 0.5) */
+    {
+        const double X0 = lo * g_xs + g_xo - 0.5, X1 = hi * g_xs + g_xo - 0.5;
+        if (!(X0 > -30000 && X1 < 30000)) return 0;
+        c0 = iceil(X0);
+        c1 = iceil(X1);
+    }
+    b->alpha = 1;
+    sg = gc_on; sx0 = gc_x0; sy0 = gc_y0; sx1 = gc_x1; sy1 = gc_y1;
+    if (!gc_on) { gc_x0 = 0; gc_y0 = 0; gc_x1 = T.w; gc_y1 = T.h; }
+    if (c0 > gc_x0) gc_x0 = c0;
+    if (c1 < gc_x1) gc_x1 = c1;
+    gc_on = 1;
+    if (gc_x0 < gc_x1 && gc_y0 < gc_y1) {
+        PROF_PUSH(P_SPRSETUP);
+        draw_sprite_general_qw(spr, sub, b);
+        PROF_POP();
+    }
+    gc_on = sg; gc_x0 = sx0; gc_y0 = sy0; gc_x1 = sx1; gc_y1 = sy1;
+    return 1;
+}
+/* obj_afinal_body (the final form) draws each side's wall as three strips with the same destination, size and scale
+ * (texture offsets side, side + 60, side + 120) at alpha 0.5: with -lite only the third is drawn, opaque.  A strip is
+ * held back (the held copy's place: pc_on, drawn as before by gfx_flush when anything else draws or reads, or the frame
+ * ends) until the third with its destination comes; then the two held are dropped.  Calls that do not come so are drawn
+ * as before, in their order. */
+static struct { int n, spr; double sub; BlitArgs b[2]; uint64_t key[9]; double gxs, gys, gxo, gyo; } awp;
+static void awp_down(void) {
+    /* (pc_down: T is the target the strips were held for; the view transform theirs too) */
+    const double sxs = g_xs, sys = g_ys, sxo = g_xo, syo = g_yo;
+    const int n = awp.n, tr = dbits(sxs) != dbits(awp.gxs) || dbits(sys) != dbits(awp.gys) || dbits(sxo) != dbits(awp.gxo) ||
+                              dbits(syo) != dbits(awp.gyo);
+    int k;
+    awp.n = 0;
+    if (tr) gfx_set_transform(awp.gxs, awp.gys, awp.gxo, awp.gyo);
+    for (k = 0; k < n; k++) {
+        PROF_PUSH(P_SPRSETUP);
+        draw_sprite_general_qw(awp.spr, awp.sub, &awp.b[k]);
+        PROF_POP();
+    }
+    if (tr) gfx_set_transform(sxs, sys, sxo, syo);
+}
+static int asriel_final_wall(int spr, double sub, BlitArgs *b) {
+    uint64_t key[9];
+    if (!(b->alpha > 0) || !dzero(b->rot)) return 0;
+    key[0] = dbits(b->x); key[1] = dbits(b->y); key[2] = dbits(b->xs); key[3] = dbits(b->ys); key[4] = dbits(b->rw);
+    key[5] = dbits(b->rh); key[6] = dbits(b->rt); key[7] = dbits(b->alpha); key[8] = (uint64_t)b->col << 32 | (uint32_t)spr;
+    if (pc_on && pc_fn == awp_down && awp.n && pc_t.pix == T.pix && !memcmp(awp.key, key, sizeof key) &&
+        dbits(sub) == dbits(awp.sub)) {
+        if (awp.n == 1) { awp.b[1] = *b; awp.n = 2; return 1; }
+        /* the third: the two held strips are under it, whole - dropped; this one opaque */
+        pc_on = 0;
+        awp.n = 0;
+        b->alpha = 1;
+        PROF_PUSH(P_SPRSETUP);
+        draw_sprite_general_qw(spr, sub, b);
+        PROF_POP();
+        return 1;
+    }
+    gfx_flush();                                /* (whatever is held goes down first: the order of the calls) */
+    awp.n = 1;
+    awp.spr = spr;
+    awp.sub = sub;
+    awp.b[0] = *b;
+    memcpy(awp.key, key, sizeof key);
+    awp.gxs = g_xs; awp.gys = g_ys; awp.gxo = g_xo; awp.gyo = g_yo;
+    pc_t = T;
+    pc_fn = awp_down;
+    pc_on = 1;
+    return 1;
+}
+
 void gfx_flush(void) {
     int k;
     uint8_t *p;
@@ -4702,16 +5231,128 @@ static int line_int(double X0, double Y0, double dx, double dy, int steps, uint8
     }
     return 1;
 }
+#if UT_FIXED_PATHS
+/* An edge's x at a row's centre without doubles (the beams of Sans's Gaster Blasters: ~1000 edge rows a frame, ~750
+ * instructions of soft float each).  The double code's span end is ceil(fl(xx - 1/2)), xx = fl(xa + fl(t fl(xb - xa))),
+ * t = fl(fl(yc - ya) / fl(yb - ya)): within u (5 |xb - xa| + 2 |xx| + 1/2) of the exact value (u = 2^-53 and a little,
+ * the 387's double rounding included; t in [0, 1] for the edge's rows) - below 2^-35 for coordinates below 2^14.  Here
+ * the coordinates rounded to 2^-24 (each off by 2^-25 at most), the slope K = DX 2^24 / DY truncated, x at the edge's
+ * first row XA + (YC - YA) K / 2^24 (truncated) and then + K a row: off from the exact x by under 1/2 + 3/2 |k| (the
+ * rounded ends, |yb - ya| >= 1) + |DY| / 2^24 (K's truncation) + 1 (the start's) units of 2^-24.  A row's end is taken
+ * where x - 1/2 lies farther than that and the double code's error (pe_g units) from a whole number: there the double
+ * code's ceil is the same; else, and for an edge not so (shorter than a unit, coordinates from 2^14 on, |k| from 4096
+ * on), the double code itself.  An edge with xa and xb the same double: xx is xa at every row (t (xb - xa) is a zero).
+ * The span's ends are min and max of the edges' ceil(fl(xx - 1/2)) - ceil and the roundings are monotonic, so the same
+ * as ceil of the least and greatest xx. */
+static int64_t pe_x[64], pe_k[64];
+static int32_t pe_g[64], pe_c[64];
+static int8_t pe_m[64];                    /* 0: the double code, 1: the 2^-24 walk, 2: xa at every row (pe_c) */
+/* (a b) / 2^24 toward zero for a quotient below 2^63 (the 128-bit product from four 32 x 32 -> 64 products) */
+static int64_t mul_shr24(int64_t a, int64_t b) {
+    const int neg = (a < 0) != (b < 0);
+    const uint64_t x = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a, y = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;
+    const uint32_t xl = (uint32_t)x, xh = (uint32_t)(x >> 32), yl = (uint32_t)y, yh = (uint32_t)(y >> 32);
+    const uint64_t ll = (uint64_t)xl * yl, lh = (uint64_t)xl * yh, hl = (uint64_t)xh * yl, hh = (uint64_t)xh * yh;
+    const uint64_t mid = (ll >> 32) + (uint32_t)lh + (uint32_t)hl;
+    const uint64_t hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32), lo = (mid << 32) | (uint32_t)ll;
+    const uint64_t q = (hi << 40) | (lo >> 24);
+    return neg ? -(int64_t)q : (int64_t)q;
+}
+/* the double code's end for edge i (to vertex j) at row r */
+static int pf_xd(const double *px, const double *py, int i, int j, int r) {
+    const double yc = r + 0.5, ya = py[i], yb = py[j];
+    const double t = (yc - ya) / (yb - ya);
+    const double xx = px[i] + t * (px[j] - px[i]);
+    return iceil(xx - 0.5);
+}
+/* floor(2 y) and whether 2 y is a whole number, from the bits (|y| < 2^28; 0 otherwise) */
+static inline int y2fl(double y, int *m, int *whole) {
+    const uint64_t b = dbits(y);
+    const int e = (int)((b >> 52) & 0x7FF);
+    uint64_t mt, ip, fr;
+    int sh;
+    if (e >= 1023 + 28) return 0;                    /* |y| >= 2^28, inf, NaN */
+    if (e < 1023 - 2) {                              /* |2 y| < 1/2 */
+        const int z = !(b << 1);
+        *m = !z && (b >> 63) ? -1 : 0;
+        *whole = z;
+        return 1;
+    }
+    mt = (b & 0xFFFFFFFFFFFFFull) | (1ull << 52);    /* |2 y| = mt 2^(e - 1074) */
+    sh = 1074 - e;                                   /* 24 .. 53 */
+    ip = mt >> sh;
+    fr = mt & ((1ull << sh) - 1);
+    *m = (b >> 63) ? -(int)ip - (fr != 0) : (int)ip;
+    *whole = !fr;
+    return 1;
+}
+/* ceil(y - 1/2) exactly from y2fl's floor(2 y) and wholeness.  The double code's iceil(fl(y - 0.5)) is the same for
+ * y >= 1/4 (the difference is exact there: Sterbenz below 1, 1/2 a multiple of y's unit above); below, both are 0 or less */
+static inline int ceil_half(int m, int whole) { return whole ? m >> 1 : (m + 1) >> 1; }
+static void pf_edge(const double *px, const double *py, int i, int j, int es, int ee) {
+    const int64_t LIM = (int64_t)1 << 38;  /* 2^14 */
+    int64_t XA, YA, XB, YB, DX, DY, K, aK, aDY, g;
+    pe_m[i] = 0;
+    if (es >= ee) return;
+    if (dbits(px[i]) == dbits(px[j]) && ((dbits(px[i]) >> 52) & 0x7FF) != 0x7FF) {
+        int m, wh;
+        /* (x >= 1/4: ceil(x - 1/2) exactly, the double code's) */
+        if (UT_FIXED_PATHS && !(dbits(px[i]) >> 63) && dbits(px[i]) >= 0x3FD0000000000000ull && y2fl(px[i], &m, &wh))
+            pe_c[i] = ceil_half(m, wh);
+        else pe_c[i] = iceil(px[i] - 0.5);
+        SELFCHECK(pe_c[i] == iceil(px[i] - 0.5), "polygon's upright edge");
+        pe_m[i] = 2;
+        return;
+    }
+    if (!dfixn(px[i], 24, &XA) || !dfixn(py[i], 24, &YA) || !dfixn(px[j], 24, &XB) || !dfixn(py[j], 24, &YB)) return;
+    if (XA <= -LIM || XA >= LIM || YA <= -LIM || YA >= LIM || XB <= -LIM || XB >= LIM || YB <= -LIM || YB >= LIM) return;
+    DX = XB - XA;
+    DY = YB - YA;
+    aDY = DY < 0 ? -DY : DY;
+    if (aDY < ((int64_t)1 << 24)) return;
+    K = (DX * ((int64_t)1 << 24)) / DY;
+    aK = K < 0 ? -K : K;
+    if (aK >= ((int64_t)1 << 36)) return;
+    g = 8 + 2 * (aK >> 24) + (aDY >> 24);
+    if (g >= ((int64_t)1 << 22)) return;
+    pe_x[i] = XA + mul_shr24(((int64_t)(2 * es + 1) << 23) - YA, K);
+    pe_k[i] = K;
+    pe_g[i] = (int32_t)g;
+    pe_m[i] = 1;
+}
+#endif
 void fill_poly_fb(const double *px, const double *py, int n, uint8_t ci, int a256) {
     double miny = 1e30, maxy = -1e30;
-    int i, r, r0, r1;
+    int i, r, r0, r1, yi = 0;
+#if UT_FIXED_PATHS
+    static int ym[64], yw[64];
+#endif
     if (g_flite_draw && !gc_on && !pf_cap && fill_poly_int(px, py, n, ci, a256)) return;
-    for (i = 0; i < n; i++) {
-        if (py[i] < miny) miny = py[i];
-        if (py[i] > maxy) maxy = py[i];
+#if UT_FIXED_PATHS
+    /* (the rows from y's bits: |y| < 2^28 - then finite, and the double comparisons are the bits' order) */
+    if (n <= 64) {
+        int lo = 0, hi = 0;
+        for (yi = 1, i = 0; i < n && yi; i++) yi = y2fl(py[i], &ym[i], &yw[i]);
+        if (yi) {
+            for (i = 1; i < n; i++) {
+                if (dbl_less_fin(&py[i], &py[lo])) lo = i;
+                if (dbl_less_fin(&py[hi], &py[i])) hi = i;
+            }
+            r0 = ceil_half(ym[lo], yw[lo]);
+            r1 = ceil_half(ym[hi], yw[hi]);
+            SELFCHECK((r0 < 0 ? 0 : r0) == (iceil(py[lo] - 0.5) < 0 ? 0 : iceil(py[lo] - 0.5)) &&
+                      (r1 <= 0 ? 0 : r1) == (iceil(py[hi] - 0.5) <= 0 ? 0 : iceil(py[hi] - 0.5)), "polygon's rows");
+        }
     }
-    r0 = iceil(miny - 0.5);
-    r1 = iceil(maxy - 0.5);
+#endif
+    if (!yi) {
+        for (i = 0; i < n; i++) {
+            if (py[i] < miny) miny = py[i];
+            if (py[i] > maxy) maxy = py[i];
+        }
+        r0 = iceil(miny - 0.5);
+        r1 = iceil(maxy - 0.5);
+    }
     if (r0 < 0) r0 = 0;
     if (r1 > T.h) r1 = T.h;
     /* restricted to a rectangle (dr.c): only its rows (hspan would cut the others; each row's span is the same) */
@@ -4726,13 +5367,50 @@ void fill_poly_fb(const double *px, const double *py, int n, uint8_t ci, int a25
             /* within the drawn rows: an edge's rows run from the first row with lo <= r + 0.5 to the first with
              * hi <= r + 0.5 (poly_first_row); that depends on the y alone, so it is found once per vertex (each
              * vertex ends two edges) */
-            for (i = 0; i < n; i++) fr[i] = poly_first_row(py[i], r0, r1);
+#if UT_FIXED_PATHS
+            if (yi)
+                for (i = 0; i < n; i++) {
+                    /* (the first row with y <= r + 1/2 is ceil(y - 1/2), within [r0, r1]) */
+                    const int a = ceil_half(ym[i], yw[i]);
+                    fr[i] = a < r0 ? r0 : a > r1 ? r1 : a;
+                    SELFCHECK(fr[i] == poly_first_row(py[i], r0, r1), "polygon vertex's first row");
+                }
+            else
+#endif
+                for (i = 0; i < n; i++) fr[i] = poly_first_row(py[i], r0, r1);
             for (i = 0; i < n; i++) {
                 int j = (i + 1) % n;
-                if (py[i] < py[j]) { es[i] = fr[i]; ee[i] = fr[j]; }          /* lo = py[i], hi = py[j] */
-                else if (py[j] < py[i]) { es[i] = fr[j]; ee[i] = fr[i]; }     /* lo = py[j], hi = py[i] */
+                const int lt = yi ? dbl_less_fin(&py[i], &py[j]) : py[i] < py[j], gt = yi ? dbl_less_fin(&py[j], &py[i]) : py[j] < py[i];
+                if (lt) { es[i] = fr[i]; ee[i] = fr[j]; }                       /* lo = py[i], hi = py[j] */
+                else if (gt) { es[i] = fr[j]; ee[i] = fr[i]; }                  /* lo = py[j], hi = py[i] */
                 else es[i] = ee[i] = 0;                                       /* horizontal (or nan): never */
+#if UT_FIXED_PATHS
+                pf_edge(px, py, i, j, es[i], ee[i]);
+#endif
             }
+#if UT_FIXED_PATHS
+            for (r = r0; r < r1; r++) {
+                int a = 0x7FFFFFFF, b = -0x7FFFFFFF, any = 0;
+                for (i = 0; i < n; i++) {
+                    int v;
+                    if (r < es[i] || r >= ee[i]) continue;
+                    if (pe_m[i] == 1) {
+                        const int64_t z = pe_x[i] - ((int64_t)1 << 23);
+                        const uint32_t f = (uint32_t)z & 0xFFFFFFu, g = (uint32_t)pe_g[i];
+                        pe_x[i] += pe_k[i];
+                        if (f - g <= 0xFFFFFFu - 2 * g) v = (int)(z >> 24) + 1;
+                        else v = pf_xd(px, py, i, i + 1 < n ? i + 1 : 0, r);
+                    } else if (pe_m[i] == 2) v = pe_c[i];
+                    else v = pf_xd(px, py, i, i + 1 < n ? i + 1 : 0, r);
+                    SELFCHECK(v == pf_xd(px, py, i, i + 1 < n ? i + 1 : 0, r), "polygon edge's end at a row");
+                    if (v < a) a = v;
+                    if (v > b) b = v;
+                    any = 1;
+                }
+                if (any) PF_SPAN(r, a, b);
+            }
+#else
+            /* (the 387 program: the double code - DOSBox counts an x87 instruction as one) */
             for (r = r0; r < r1; r++) {
                 double yc = r + 0.5, xl = 1e30, xr = -1e30;
                 for (i = 0; i < n; i++) {
@@ -4749,6 +5427,7 @@ void fill_poly_fb(const double *px, const double *py, int n, uint8_t ci, int a25
                 }
                 if (xl <= xr) PF_SPAN(r, iceil(xl - 0.5), iceil(xr - 0.5));
             }
+#endif
             return;
         }
     }
@@ -4768,15 +5447,50 @@ void fill_poly_fb(const double *px, const double *py, int n, uint8_t ci, int a25
     }
 }
 
+#if UT_FIXED_PATHS
+/* v * 2^k + o (o whole) as the doubles give it, from the bits: the product by the exponent (v normal, the result too, or
+ * a zero), the sum where o is 0 (a zero becomes +0) or dbl_add_int can; 0 where it cannot */
+static inline int vt_exact(double v, int k, int o, double *out) {
+    uint64_t b = dbits(v);
+    const int e = (int)((b >> 52) & 0x7FF);
+    double t;
+    if (b << 1) {
+        if (e == 0 || e == 0x7FF || e + k <= 0 || e + k >= 0x7FF) return 0;
+        b += (uint64_t)(int64_t)k << 52;
+    }
+    memcpy(&t, &b, 8);
+    if (!(b << 1)) {
+        if (o < -SMALL_INT_MAX || o > SMALL_INT_MAX) return 0;
+        *out = o ? int_dbl(o) : 0.0;
+        return 1;
+    }
+    if (o && !dbl_add_int(&t, o)) return 0;
+    *out = t;
+    return 1;
+}
+#endif
 void prim_poly(const double *x, const double *y, int n, uint32_t col, double alpha) {
     double px[64], py[64];
     int i;
+#if UT_FIXED_PATHS
+    int kx, nx, ky, ny, ix, iy, vok;
+#endif
     if (g_null_render) return;
     if (dr_rec && T.pix == g_screen.pix) { dr_op_poly(x, y, n, col, alpha); return; }
     if (g_lcell_on && T.pix == g_screen.pix && n > 0) lcell_pts(x, y, n, 1, 1);
     if (n > 64) n = 64;
     if (alpha <= 1.0 / 64) return;
+#if UT_FIXED_PATHS
+    /* (the view's transform by the bits: scales powers of two, offsets whole - the battles' x 0.5) */
+    vok = dpow2(g_xs, &kx, &nx) && !nx && dpow2(g_ys, &ky, &ny) && !ny && dbl_get_int(&g_xo, &ix) && dbl_get_int(&g_yo, &iy);
+#endif
     for (i = 0; i < n; i++) {
+#if UT_FIXED_PATHS
+        if (vok && vt_exact(x[i], kx, ix, &px[i]) && vt_exact(y[i], ky, iy, &py[i])) {
+            SELFCHECK(dbits(px[i]) == dbits(x[i] * g_xs + g_xo) && dbits(py[i]) == dbits(y[i] * g_ys + g_yo), "polygon vertex");
+            continue;
+        }
+#endif
         px[i] = x[i] * g_xs + g_xo;
         py[i] = y[i] * g_ys + g_yo;
     }
@@ -4790,6 +5504,83 @@ static void plot_fb(int x, int y, uint8_t ci, int a) {
     else { blend_setup(a); T.pix[y * T.w + x] = blend_idx(ci, T.pix[y * T.w + x], a); }
 }
 
+#if UT_FIXED_PATHS
+/* prim_line's points without doubles: the double code's point i is floor(fl(X0 + fl(dx fl(i / steps)))) (y alike),
+ * within u (3 |dx| + |X0|) < 2^-37 of the exact X0 + dx i / steps for |X0| < 2^14, |dx| < 2^15.  Here X0 and dx rounded
+ * to 2^-32 (each off by half a unit at most) and dx i / steps stepped exactly (K = floor(DX / steps) a step, the
+ * remainder R counted in acc): the value (X0' + q) + acc / steps, under 1.04 units from the exact one.  Where X0' + q is
+ * 2 units or more above a whole number and 3 or more below the next, its floor is the double code's; else the double
+ * code (Asriel's final form: the trails' lines, ~300 points a frame, ~70 instructions of soft float each) */
+/* Two kinds of coordinate are whole numbers at every point, where the guard above sends each to the doubles: dx = 0
+ * (the value is X0 at every point: fl(0 t) is a zero) and the long side of a line between whole points, |dx| = steps
+ * with X0 whole (Mettaton's ratings graph: ~250 points a frame).  There the double code's sum is fl(X0 + p_i) with p_i
+ * = fl(dx fl(i / steps)) = +-(i + d_i), d_i the product's tiny distance from i (0 or an ulp or two: kept by steps, made
+ * by the double code itself once a steps); its floor is X0 +- i where d_i = 0, else nw_floor(+-i, +-d_i, X0) */
+typedef struct { int64_t x, k, r, acc; int mode, cv, sg, i, xw; const double *d; double X0; } LnAx;
+static struct { int steps; double d[257]; } lnp[8];
+static unsigned lnp_n;
+static const double *ln_ptab(int steps) {
+    int k, i;
+    for (k = 0; k < 8; k++) if (lnp[k].steps == steps) return lnp[k].d;
+    k = (int)(lnp_n++ & 7);
+    lnp[k].steps = steps;
+    for (i = 0; i <= steps; i++) {
+        const double t = (double)i / steps;
+        lnp[k].d[i] = steps * t - i;                /* (exact: within an ulp or two of i) */
+    }
+    return lnp[k].d;
+}
+static int ln_ax(LnAx *a, double X0, double dx, int steps) {
+    int64_t X, D;
+    if (!dfixn(X0, 32, &X) || !dfixn(dx, 32, &D)) return 0;
+    if (X <= -((int64_t)1 << 46) || X >= ((int64_t)1 << 46) || D <= -((int64_t)1 << 47) || D >= ((int64_t)1 << 47)) return 0;
+    a->mode = 0;
+    a->i = 0;
+    if (!(dbits(dx) << 1)) {
+        if (!dfloor_i(X0, &a->cv)) return 0;
+        a->mode = 1;
+        return 1;
+    }
+    if (steps <= 256 && dbits(dx) << 1 == dbits(int_dbl(steps)) << 1 && dbl_get_int(&X0, &a->xw) &&
+        a->xw > -(1 << 20) && a->xw < (1 << 20)) {
+        a->mode = 2;
+        a->sg = (int)(dbits(dx) >> 63) ? -1 : 1;
+        a->d = ln_ptab(steps);
+        a->X0 = X0;
+        return 1;
+    }
+    a->x = X;
+    a->k = D / steps;
+    a->r = D - a->k * steps;
+    if (a->r < 0) { a->k--; a->r += steps; }       /* floor: 0 <= r < steps */
+    a->acc = 0;
+    return 1;
+}
+/* the floor at the current point, 0x80000000 where the double code must say; then the next point */
+static inline int32_t ln_ax_next(LnAx *a, int steps) {
+    if (a->mode) {
+        const int i = a->i++;
+        uint64_t b;
+        double p1, p2;
+        int f;
+        if (a->mode == 1) return a->cv;
+        b = dbits(a->d[i]);
+        if (!(b << 1)) return a->xw + a->sg * i;
+        if (a->sg < 0) b ^= 1ull << 63;
+        memcpy(&p2, &b, 8);
+        p1 = int_dbl(a->sg * i);
+        return nw_floor(p1, p2, a->X0, &f) ? f : (int32_t)0x80000000;
+    }
+    {
+        const uint32_t f = (uint32_t)(uint64_t)a->x;
+        const int32_t v = (f >= 2u && f <= 0xFFFFFFFCu) ? (int32_t)(a->x >> 32) : (int32_t)0x80000000;
+        a->x += a->k;
+        a->acc += a->r;
+        if (a->acc >= steps) { a->acc -= steps; a->x++; }
+        return v;
+    }
+}
+#endif
 void prim_line(double x1, double y1, double x2, double y2, uint32_t col, double alpha) {
     uint8_t ci;
     int a, steps, i;
@@ -4806,6 +5597,33 @@ void prim_line(double x1, double y1, double x2, double y2, uint32_t col, double 
     if (alpha <= 1.0 / 64) return;
     if (steps < 1) steps = 1;
     if (g_flite_draw && th <= 1.01 && !dr_dry && line_int(X0, Y0, dx, dy, steps, ci, a)) return;
+#if UT_FIXED_PATHS
+    {
+        LnAx lx, ly;
+        const int fx = steps <= (1 << 15) && ln_ax(&lx, X0, dx, steps) && ln_ax(&ly, Y0, dy, steps);
+        const int thin = th <= 1.01;                  /* (once a line: a comparison of soft float) */
+        for (i = 0; i <= steps; i++) {
+            int px, py;
+            if (fx) {
+                const int32_t ax = ln_ax_next(&lx, steps), ay = ln_ax_next(&ly, steps);
+                px = ax != (int32_t)0x80000000 ? ax : ifloor(X0 + dx * ((double)i / steps));
+                py = ay != (int32_t)0x80000000 ? ay : ifloor(Y0 + dy * ((double)i / steps));
+                SELFCHECK(px == ifloor(X0 + dx * ((double)i / steps)) && py == ifloor(Y0 + dy * ((double)i / steps)), "line point");
+            } else {
+                double t = (double)i / steps;
+                px = ifloor(X0 + dx * t);
+                py = ifloor(Y0 + dy * t);
+            }
+            if (thin) plot_fb(px, py, ci, a);
+            else {
+                int ox, oy, tt = (int)th;
+                for (oy = 0; oy < tt; oy++)
+                    for (ox = 0; ox < tt; ox++) plot_fb(px + ox, py + oy, ci, a);
+            }
+        }
+        return;
+    }
+#endif
     for (i = 0; i <= steps; i++) {
         double t = (double)i / steps;
         int px = ifloor(X0 + dx * t), py = ifloor(Y0 + dy * t);
