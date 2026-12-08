@@ -93,12 +93,12 @@ Exact:
   x87 instruction as one and the integer walk made asf256 10.6 ms slower there;
 - blended turned sprites by their own walk (c07a75c; Glyde's shots, no faster).
 Harness, ms a frame (387 / no FPU):
-- 386 options: asr255 1052 -> 278 / 1138 -> 336, asf256 286 -> 183 / 540 -> 258, sans95 178 -> 65 / 1080 -> 105, mex81 61 ->
-  62 / 114 -> 92, neo94 85 -> 79 / 92 -> 86, muf56 44 -> 44 / 76 -> 59, undx92 54 -> 54 / 80 -> 68; unchanged within ~1 ms:
-  gly135 179 / 232, mem85 34 / 95, rip90 59 / 93, asg100 65 / 89, dust24 34 / 41, tor22 28 / 33, nap20t 24 / 38, nap20b
-  23 / 30.
-- Default options: asr255d 1041 -> 984 / 1127 -> 1071, asf256d 171 -> 171 / 195 -> 187, asg100d 69 / 144, dust24d 56 / 70
-  (sans95d's frames 1450-1510 come before the blasters in the default game: 33 / 42 in both).
+- 386 options: asr255 1052 -> 278 / 1138 -> 336, asf256 286 -> 183 / 540 -> 258, sans95 178 -> 65 / 1080 -> 105, mex81
+  61 -> 62 / 114 -> 92, neo94 85 -> 79 / 92 -> 86, muf56 44 -> 44 / 76 -> 59, undx92 54 -> 54 / 80 -> 68; unchanged
+  within ~1 ms: gly135 179 / 232, mem85 34 / 95, rip90 59 / 93, asg100 65 / 89, dust24 34 / 41, tor22 28 / 33, nap20t
+  24 / 38, nap20b 23 / 30.
+- Default options: asr255d 1041 -> 984 / 1127 -> 1071, asf256d 171 -> 171 / 195 -> 187, asg100d 69 / 144, dust24d 56 /
+  70 (sans95d's frames 1450-1510 come before the blasters in the default game: 33 / 42 in both).
 Checks against 6.35's engine (run_636.sh):
 - hc: default, portable and -nonative 592/592 identical.
 - With the 386 options and the state switches: the states identical in all 592, and the pictures too, except
