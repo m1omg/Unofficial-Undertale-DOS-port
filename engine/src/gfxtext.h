@@ -5,8 +5,11 @@
  * runs otherwise is exactly what it was. */
 /* a glyph image's top-left corner lands at (dx, dy) on the target (target pixels; the glyph's
  * own pixels are half a target pixel): its half-size copy, cells rounded to whole pixels */
-static void TX(draw_glyph_half)(const GlyphHalf *gh, const GlyphImg *gi, double dx, double dy, uint8_t fixed, int a256) {
-    int cx = (int)floor(2 * dx + 0.5) + 1 - gh->px, cy = (int)floor(2 * dy + 0.5) + 1 - gh->py, X, Y;
+/* (c2x, c2y: floor(2 dx + 0.5), floor(2 dy + 0.5) for dx = gx g_xs + g_xo, dy alike - the corner in half pixels, from the
+ * caller's doubles or its exact fixed-point values) */
+static void TX(draw_glyph_half)(const GlyphHalf *gh, const GlyphImg *gi, int c2x, int c2y, double gx, double gy,
+                                uint8_t fixed, int a256) {
+    int cx = c2x + 1 - gh->px, cy = c2y + 1 - gh->py, X, Y;
     cx = cx >= 0 ? cx / 2 : -((1 - cx) / 2);    /* floor(./2) */
     cy = cy >= 0 ? cy / 2 : -((1 - cy) / 2);
     if (g_text_measure) {
@@ -23,7 +26,8 @@ static void TX(draw_glyph_half)(const GlyphHalf *gh, const GlyphImg *gi, double 
     int rec = 0;
     if (w200_glyph_half(gh, cx, cy, fixed, a256)) return;
 #else
-    int rec = g_sharp_on && a256 >= 256 && T.pix == g_fb320 && sharp_record(gh, gi, cx, cy, dx, dy, fixed);
+    int rec = g_sharp_on && a256 >= 256 && T.pix == g_fb320 &&
+              sharp_record(gh, gi, cx, cy, gx * g_xs + g_xo, gy * g_ys + g_yo, fixed);   /* (its dx, dy: only here) */
 #endif
     if (gc_on) {
         /* dr.c: drawn again within [gc_x0, gc_x1) x [gc_y0, gc_y1) only - each pixel is its own (the mask's, or a
@@ -235,7 +239,7 @@ static void TX(draw_text_raw_body)(double x, double y, const char *s, double xs,
     if (!f || f->gfx < 0) return;
     fxm = UT_FIXED_PATHS && dzero(rot) && dpow2(xs, &kxs, &nxs) && dpow2(ys, &kys, &nys) && dfix(x, &fxx) && dfix(y, &fyy);
     /* half-size text: the filtered glyph copies above (alpha as the blit would take it) */
-    half = !g_thin_text && (rot == 0 || fmod(rot, 360.0) == 0) && xs * g_xs == 0.5 && ys * g_ys == 0.5;
+    half = !g_thin_text && (dzero(rot) || fmod(rot, 360.0) == 0) && dmul_half(xs, g_xs) && dmul_half(ys, g_ys);
     if (half) {
         if (UT_FIXED_PATHS && done(alpha)) ha256 = 256;
         else {
@@ -258,7 +262,7 @@ static void TX(draw_text_raw_body)(double x, double y, const char *s, double xs,
             if (*p == '\n' || (*p == '#' && (p == s || p[-1] != '\\'))) { lrf = NULL; break; }
     /* its pen positions in fixed point too when the view transform is exact */
     lrx = lrf && fxm && dpow2(g_xs, &kgx, &ngx) && !ngx && dpow2(g_ys, &kgy, &ngy) && !ngy && dfix(g_xo, &gxo) && dfix(g_yo, &gyo);
-    if (rot != 0) {
+    if (!dzero(rot)) {                       /* (rot != 0, a NaN too, from the bits) */
         double rad = rot * M_PI / 180.0;
         ca = cos(rad);
         sa = sin(rad);
@@ -330,12 +334,15 @@ static void TX(draw_text_raw_body)(double x, double y, const char *s, double xs,
             }
             if (gl->w > 0 && gl->h > 0) {
                 double gx, gy;
+                int64_t gxf = 0, gyf = 0;
                 g_st_tglyphs++;
                 if (fxm) {
                     /* gx = x + lx * 1 + ly * 0, gy = y - lx * 0 + ly * 1: exact sums */
                     int64_t lxf = fx_scale((int64_t)(cxi + gl->offset) * FX_ONE, kxs), lyf = fx_scale(fly, kys);
-                    gx = fx_to_d(fxx + (nxs ? -lxf : lxf));
-                    gy = fx_to_d(fyy + (nys ? -lyf : lyf));
+                    gxf = fxx + (nxs ? -lxf : lxf);
+                    gyf = fyy + (nys ? -lyf : lyf);
+                    gx = fx_to_d(gxf);
+                    gy = fx_to_d(gyf);
                 } else {
                     /* (cx + offset: a whole number, -0 + offset as offset) */
                     double lx = tx_int_dbl(cxi + gl->offset) * xs, ly = ly_line;
@@ -362,8 +369,19 @@ static void TX(draw_text_raw_body)(double x, double y, const char *s, double xs,
                 if (half && gimgs && gl >= f->glyphs && gl < f->glyphs + f->nglyphs && gimgs[gl - f->glyphs].pix) {
                     /* the glyph rectangle's corner: x * g_xs + g_xo (ox = the rectangle's left) */
                     const GlyphImg *gi = &gimgs[gl - f->glyphs];
-                    TX(draw_glyph_half)(glyph_half((int)(f - G.font), f, (int)(gl - f->glyphs), gi), gi,
-                                    gx * g_xs + g_xo, gy * g_ys + g_yo, hfixed, ha256);
+                    int c2x, c2y;
+                    if (fxm && gt_fixed()) {
+                        /* floor(2 (gx g_xs + g_xo) + 0.5) in fixed point: the doubles' values are exact here (fixed.h) -
+                         * the same numbers without four products, four sums and two floors of soft float a glyph */
+                        c2x = fx_floor(fx_scale(fx_scale(gxf, gt_kx) + gt_xo, 1) + FX_HALF);
+                        c2y = fx_floor(fx_scale(fx_scale(gyf, gt_ky) + gt_yo, 1) + FX_HALF);
+                        SELFCHECK(c2x == (int)floor(2 * (gx * g_xs + g_xo) + 0.5) && c2y == (int)floor(2 * (gy * g_ys + g_yo) + 0.5), "glyph corner");
+                    } else {
+                        c2x = (int)floor(2 * (gx * g_xs + g_xo) + 0.5);
+                        c2y = (int)floor(2 * (gy * g_ys + g_yo) + 0.5);
+                    }
+                    TX(draw_glyph_half)(glyph_half((int)(f - G.font), f, (int)(gl - f->glyphs), gi), gi, c2x, c2y, gx, gy,
+                                        hfixed, ha256);
                 } else if (g_text_measure) {
                     /* (dr.c: a glyph blit, exact within rectangles - unrotated, power-of-two scales, exact values - and
                      * its box; else the text is not measured) */

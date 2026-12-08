@@ -739,6 +739,7 @@ int obj_is_a(int obj, int ancestor);
 void inst_purge(void);
 void inst_set_speed(Instance *in, double spd);
 void inst_set_direction(Instance *in, double dir);
+void inst_set_direction_only(Instance *in, double dir);  /* (inst.c: hspeed and vspeed not made - see there) */
 void inst_set_hspeed(Instance *in, double hs);
 void inst_set_vspeed(Instance *in, double vs);
 void inst_set_hv(Instance *in, double hs, double vs);    /* both at once */

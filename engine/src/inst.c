@@ -658,7 +658,8 @@ void inst_set_hv(Instance *in, double h, double v) {
 void inst_set_hspeed(Instance *in, double v) { inst_set_hv(in, v, in->vspeed); }
 void inst_set_vspeed(Instance *in, double v) { inst_set_hv(in, in->hspeed, v); }
 void inst_set_speed(Instance *in, double v) { *inst_speed(in) = v; upd_from_sd(in); }
-void inst_set_direction(Instance *in, double v) {
+/* a direction as the builtin keeps it: fmod(v, 360), 360 added below 0 */
+static double dir_norm(double v) {
     /* 0 <= v < 360 (360 is 40768000 00000000) is left as it is by the lines below */
     if (!(UT_FIXED_PATHS && DBL_HI(&v) < 0x40768000u)) {
         int64_t f;
@@ -691,9 +692,16 @@ void inst_set_direction(Instance *in, double v) {
             if (v < 0) v += 360;
         }
     }
-    *inst_direction(in) = v;
+    return v;
+}
+void inst_set_direction(Instance *in, double v) {
+    *inst_direction(in) = dir_norm(v);
     upd_from_sd(in);
 }
+/* inst_set_direction without hspeed and vspeed made: only where nothing reads them before the next inst_set_direction
+ * (or another call that makes them) - a writer turned by a letter's angle and straight back, its motion not read in
+ * between (natives.c) */
+void inst_set_direction_only(Instance *in, double v) { *inst_direction(in) = dir_norm(v); }
 
 /* detach/attach (used for persistent room storage) */
 void inst_detach(Instance *in) {

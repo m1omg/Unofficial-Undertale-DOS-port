@@ -296,6 +296,9 @@ static int opt_statenodust;   /* -statenodust (test): the state without the dust
                                * Scenery: Reduced leaves out at creation (natives.c, spec 078) */
 static int opt_statenoember;  /* -statenoember (test): the state without Asgore's embers (obj_orangeparticle), which
                                * Scenery: Reduced leaves out at creation (natives.c, spec 080) */
+static int opt_statenomercypart;  /* -statenomercypart (test): the state without the MERCY button's pieces
+                                   * (obj_mercybutton_part), which Scenery: Reduced removes once they can never be seen
+                                   * again (natives.c, spec 081) */
 static uint32_t st_mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
 static uint32_t st_val(const RValue *v, int depth) {
     uint32_t h = 2166136261u;
@@ -356,15 +359,18 @@ static void state_dump(int full) {
         decor = (uint8_t *)xcalloc((size_t)G.nobj, 1);
         for (k = 0; k < (int)(sizeof nm / sizeof nm[0]); k++) { int o = find_object(nm[k]); if (o >= 0) decor[o] = 1; }
     }
-    static int dust_obj = -2, ember_obj = -2;
+    static int dust_obj = -2, ember_obj = -2, mpart_obj = -2;
     if (dust_obj == -2) dust_obj = opt_statenodust ? find_object("obj_whtpxlgrav") : -1;
     if (ember_obj == -2) ember_obj = opt_statenoember ? find_object("obj_orangeparticle") : -1;
-    for (in = g_inst_first; in; in = in->next) if ((dust_obj < 0 || in->obj != dust_obj) && (ember_obj < 0 || in->obj != ember_obj)) n++;
+    if (mpart_obj == -2) mpart_obj = opt_statenomercypart ? find_object("obj_mercybutton_part") : -1;
+    for (in = g_inst_first; in; in = in->next)
+        if ((dust_obj < 0 || in->obj != dust_obj) && (ember_obj < 0 || in->obj != ember_obj) && (mpart_obj < 0 || in->obj != mpart_obj)) n++;
     for (in = g_inst_first; in; in = in->next) {
         uint32_t hv = 0, hf = 2166136261u;
         if (decor && opt_stategame && decor[in->obj]) continue;
         if (dust_obj >= 0 && in->obj == dust_obj) continue;
         if (ember_obj >= 0 && in->obj == ember_obj) continue;
+        if (mpart_obj >= 0 && in->obj == mpart_obj) continue;
         const double *fl[] = {&in->x, &in->y, &in->xprevious, &in->yprevious, &in->xstart, &in->ystart, &in->hspeed,
                               &in->vspeed, &in->friction, &in->gravity, &in->gravity_direction, &in->image_index,
                               &in->image_speed, &in->image_xscale, &in->image_yscale, &in->image_angle, &in->image_alpha,
@@ -806,6 +812,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-stategame")) opt_stategame = 1;
         else if (!strcmp(argv[i], "-statenodust")) opt_statenodust = 1;
         else if (!strcmp(argv[i], "-statenoember")) opt_statenoember = 1;
+        else if (!strcmp(argv[i], "-statenomercypart")) opt_statenomercypart = 1;
         else if (!strcmp(argv[i], "-pinvar") && i + 1 < argc) { if (npin_args < NPIN) pin_args[npin_args++] = argv[i + 1]; i++; }
         else if (!strcmp(argv[i], "-skipuntil") && i + 1 < argc) opt_skipuntil = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-statfrom") && i + 1 < argc) opt_statfrom = atoi(argv[++i]);

@@ -1445,6 +1445,7 @@ static void fx_range(const int64_t *a, int64_t off, int64_t lo, int64_t hi, int 
 typedef struct {
     uint64_t k[5];                /* bits of rot, xs, ys, g_xs, g_ys */
     int used, ok, fx;             /* ok: |det| not below 1e-12; fx: the fixed-point entries hold */
+    int dbl;                      /* m.. and i.. made (else only the fixed-point entries: rot_xf_int) */
     double m00, m01, m10, m11, i00, i01, i10, i11;
     int64_t d00, d01, d10, d11;   /* i.. * 2^32 rounded: the walk's steps */
     int32_t e00, e01, e10, e11;   /* i.. * 2^24 rounded: the 8.24 walk's steps */
@@ -1587,6 +1588,83 @@ static int64_t mul_shr(int64_t a, int64_t b, int sh) {
     return neg ? -r : r;
 }
 #endif
+/* a transform's doubles: blit_image_q's arithmetic, operation for operation (the sine and cosine from bi_core.c's memo
+ * and one shared reduction - the library's bits) */
+static void rot_xf_dbl(RotXf *e, double rot, double xs, double ys, double gxs, double gys) {
+    double rad = rot * M_PI / 180.0, ca, sa;
+    void gm_sincos(double x, double *sn, double *cs);
+    gm_sincos(rad, &sa, &ca);
+    double m00 = ca * xs * gxs, m01 = sa * ys * gxs;
+    double m10 = -sa * xs * gys, m11 = ca * ys * gys;
+    double det = m00 * m11 - m01 * m10;
+    e->m00 = m00; e->m01 = m01; e->m10 = m10; e->m11 = m11;
+    e->ok = !(fabs(det) < 1e-12);
+    e->dbl = 1;
+    if (!e->ok) return;
+    e->i00 = m11 / det; e->i01 = -m01 / det; e->i10 = -m10 / det; e->i11 = m00 / det;
+}
+#if UT_FIXED_PATHS
+/* ---- the fixed-point entries without doubles (the no-FPU program: a turned sprite whose angle changes every frame -
+ * Napstablook's tears, Asgore's spear - made its transform anew each time, ~2500 instructions of soft float).
+ * The walk needs its steps and start within a small part of its margin of the double code's own values (above: the
+ * start within a few units of 2^-32, the steps within half a unit and a little): entries within 2^-40 of the double
+ * code's leave the walk's decisions as they were, and the pixels near a whole number are the double code's itself,
+ * its doubles made only then (rot_px).  sin and cos of the angle in degrees: the angle to 2^-40 of a degree, reduced
+ * modulo 360 exactly, Taylor series on [0, 45] degrees to x^15 / 15! and x^16 / 16! in 2^-62 - within 2^-46.8 of the
+ * true values (tested against the C library over 4 million angles); the entries ca / (xs g_xs) etc. from the
+ * reciprocals of the scales (one double division each, kept for the last few scales): within 2^-40.5 of the double
+ * code's for scales from 1/16 to 16 and view scales from 1/4 to 4. */
+/* (isc_sincos_deg and its products: fixed.h) */
+/* 1 / v by its bits, kept for the last few v (a swarm's tears share their scales) */
+static double rot_rcp(double v) {
+    static uint64_t kb[4];
+    static double kr[4];
+    static unsigned kn;
+    const uint64_t b = dbits(v);
+    unsigned i;
+    for (i = 0; i < 4; i++) if (kb[i] == b && kb[i]) return kr[i];
+    i = kn++ & 3;
+    kb[i] = b;
+    kr[i] = 1.0 / v;
+    return kr[i];
+}
+static int rot_xf_int(RotXf *e, double rot, double xs, double ys) {
+    int kx, ky, nx, ny;
+    int64_t s62, c62, X1, X2, Y1, Y2, A1, A2, B1, B2;
+    const uint32_t ex = (uint32_t)(dbits(xs) >> 52) & 0x7FF, ey = (uint32_t)(dbits(ys) >> 52) & 0x7FF;
+    if (!dpow2(g_xs, &kx, &nx) || !dpow2(g_ys, &ky, &ny) || nx || ny) return 0;
+    if (ex < 1023 - 4 || ex >= 1023 + 4 || ey < 1023 - 4 || ey >= 1023 + 4) return 0;    /* |xs|, |ys| in [1/16, 16) */
+    if (!isc_sincos_deg(rot, &s62, &c62)) return 0;
+    {
+        const double rx = rot_rcp(xs), ry = rot_rcp(ys);
+        /* xs g_xs, xs g_ys, ys g_xs, ys g_ys and their reciprocals in 2^-56 (each below 64) */
+        if (!dfixn(xs, 56 + kx, &X1) || !dfixn(xs, 56 + ky, &X2) || !dfixn(ys, 56 + kx, &Y1) || !dfixn(ys, 56 + ky, &Y2) ||
+            !dfixn(rx, 56 - kx, &A1) || !dfixn(rx, 56 - ky, &A2) || !dfixn(ry, 56 - kx, &B1) || !dfixn(ry, 56 - ky, &B2))
+            return 0;
+    }
+    /* m00 = ca xs g_xs, m01 = sa ys g_xs, m10 = -sa xs g_ys, m11 = ca ys g_ys; the inverse (its determinant is
+     * xs ys g_xs g_ys): i00 = ca / (xs g_xs), i01 = -sa / (xs g_ys), i10 = sa / (ys g_xs), i11 = ca / (ys g_ys) */
+    e->g00 = isc_smul62(c62, X1); e->g01 = isc_smul62(s62, Y1); e->g10 = -isc_smul62(s62, X2); e->g11 = isc_smul62(c62, Y2);
+    e->f00 = isc_smul62(c62, A1); e->f01 = -isc_smul62(s62, A2); e->f10 = isc_smul62(s62, B1); e->f11 = isc_smul62(c62, B2);
+    e->d00 = (e->f00 + (1 << 23)) >> 24; e->d01 = (e->f01 + (1 << 23)) >> 24;
+    e->d10 = (e->f10 + (1 << 23)) >> 24; e->d11 = (e->f11 + (1 << 23)) >> 24;
+    e->e00 = (int32_t)((e->d00 + 128) >> 8); e->e01 = (int32_t)((e->d01 + 128) >> 8);
+    e->e10 = (int32_t)((e->d10 + 128) >> 8); e->e11 = (int32_t)((e->d11 + 128) >> 8);
+    e->ok = 1;
+    e->fx = 1;
+    e->dbl = 0;
+    e->bk_ok = 0;
+    return 1;
+}
+#endif
+/* the doubles of a transform made by rot_xf_int, from its key (the values it was made from) */
+static void rot_xf_need_dbl(RotXf *e) {
+    double r, xs, ys, gx, gy;
+    if (e->dbl) return;
+    memcpy(&r, &e->k[0], 8); memcpy(&xs, &e->k[1], 8); memcpy(&ys, &e->k[2], 8);
+    memcpy(&gx, &e->k[3], 8); memcpy(&gy, &e->k[4], 8);
+    rot_xf_dbl(e, r, xs, ys, gx, gy);
+}
 static RotXf *rot_xf(double rot, double xs, double ys) {
     uint64_t k0 = dbits(rot), k1 = dbits(xs), k2 = dbits(ys), k3 = dbits(g_xs), k4 = dbits(g_ys);
     uint32_t hh = ((uint32_t)k0 ^ (uint32_t)(k0 >> 32)) * 0x9E3779B1u ^ ((uint32_t)(k1 >> 32) ^ (uint32_t)(k2 >> 20)) * 0x85EBCA77u;
@@ -1601,30 +1679,24 @@ static RotXf *rot_xf(double rot, double xs, double ys) {
     lru[set] ^= 1;                           /* the other way is replaced */
     e = &rotxf[2 * set + lru[set]];
     g_st_rotxf_miss++;
+    e->used = 1;
+    e->k[0] = k0; e->k[1] = k1; e->k[2] = k2; e->k[3] = k3; e->k[4] = k4;
+#if UT_FIXED_PATHS
+    if (rot_xf_int(e, rot, xs, ys)) return e;
+#endif
     {
-        /* blit_image_q's arithmetic, operation for operation (the sine and cosine from bi_core.c's memo and one shared
-         * reduction - the library's bits: a turned and scaled tear makes its transform anew every frame, and without a
-         * 387 each of the two was ~500 instructions of soft float) */
-        double rad = rot * M_PI / 180.0, ca, sa;
-        void gm_sincos(double x, double *sn, double *cs);
-        gm_sincos(rad, &sa, &ca);
-        double m00 = ca * xs * g_xs, m01 = sa * ys * g_xs;
-        double m10 = -sa * xs * g_ys, m11 = ca * ys * g_ys;
-        double det = m00 * m11 - m01 * m10;
-        e->used = 1;
-        e->k[0] = k0; e->k[1] = k1; e->k[2] = k2; e->k[3] = k3; e->k[4] = k4;
-        e->m00 = m00; e->m01 = m01; e->m10 = m10; e->m11 = m11;
-        e->ok = !(fabs(det) < 1e-12);
+        /* (a turned and scaled tear makes its transform anew every frame, and without a 387 each of the sine and cosine
+         * was ~500 instructions of soft float: rot_xf_int above) */
+        rot_xf_dbl(e, rot, xs, ys, g_xs, g_ys);
         e->fx = 0;
         if (!e->ok) return e;
-        e->i00 = m11 / det; e->i01 = -m01 / det; e->i10 = -m10 / det; e->i11 = m00 / det;
         /* |entries| < 2^6 (scales down to about 1/64) */
         e->fx = dfixn(e->i00, 32, &e->d00) && dfixn(e->i01, 32, &e->d01) && dfixn(e->i10, 32, &e->d10) &&
                 dfixn(e->i11, 32, &e->d11)
 #if UT_FIXED_PATHS
                 && dfixn(e->i00, 56, &e->f00) && dfixn(e->i01, 56, &e->f01) && dfixn(e->i10, 56, &e->f10) &&
-                dfixn(e->i11, 56, &e->f11) && dfixn(m00, 56, &e->g00) && dfixn(m01, 56, &e->g01) &&
-                dfixn(m10, 56, &e->g10) && dfixn(m11, 56, &e->g11)
+                dfixn(e->i11, 56, &e->f11) && dfixn(e->m00, 56, &e->g00) && dfixn(e->m01, 56, &e->g01) &&
+                dfixn(e->m10, 56, &e->g10) && dfixn(e->m11, 56, &e->g11)
 #else
                 && fabs(e->i00) < 64 && fabs(e->i01) < 64 && fabs(e->i10) < 64 && fabs(e->i11) < 64
 #endif
@@ -1641,14 +1713,18 @@ static RotXf *rot_xf(double rot, double xs, double ys) {
     return e;
 }
 /* one pixel by blit_image_q's double code: 1 and the source pixel if it is inside */
-static int rot_px(const RotXf *q, double cxo, double cyo, double ox, double oy, double u0, double v0, double u1,
+static int rot_px(RotXf *q, double cxo, double cyo, double ox, double oy, double u0, double v0, double u1,
                   double v1, int c, int r, int *iu, int *iv) {
-    double dx = c + 0.5 - cxo, dy = r + 0.5 - cyo;
+    double dx, dy;
+    if (__builtin_expect(!q->dbl, 0)) rot_xf_need_dbl(q);
+    dx = c + 0.5 - cxo; dy = r + 0.5 - cyo;
+    {
     double u = q->i00 * dx + q->i01 * dy + ox, v = q->i10 * dx + q->i11 * dy + oy;
     if (u < u0 || u >= u1 || v < v0 || v >= v1) return 0;
     *iu = ifloor(u);
     *iv = ifloor(v);
     return 1;
+    }
 }
 #define RMRG (1u << 14)
 #ifdef ROT_CHECK
@@ -1656,7 +1732,7 @@ static int rot_px(const RotXf *q, double cxo, double cyo, double ox, double oy, 
  * against the double code's */
 static unsigned long rc_checked, rc_bad;
 static int rc_box[4] = {-1 << 30, 1 << 30, -1 << 30, 1 << 30};   /* the double code's box of this blit */
-static void rot_check(const RotXf *q, double cxo, double cyo, double ox, double oy, double u0, double v0, double u1,
+static void rot_check(RotXf *q, double cxo, double cyo, double ox, double oy, double u0, double v0, double u1,
                       double v1, int c, int r, int in, int iu, int iv, int iu0, int iv0) {
     int a = 0, b = 0, ok = rot_px(q, cxo, cyo, ox, oy, u0, v0, u1, v1, c, r, &a, &b);
     rc_checked++;
@@ -1873,6 +1949,7 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
         r1 = -(int)((-(mxy + 65536)) >> 32);
 #ifdef ROT_CHECK
         if (!have_c) { cxo = x * g_xs + g_xo; cyo = y * g_ys + g_yo; have_c = 1; }
+        rot_xf_need_dbl(q);
         {
             /* test build: the box must hold the double code's box */
             double cu[4], cv[4], minx = 1e30, maxx = -1e30, miny = 1e30, maxy = -1e30;
@@ -2237,6 +2314,206 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
 #undef xs
 #undef ys
 #undef rot
+/* ---- Scenery: Reduced (g_lite): a turned sprite of a decorating object drawn from a kept picture.  Asgore's held spear
+ * (obj_asgorespear: a Create and a Draw event only, nothing collides with it) is five turned blits a frame whose angle
+ * sways by a few thousandths of a degree every frame - the walk drew ~12000 pixels of it anew each time (~20 ms of a 386's
+ * frame, with or without a 387).  With -lite its blits are drawn at the angle rounded to 1/4 degree and with their
+ * centre on a whole target pixel (at most half a pixel at the spear's tip, half a pixel in place): the same angle then
+ * holds for several frames, and the picture drawn at it is kept (the walk's pixels on a canvas cleared to 0 - and once
+ * more cleared to 255 where the colour map can give 0 - as runs) and put at the centre's place: the walk's pixels move
+ * whole with a whole shift of the centre.  The game is the same; only the spear's picture is the rounded one.  A picture
+ * is kept only when the same blit was asked for in the frame before (a turning hand or a swinging spear draws at once,
+ * rounded; with the two frames before asked for instead, the held spear lost a kept frame in eight: +1.5 ms). */
+static uint8_t *g_lite_turnkeep;           /* by object: its turned blits rounded and kept (NULL: not with -lite) */
+typedef struct {
+    int used;
+    uint64_t key[12];                      /* pix, w h tx ty, u0 v0 u1 v1, ox oy, xs ys, rot (rounded), g_xs g_ys, mode col */
+    int x0, y0, bw, bh;                    /* the canvas's corner relative to the centre's pixel, its size */
+    int nrun;
+    int16_t *run;                          /* per run: row, column, length (relative to the canvas) */
+    uint8_t *px;                           /* the runs' pixels */
+    unsigned lru;
+} TurnKeep;
+#define TK_N 6
+static TurnKeep tkeep[TK_N];
+static unsigned tk_clock;
+#define TK_SEEN 8
+static uint64_t tk_seen[TK_SEEN][12];       /* keys asked for lately and not kept (a spear's five blits a frame) */
+static uint32_t tk_seen_f[TK_SEEN];         /* the frame each was asked in (+1: 0 an empty entry) */
+static uint8_t tk_seen_run[TK_SEEN];        /* in how many frames in a row */
+static unsigned tk_seen_n;
+extern int g_lite;
+static int turnkeep_wants(int obj) {
+    if (!g_lite_turnkeep) {
+        int o;
+        g_lite_turnkeep = (uint8_t *)xcalloc((size_t)G.nobj + 1, 1);
+        if ((o = find_object("obj_asgorespear")) >= 0) g_lite_turnkeep[o] = 1;
+    }
+    return (unsigned)obj < (unsigned)G.nobj && g_lite_turnkeep[obj];
+}
+/* 1: drawn (the rounded blit, kept or at once); 0: the blit as usual */
+static int turnkeep_draw(const uint8_t *pix, int w, int h, int tx, int ty, const double *uv, const BlitArgs *restrict ba,
+                         int mode, const uint8_t *lut, uint8_t fixed, int a256) {
+    BlitArgs b2;
+    double rq, cx, cy;
+    int ix, iy, k, i, kgx, kgy, ngx, ngy;
+    uint64_t key[12];
+    TurnKeep *e = NULL;
+    if (a256 != 256 || !(mode == MODE_DIRECT || mode == MODE_LUT || mode == MODE_MASK) || g_null_render || dr_dry ||
+        flowey_row_step() != 1 || !dpow2(g_xs, &kgx, &ngx) || !dpow2(g_ys, &kgy, &ngy) || ngx || ngy)
+        return 0;
+    if (!(ba->rot > -1e6 && ba->rot < 1e6) || !(ba->x > -1e5 && ba->x < 1e5) || !(ba->y > -1e5 && ba->y < 1e5)) return 0;
+    rq = floor(ba->rot * 4 + 0.5) / 4;
+    cx = ba->x * g_xs + g_xo;
+    cy = ba->y * g_ys + g_yo;
+    ix = (int)floor(cx + 0.5);
+    iy = (int)floor(cy + 0.5);
+    b2 = *ba;
+    b2.rot = rq;
+    key[0] = (uint64_t)(uintptr_t)pix; key[1] = (uint64_t)(uint32_t)w << 32 | (uint32_t)h;
+    key[2] = (uint64_t)(uint32_t)tx << 32 | (uint32_t)ty;
+    key[3] = dbits(uv[0]) ^ dbits(uv[1]) * 3; key[4] = dbits(uv[2]) ^ dbits(uv[3]) * 3;
+    key[5] = dbits(ba->ox) ^ dbits(ba->oy) * 3; key[6] = dbits(ba->xs); key[7] = dbits(ba->ys); key[8] = dbits(rq);
+    key[9] = dbits(g_xs) ^ dbits(g_ys) * 3; key[10] = (uint64_t)(uint32_t)mode << 32 | ba->col; key[11] = fixed;
+    for (i = 0; i < TK_N; i++)
+        if (tkeep[i].used && !memcmp(tkeep[i].key, key, sizeof key)) { e = &tkeep[i]; break; }
+    if (!e) {
+        extern uint32_t g_frame;
+        int twice = 0;
+        for (i = 0; i < TK_SEEN; i++)
+            if (tk_seen_f[i] && !memcmp(tk_seen[i], key, sizeof key)) {
+                /* asked for in the frame before too (a held spear, not a turning hand): kept from now on */
+                if (tk_seen_f[i] == g_frame) { if (tk_seen_run[i] < 255) tk_seen_run[i]++; }   /* (frame + 1 - 1) */
+                else if (tk_seen_f[i] != g_frame + 1) tk_seen_run[i] = 1;
+                tk_seen_f[i] = g_frame + 1;
+                twice = tk_seen_run[i] >= 2;
+                break;
+            }
+        if (i == TK_SEEN) {
+            i = tk_seen_n++ % TK_SEEN;
+            memcpy(tk_seen[i], key, sizeof key);
+            tk_seen_f[i] = g_frame + 1;
+            tk_seen_run[i] = 1;
+        }
+        if (twice) {
+            /* the corners' reach from the centre, at the rounded angle (its doubles: -lite, once a picture) */
+            const double rad = rq * M_PI / 180.0, ca = cos(rad), sa = sin(rad);
+            const double m00 = ca * ba->xs * g_xs, m01 = sa * ba->ys * g_xs, m10 = -sa * ba->xs * g_ys, m11 = ca * ba->ys * g_ys;
+            double mnx = 0, mxx = 0, mny = 0, mxy = 0;
+            int c, x0, y0, bw, bh, j, nrun = 0, npx = 0, one;
+            uint8_t *ca_, *cb_;
+            Target st = T;
+            const double sxo = g_xo, syo = g_yo;
+            const int sgc = gc_on;
+            for (c = 0; c < 4; c++) {
+                const double du = (c & 1 ? uv[2] : uv[0]) - ba->ox, dv = (c & 2 ? uv[3] : uv[1]) - ba->oy;
+                const double px = m00 * du + m01 * dv, py = m10 * du + m11 * dv;
+                if (!c || px < mnx) mnx = px;
+                if (!c || px > mxx) mxx = px;
+                if (!c || py < mny) mny = py;
+                if (!c || py > mxy) mxy = py;
+            }
+            if (!(mnx > -2000 && mxx < 2000 && mny > -2000 && mxy < 2000)) return 0;
+            x0 = (int)floor(mnx) - 3; y0 = (int)floor(mny) - 3;
+            bw = (int)ceil(mxx) + 4 - x0; bh = (int)ceil(mxy) + 4 - y0;
+            if (bw <= 0 || bh <= 0 || bw > 2048 || bh > 2048 || (long)bw * bh > 160000) return 0;
+            {
+                /* one canvas when no drawn pixel can be 0 (the map gives none: then 0 is "not drawn") */
+                int z = mode == MODE_MASK ? fixed == 0 : 0;
+                if (mode == MODE_LUT) for (j = 1; j < 256 && !z; j++) z = lut[j] == 0;
+                one = !z;
+            }
+            ca_ = (uint8_t *)malloc((size_t)bw * bh * (one ? 1 : 2));
+            if (!ca_) return 0;
+            cb_ = one ? NULL : ca_ + (size_t)bw * bh;
+            memset(ca_, 0, (size_t)bw * bh);
+            if (cb_) memset(cb_, 0xFF, (size_t)bw * bh);
+            /* the blit at centre (-x0, -y0) of the canvas: x 0, the view's offset that whole number */
+            b2.x = 0; b2.y = 0;
+            gc_on = 0;
+            T.w = bw; T.h = bh;
+            g_xo = -x0; g_yo = -y0;
+            T.pix = ca_;
+            k = blit_rot_dda(pix, w, h, tx, ty, uv, &b2, mode, lut, fixed, a256);
+            if (k && cb_) { T.pix = cb_; k = blit_rot_dda(pix, w, h, tx, ty, uv, &b2, mode, lut, fixed, a256); }
+            T = st;
+            g_xo = sxo; g_yo = syo;
+            gc_on = sgc;
+            if (!k) { free(ca_); return 0; }
+            /* the runs of the drawn pixels (the same in both canvases) */
+#define TK_DRAWN(q) (cb_ ? ca_[q] == cb_[q] : ca_[q] != 0)
+            /* (one canvas: the empty space passed four pixels at a time - most of a turned spear's box) */
+#define TK_SKIP(row) do { if (!cb_) while (c + 4 <= bw && !*(const u32u *)((row) + c)) c += 4; } while (0)
+            for (j = 0; j < bh; j++)
+                for (c = 0; c < bw; ) {
+                    TK_SKIP(ca_ + j * bw);
+                    if (c >= bw) break;
+                    if (!TK_DRAWN(j * bw + c)) { c++; continue; }
+                    i = c;
+                    while (c < bw && TK_DRAWN(j * bw + c)) c++;
+                    nrun++;
+                    npx += c - i;
+                }
+            {
+                TurnKeep *v = &tkeep[0];
+                int16_t *rr = (int16_t *)malloc(sizeof(int16_t) * 3 * (size_t)(nrun ? nrun : 1));
+                uint8_t *pp = (uint8_t *)malloc((size_t)(npx ? npx : 1));
+                if (!rr || !pp) { free(rr); free(pp); free(ca_); return 0; }
+                for (i = 1; i < TK_N; i++) if (!tkeep[i].used || tkeep[i].lru < v->lru) v = &tkeep[i];
+                free(v->run); free(v->px);
+                v->run = rr; v->px = pp; v->nrun = nrun;
+                nrun = npx = 0;
+                for (j = 0; j < bh; j++)
+                    for (c = 0; c < bw; ) {
+                        TK_SKIP(ca_ + j * bw);
+                        if (c >= bw) break;
+                        if (!TK_DRAWN(j * bw + c)) { c++; continue; }
+                        i = c;
+                        while (c < bw && TK_DRAWN(j * bw + c)) pp[npx++] = ca_[j * bw + c++];
+                        rr[3 * nrun] = (int16_t)j; rr[3 * nrun + 1] = (int16_t)i; rr[3 * nrun + 2] = (int16_t)(c - i);
+                        nrun++;
+                    }
+                v->x0 = x0; v->y0 = y0; v->bw = bw; v->bh = bh;
+                memcpy(v->key, key, sizeof key);
+                v->used = 1;
+                e = v;
+            }
+#undef TK_DRAWN
+#undef TK_SKIP
+            free(ca_);
+        }
+    }
+    if (!e) {
+        /* at once, rounded: the centre on its whole pixel (x such that x g_xs + g_xo is ix: exact, a power of two scale
+         * and the battle's whole view offset), the angle to 1/4 degree */
+        b2.x = (ix - g_xo) / g_xs;
+        b2.y = (iy - g_yo) / g_ys;
+        return blit_rot_dda(pix, w, h, tx, ty, uv, &b2, mode, lut, fixed, a256);
+    }
+    e->lru = ++tk_clock;
+    {
+        const int ox0 = ix + e->x0, oy0 = iy + e->y0;
+        int cl = 0, cr = T.w, rt = 0, rb = T.h, n, pos = 0;
+        if (gc_on) {
+            if (gc_x0 > cl) cl = gc_x0;
+            if (gc_x1 < cr) cr = gc_x1;
+            if (gc_y0 > rt) rt = gc_y0;
+            if (gc_y1 < rb) rb = gc_y1;
+        }
+        g_st_rot += (unsigned long)e->bw * e->bh;
+        for (n = 0; n < e->nrun; n++) {
+            const int r = oy0 + e->run[3 * n], c0 = ox0 + e->run[3 * n + 1], len = e->run[3 * n + 2];
+            int a = c0, b = c0 + len;
+            if (r >= rt && r < rb) {
+                if (a < cl) a = cl;
+                if (b > cr) b = cr;
+                if (a < b) memcpy(T.pix + r * T.w + a, e->px + pos + (a - c0), (size_t)(b - a));
+            }
+            pos += len;
+        }
+    }
+    return 1;
+}
 /* geo's fields are read only when geo_fixed filled them (fast set, rectangle not empty); GCC
  * cannot see that through the branches */
 #pragma GCC diagnostic push
@@ -2841,6 +3118,9 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
         {
             const double uvq[4] = {u0, v0, u1, v1};   /* blit_rot_dda reads them in place */
             blend_need();                             /* (the turned blits blend, dithered quality or not) */
+            if (__builtin_expect(g_lite != 0, 0) && g_draw_inst && turnkeep_wants(g_draw_inst->obj) &&
+                turnkeep_draw(pix, w, h, tx, ty, uvq, ba, mode, lut, fixed, a256))
+                return;
             if (blit_rot_dda(pix, w, h, tx, ty, uvq, ba, mode, lut, fixed, a256)) return;
         }
         double rad = rot * M_PI / 180.0, ca = cos(rad), sa = sin(rad);
@@ -3128,6 +3408,7 @@ static int solid_half(const Gfx *g, const BlitArgs *restrict b, Geo *q) {
 }
 /* a frame of one colour (a stretched pixel for fades, bars, dust) is a rectangle fill; 1 if drawn
  * so (px: its pixels, loaded) */
+static int rect_alpha(const double *alpha, int *a);
 static int draw_solid(const Gfx *g, const uint8_t *px, const BlitArgs *restrict b) {
     const uint32_t col = b->col;
     Geo q;
@@ -3146,6 +3427,49 @@ static int draw_solid(const Gfx *g, const uint8_t *px, const BlitArgs *restrict 
         }
         return 1;
     }
+#if UT_FIXED_PATHS
+    {
+        /* whole scales, position and origin (a battle box's borders: a 5 x 5 pixel stretched by 114, -27 ..): the double
+         * code's box values below are then exact - sums and products of whole numbers, the view's power of two and
+         * offset - so the same box from the integers */
+        int ixs, iys, ix, iy, a256;
+        if (b->iw && dzero(b->rot) && gt_fixed() && dbl_get_int(&b->xs, &ixs) && dbl_get_int(&b->ys, &iys) && ixs && iys &&
+            ixs > -4096 && ixs < 4096 && iys > -4096 && iys < 4096 && dbl_get_int(&b->x, &ix) && dbl_get_int(&b->y, &iy) &&
+            b->iox > -(1 << 16) && b->iox < (1 << 16) && b->ioy > -(1 << 16) && b->ioy < (1 << 16) &&
+            (done(b->alpha) || (rect_alpha(&b->alpha, &a256) && a256 >= 0))) {
+            const int u0 = b->irl > g->tx ? b->irl : g->tx, v0 = b->irt > g->ty ? b->irt : g->ty;
+            const int u1 = b->irl + b->irw < g->tx + g->w ? b->irl + b->irw : g->tx + g->w;
+            const int v1 = b->irt + b->irh < g->ty + g->h ? b->irt + b->irh : g->ty + g->h;
+            uint8_t ci = g->solid;
+            if (done(b->alpha)) a256 = 256;
+            if ((col & 0xFFFFFF) != 0xFFFFFF) ci = tint_lut(col & 0xFFFFFF)[ci];
+            if (u1 > u0 && v1 > v0 && u0 > -(1 << 16) && u1 < (1 << 16) && v0 > -(1 << 16) && v1 < (1 << 16)) {
+                /* X = (xs u + x - ox xs) g_xs + g_xo, the box [ceil(X0 - 1/2), ceil(X1 - 1/2)) as fill_fb_rect makes it */
+                int64_t X0 = fx_scale((int64_t)((int64_t)ixs * u0 + ix - (int64_t)b->iox * ixs) * FX_ONE, gt_kx) + gt_xo;
+                int64_t X1 = fx_scale((int64_t)((int64_t)ixs * u1 + ix - (int64_t)b->iox * ixs) * FX_ONE, gt_kx) + gt_xo;
+                int64_t Y0 = fx_scale((int64_t)((int64_t)iys * v0 + iy - (int64_t)b->ioy * iys) * FX_ONE, gt_ky) + gt_yo;
+                int64_t Y1 = fx_scale((int64_t)((int64_t)iys * v1 + iy - (int64_t)b->ioy * iys) * FX_ONE, gt_ky) + gt_yo, t;
+                if (X0 > X1) { t = X0; X0 = X1; X1 = t; }
+                if (Y0 > Y1) { t = Y0; Y0 = Y1; Y1 = t; }
+#ifdef UT_SELFCHECK
+                {
+                    double ax = b->xs * g_xs, bx = (b->x - b->ox * b->xs) * g_xs + g_xo, ay = b->ys * g_ys, by = (b->y - b->oy * b->ys) * g_ys + g_yo;
+                    double P0 = ax * u0 + bx, P1 = ax * u1 + bx, Q0 = ay * v0 + by, Q1 = ay * v1 + by, w;
+                    if (P0 > P1) { w = P0; P0 = P1; P1 = w; }
+                    if (Q0 > Q1) { w = Q0; Q0 = Q1; Q1 = w; }
+                    SELFCHECK(fx_ceil(X0 - FX_HALF) == iceil(P0 - 0.5) && fx_ceil(X1 - FX_HALF) == iceil(P1 - 0.5) &&
+                              fx_ceil(Y0 - FX_HALF) == iceil(Q0 - 0.5) && fx_ceil(Y1 - FX_HALF) == iceil(Q1 - 0.5), "solid whole box");
+                }
+#endif
+                if (a256 < 256 && !DITHER_ALPHA) blend_setup(a256);
+                PROF_PUSH(P_FILL);
+                fill_fb_box(fx_ceil(X0 - FX_HALF), fx_ceil(X1 - FX_HALF), fx_ceil(Y0 - FX_HALF), fx_ceil(Y1 - FX_HALF), ci, a256);
+                PROF_POP();
+            }
+            return 1;
+        }
+    }
+#endif
     {
         const double rl = b->rl, rt = b->rt, rw = b->rw, rh = b->rh, x = b->x, y = b->y, ox = b->ox, oy = b->oy;
         const double xs = b->xs, ys = b->ys, rot = b->rot, alpha = b->alpha;
@@ -3614,23 +3938,40 @@ static int quick_spr(int spr, const double *sub, const double *x, const double *
         const uint8_t *lut = col != 0xFFFFFF ? tint_lut(col) : NULL;
         Half *hv;
         if (uf < u0 || uf + 2 * (n - 1) > u1 - 1 || vf < v0 || vf + 2 * (r1 - r0 - 1) > v1 - 1) return 0;
-        if (g_w200_glyph == 2 && T.pix == g_screen.pix && T.h == 240 && soul_is(gid)) return 0;
         {
-            /* (the last copy asked for again - Asgore's ~250 fire balls are one image: half_get's answer while that copy
-             * is there, without its tests) */
-            static Half *qh_hv;
-            static int qh_gid = -1, qh_par;
+            /* (the copies asked for last, one by parity - Asgore's ~250 fire balls are one image at two parities or four:
+             * half_get's answer while that copy is there, without its tests, and whether the image is a soul's) */
+            static Half *qh_hv[4];
+            static int qh_gid[4] = {-1, -1, -1, -1};
+            static uint8_t qh_soul[4];
             const int par = ((vf - g->ty) & 1) << 1 | ((uf - g->tx) & 1);
-            if (gid == qh_gid && par == qh_par && qh_hv->pix) hv = qh_hv;
-            else {
+            int soul;
+            if (gid == qh_gid[par] && qh_hv[par]->pix) { hv = qh_hv[par]; soul = qh_soul[par]; }
+            else { hv = NULL; soul = -1; }
+            if (g_w200_glyph == 2 && T.pix == g_screen.pix && T.h == 240 && (soul < 0 ? soul_is(gid) : soul)) return 0;
+            if (!hv) {
                 if (!(hv = half_get(gid, par & 1, par >> 1))) return 0;
-                qh_hv = hv; qh_gid = gid; qh_par = par;
+                qh_hv[par] = hv; qh_gid[par] = gid; qh_soul[par] = (uint8_t)soul_is(gid);
             }
         }
         g_st_blits++;
         PROF_PUSH(P_BLIT);
-        blit_half(hv, (uf - g->tx) >> 1, (vf - g->ty) >> 1, n, r1 - r0, T.pix + r0 * T.w + c0, T.w, lut ? MODE_LUT : MODE_DIRECT,
-                  lut, 0);
+        if (!lut && hv->nm && n >= 4 && n <= 8) {
+            /* (a narrow copy with its mask - the fire balls, 8 x 8: blit_half's four-pixel steps, a row as two of them,
+             * the second over its last four - a pixel done twice comes out the same, (d & m) | s again) */
+            const int w2 = hv->w, o2 = n - 4, nr = r1 - r0;
+            const size_t k0 = (size_t)((vf - g->ty) >> 1) * w2 + ((uf - g->tx) >> 1);
+            const uint8_t *sp = hv->pix + k0, *mp = hv->nm + k0;
+            uint8_t *dp = T.pix + r0 * T.w + c0;
+            int r;
+            for (r = 0; r < nr; r++, sp += w2, mp += w2, dp += T.w) {
+                u32u *d0 = (u32u *)dp, *d1 = (u32u *)(dp + o2);
+                *d0 = (*d0 & *(const u32u *)mp) | *(const u32u *)sp;
+                *d1 = (*d1 & *(const u32u *)(mp + o2)) | *(const u32u *)(sp + o2);
+            }
+        } else
+            blit_half(hv, (uf - g->tx) >> 1, (vf - g->ty) >> 1, n, r1 - r0, T.pix + r0 * T.w + c0, T.w,
+                      lut ? MODE_LUT : MODE_DIRECT, lut, 0);
         PROF_POP();
         g_srow = NULL;
         g_runs = NULL;
@@ -3644,6 +3985,11 @@ static inline int quick_args(const double *xs, const double *ys, const double *r
 }
 int gfx_quick_inst(const Instance *in) {
     if (dr_rec || !quick_args(&in->image_xscale, &in->image_yscale, &in->image_angle, &in->image_alpha)) return 0;
+    return quick_spr(in->sprite_index, &in->image_index, &in->x, &in->y, (uint32_t)in->image_blend);
+}
+/* gfx_quick_inst for draw.c's quick_inst, which has asked dr_rec and quick_args' questions itself (~250 fire balls a
+ * frame) */
+int gfx_quick_inst_asked(const Instance *in) {
     return quick_spr(in->sprite_index, &in->image_index, &in->x, &in->y, (uint32_t)in->image_blend);
 }
 /* dr.c: an instance's recorded draw (DR_SPRX) drawn again from its record - draw_sprite_ext's (whose -lite alpha is the
@@ -4058,6 +4404,42 @@ static void fill_fb_box(int c0, int c1, int r0, int r1, uint8_t ci, int a256) {
     for (r = r0; r < r1; r += row_step) hspan(r, c0, c1, ci, a256);
 }
 
+#if UT_FIXED_PATHS
+/* ceil((v + add1) 2^k + o - 0.5) for the view's offset o (2^-24 units), from v in 2^-32, where that value lies farther than
+ * 2^-20 from a whole number (geo_cnear); 0 otherwise or for |v| >= 2^20 */
+static int rect_ceil(double v, int add1, int k, int64_t o24, int *out) {
+    int64_t V;
+    if (dfix(v, &V)) {
+        /* a multiple of 2^-12 below 2^24: exact in fixed point (the fixed path above), on a whole number too */
+        if (add1) V += FX_ONE;
+        *out = fx_ceil(fx_scale(V, k) + o24 - FX_HALF);
+        return 1;
+    }
+    if (!dfixn(v, 32, &V) || V <= -(1ll << 52) || V >= (1ll << 52)) return 0;
+    if (add1) V += 1ll << 32;
+    V = k >= 0 ? (int64_t)((uint64_t)V << k) : V >> -k;
+    V += (int64_t)((uint64_t)o24 << 8) - (1ll << 31);
+    return geo_cnear(V, out);
+}
+#endif
+/* prim_rect's alpha below 1: *a = alpha256(alpha), -1 where the doubles return (alpha <= 1/64) - kept for the last few
+ * alphas by their bits (a gradient's bands, the same every frame: Asgore's battle draws ~30 a frame); 0 for a NaN */
+static int rect_alpha(const double *alpha, int *a) {
+    static uint32_t kh[64], kl[64];
+    static int ka[64], kab[64];
+    static uint8_t kv[64];
+    const uint32_t hi = DBL_HI(alpha), lo = DBL_LO(alpha);
+    unsigned i;
+    if ((hi & 0x7FFFFFFFu) > 0x7FF00000u || ((hi & 0x7FFFFFFFu) == 0x7FF00000u && lo)) return 0;     /* (a NaN) */
+    i = (hi ^ (hi >> 9) ^ lo ^ (lo >> 17)) & 63;
+    if (kv[i] && kh[i] == hi && kl[i] == lo && kab[i] == g_alphablend) { *a = ka[i]; return 1; }
+    kv[i] = 1; kh[i] = hi; kl[i] = lo;
+    kab[i] = g_alphablend;
+    ka[i] = alpha256(*alpha);
+    if (*alpha <= 1.0 / 64) ka[i] = -1;
+    *a = ka[i];
+    return 1;
+}
 void prim_rect(double x1, double y1, double x2, double y2, uint32_t col, double alpha, int outline) {
     if (g_lcell_on && T.pix == g_screen.pix && !g_null_render) {
         extern int lcell_bigrect(double x1, double y1, double x2, double y2, uint32_t col, double alpha, int outline);
@@ -4084,10 +4466,12 @@ void prim_rect(double x1, double y1, double x2, double y2, uint32_t col, double 
     int a, kgx, kgy, ngx, ngy;
     int64_t fx1, fy1, fx2, fy2, gxo, gyo;
     double X0, Y0, X1, Y1;
-    if (UT_FIXED_PATHS && done(alpha) && gt_fixed() && dfix(x1, &fx1) && dfix(y1, &fy1) && dfix(x2, &fx2) &&
-        dfix(y2, &fy2)) {
-        /* the same boxes as below in exact fixed point (alpha 1: a = 256) */
+    if (UT_FIXED_PATHS && gt_fixed() && dfix(x1, &fx1) && dfix(y1, &fy1) && dfix(x2, &fx2) && dfix(y2, &fy2) &&
+        (done(alpha) || rect_alpha(&alpha, &a))) {
+        /* the same boxes as below in exact fixed point (alpha 1: a = 256; else rect_alpha's a, nothing drawn at -1) */
         int64_t t, A0, B0, A1, B1, lw, lh;
+        if (done(alpha)) a = 256;
+        else if (a < 0) return;
         kgx = gt_kx; kgy = gt_ky; gxo = gt_xo; gyo = gt_yo; ngx = ngy = 0;
         (void)ngx; (void)ngy;
         if (fx1 > fx2) { t = fx1; fx1 = fx2; fx2 = t; }
@@ -4098,19 +4482,47 @@ void prim_rect(double x1, double y1, double x2, double y2, uint32_t col, double 
         B1 = fx_scale(fy2 + FX_ONE, kgy) + gyo;
         if (!outline) {
             /* 320x200 modes: message boxes are found as they are drawn (win200.c) */
-            if (g_w200) w200_fill(fx_ceil(A0 - FX_HALF), fx_ceil(A1 - FX_HALF), fx_ceil(B0 - FX_HALF), fx_ceil(B1 - FX_HALF), ci, 256);
-            fill_fx(A0, B0, A1, B1, ci, 256);
+            if (g_w200) w200_fill(fx_ceil(A0 - FX_HALF), fx_ceil(A1 - FX_HALF), fx_ceil(B0 - FX_HALF), fx_ceil(B1 - FX_HALF), ci, a);
+            fill_fx(A0, B0, A1, B1, ci, a);
         }
         else {
             lw = kgx < 0 ? FX_ONE : fx_scale(FX_ONE, kgx);      /* g_xs < 1 ? 1 : g_xs */
             lh = kgy < 0 ? FX_ONE : fx_scale(FX_ONE, kgy);
-            fill_fx(A0, B0, A1, B0 + lh, ci, 256);
-            fill_fx(A0, B1 - lh, A1, B1, ci, 256);
-            fill_fx(A0, B0 + lh, A0 + lw, B1 - lh, ci, 256);
-            fill_fx(A1 - lw, B0 + lh, A1, B1 - lh, ci, 256);
+            fill_fx(A0, B0, A1, B0 + lh, ci, a);
+            fill_fx(A0, B1 - lh, A1, B1, ci, a);
+            fill_fx(A0, B0 + lh, A0 + lw, B1 - lh, ci, a);
+            fill_fx(A1 - lw, B0 + lh, A1, B1 - lh, ci, a);
         }
         return;
     }
+#if UT_FIXED_PATHS
+    if (!outline && gt_fixed() && (done(alpha) || rect_alpha(&alpha, &a))) {
+        /* corners that are no multiples of 2^-12 (a gradient's bands: Asgore's battle, ~30 rectangles a frame) - the
+         * box's columns and rows ceil(X - 0.5), X = x g_xs + g_xo, from x in 2^-32 where X - 0.5 lies farther than
+         * 2^-20 from a whole number (geo_cnear): the doubles' X - 0.5 is within 2^-31 of the exact value (three
+         * roundings below 2^21), the 2^-32 one within 1.5 units of 2^-32.  Else the doubles below. */
+        const double *lo_x = &x1, *hi_x = &x2, *lo_y = &y1, *hi_y = &y2;
+        int c0, c1, r0, r1;
+        if (done(alpha)) a = 256;
+        if (dbl_less(&x2, &x1)) { lo_x = &x2; hi_x = &x1; }
+        if (dbl_less(&y2, &y1)) { lo_y = &y2; hi_y = &y1; }
+        if (rect_ceil(*lo_x, 0, gt_kx, gt_xo, &c0) && rect_ceil(*hi_x, 1, gt_kx, gt_xo, &c1) &&
+            rect_ceil(*lo_y, 0, gt_ky, gt_yo, &r0) && rect_ceil(*hi_y, 1, gt_ky, gt_yo, &r1)) {
+            if (a < 0) return;
+#ifdef UT_SELFCHECK
+            {
+                double sx0 = *lo_x * g_xs + g_xo, sy0 = *lo_y * g_ys + g_yo, sx1 = (*hi_x + 1) * g_xs + g_xo, sy1 = (*hi_y + 1) * g_ys + g_yo;
+                SELFCHECK(c0 == iceil(sx0 - 0.5) && c1 == iceil(sx1 - 0.5) && r0 == iceil(sy0 - 0.5) && r1 == iceil(sy1 - 0.5), "rect corners");
+            }
+#endif
+            if (g_w200) w200_fill(c0, c1, r0, r1, ci, a);
+            PROF_PUSH(P_FILL);
+            fill_fb_box(c0, c1, r0, r1, ci, a);
+            PROF_POP();
+            return;
+        }
+    }
+#endif
     a = alpha256(alpha);
     if (alpha <= 1.0 / 64) return;
     if (x1 > x2) { double t = x1; x1 = x2; x2 = t; }
@@ -5431,7 +5843,7 @@ int lr_bubble_letter(double x, const char *s, double xs, double ys, double rot, 
     double mx, my;
     int i, n, dx;
     if (!g_draw_inst || !g_lr_text || g_thin_text || !(lf = gfx_lr_font(cur_font())) || !lf->reg) return 0;
-    if (!(rot == 0 || fmod(rot, 360.0) == 0) || xs * g_xs != 0.5 || ys * g_ys != 0.5) return 0;
+    if (!(dzero(rot) || fmod(rot, 360.0) == 0) || !dmul_half(xs, g_xs) || !dmul_half(ys, g_ys)) return 0;
     if (!(t = writer_text(g_draw_inst)) || !writer_pen(g_draw_inst, &mx, &my)) return 0;
     if (lrb.serial != t->serial || memcmp(&lrb.xs, &g_xs, sizeof(double)) || memcmp(&lrb.xo, &g_xo, sizeof(double))) lrb_layout(lf, t);
     /* the letter at the pen (in order: the one after the last, nearly always) */
@@ -5444,7 +5856,17 @@ int lr_bubble_letter(double x, const char *s, double xs, double ys, double rot, 
     if (lrb.form[i] == 2) return 0;
     /* the shift from where this draw would put the letter (the shake sideways in it) to the layout's column */
     g = lrb.form[i] ? &lf->g[s[0] - 32] : &lf->reg[s[0] - 32];
-    dx = lrb.left[i] - (((ifloor(2 * (x * g_xs + g_xo) + 0.5) + g->b) >> 1) + g->x0);
+    {
+        /* floor(2 (x g_xs + g_xo) + 0.5): exactly so in fixed point when x and the view's offset are multiples of 2^-12
+         * and its scale a power of two (the doubles' sums are then exact: fixed.h) */
+        int64_t xf;
+        int c2;
+        if (UT_FIXED_PATHS && gt_fixed() && dfix(x, &xf)) {
+            c2 = fx_floor(fx_scale(fx_scale(xf, gt_kx) + gt_xo, 1) + FX_HALF);
+            SELFCHECK(c2 == ifloor(2 * (x * g_xs + g_xo) + 0.5), "bubble letter column");
+        } else c2 = ifloor(2 * (x * g_xs + g_xo) + 0.5);
+        dx = lrb.left[i] - (((c2 + g->b) >> 1) + g->x0);
+    }
     if (dx < -127 || dx > 127) return 0;
     out[0] = LR_ESC;
     out[1] = (char)(0x10 + lrb.form[i]);

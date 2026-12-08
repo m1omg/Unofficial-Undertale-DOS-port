@@ -74,6 +74,39 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.35 in short
+B's round after 6.34 (clean 42f95d4, from A's spec 081): obj_mercybutton_part's Step in C, and under Scenery: Reduced a
+MERCY piece removed once it falls for ever 1000 px below every view (only while the object has exactly its Create and
+Step, no parent, not persistent, nothing collides with it; -statenomercypart leaves the pieces out of the state dump).
+Exact: the helix's far test against the heart from its doubles' bounds (no whole position per helix; 13053f0, 42f95d4);
+quick_spr's half copy kept by parity and a 4-8 px copy as two masked 4-px steps (7e73bd1); rot_xf_int (UT_FIXED_PATHS,
+the no-FPU program and the Linux test build): a turned sprite's fixed-point walk entries from an integer sine/cosine and
+the scales' reciprocals, the doubles only for pixels near a whole number (ROT_CHECK: 22.5 M pixels, no difference; the
+commit message's 2^-40.5 bound does not hold from 2^12 degrees on, where eb9d55e sends angles to the doubles); the
+writer's waving letters (spec 072) with constant offsets under the still options and whole-number turns and pens
+(294ad5a), shaking letters and half-size glyph corners from bits (de307e2); prim_rect's fixed-point boxes for any alpha
+(02e4a39); dbl_add_int (a whole number added on the high word: the helixes' s += 1, the VM's small adds; 85faa76);
+integer boxes for fractional-corner rectangles and whole-scale one-colour sprites (5a105be); a turned box's products from
+the integer sine (eb9d55e). Lossy, -lite only: Asgore's embers made and drawn one in eight (f278023); obj_asgorespear's
+turned blits at the angle rounded to 1/4 degree, centred on a whole pixel, kept as runs once the same blit was asked for
+in the frame before (aeeec18: ~350 pixels of asg100's frame 2280 differ; nothing in the fight reads pixels - the game's
+draw_getpixel is only in obj_vaporized_old / obj_vaporacquirer, its screen captures in other scenes).
+Harness, ms a frame (387 / no FPU), 386 options: asg100 98 -> 65 / 144 -> 89, dust24 34 -> 34 / 44 -> 40, tor22 30 -> 28 / 36 -> 33, nap20t 24 -> 24 /
+41 -> 38, nap20b 24 -> 23 / 32 -> 29; default options: asg100d 69 -> 69 / 146 -> 143, dust24d 57 -> 56 / 74 -> 70. Checked against 6.34's engine
+(run_635.sh): hc default, portable and -nonative 592/592 identical; with the 386 options (-statenodust -statenoember
+-statenomercypart on both sides; the reference is a05b538 with only -statenomercypart added) the states identical in all
+592, the pictures too except battle 101 (from frame 964: the spear and the embers); the busy battles played long: default
+identical, 386 options states identical (pictures differ in 100 from frame 1781 and 101 from 964); d24 with -litedust 0
+identical; the public tree's build against clean 42f95d4: hc 592/592 identical. No x87 in the no-FPU assembly (the
+image's x87-looking bytes are jump tables in .text).
+A's DOS survey (2026-12-08, 6.34, 386 options, ACTLOOP, battle frames 960-2160, mean / worst 60 frames, 387 / no FPU):
+Asriel 255 407 / 456, worst 1051 / 1142 (obj_roundedge's 78 stretched spr_asrielbg strips at alpha 0.5 once the walls
+show at battle frame ~671); Asriel's final form 256 185 / 247, worst 286 / 543 (obj_afinal_body's six strips); Sans 95
+33 / 105, worst 173 / 1071 (the Gaster Blasters: draw_line_width beams and turned skulls, soft float); Glyde 135 65 / 85;
+Mettaton EX 81 42 / 86; NEO 94 76 / 84; Amalgamate 85 32 / 64; Lost Soul Toriel/Asgore 90 38 / 63; Muffet 56 39 / 62;
+Undyne the Undying 92 46 / 62; the rest under 45 ms without a 387 (Toriel 25, Papyrus 19). Spec 082 (Asriel's walls:
+under Scenery: Reduced each wall pixel once, opaque) and the rest went to B's round 5.
+
 ## 6.34 in short
 B's round after 6.33 (clean a05b538, from A's spec 080): Asgore's embers made in C (obj_orangeparticlegen's Step, an
 ember's Create; under Scenery: Reduced the undrawn embers not made, ids and the nine random draws used up;
@@ -242,12 +275,20 @@ allocated at first use).
      dust24 34 / 44, dust24d 57 / 74, tor22 30 / 36, nap20t 24 / 41, nap20b 24 / 32. The -nonative differences with the
      386 options are by design (B): spec 039's Lite sine table for obj_waterdivot_test (the states in tundra3A,
      tundra_town, fogroom) and the still text that only the native writer does (spec 035; the 86 picture-only).
-   - Running (2026-12-08, a fresh B on clean c4aa5ad): spec 081 (the MERCY button's 22 pieces: their Step in C; under
-     Scenery: Reduced a piece removed once it can never be seen again - falling for ever and 1000 px below every view -
-     instead of left out at creation, so the break still shows them; their friction is ~12-15 ms of asg100 without a
-     387), then asg100's rest (spear walk, fireballs' set-up, helix and ember steps without a 387), nap20t's turned
-     tears' set-up (rot_xf misses), the waving writer's soft float. A runs a DOS survey of 49 battle groups (bosses and
-     busy fights, 386 options, both programs, per-frame log) to send B the slowest next.
+   - 6.35: the MERCY button's pieces' Step in C (spec 081; under Scenery: Reduced removed once they can never be seen
+     again), the helix's far test from its doubles' bounds, quick_spr's kept half copies, a turned sprite's set-up from
+     an integer sine without a 387, the writer's letters with less soft float; Scenery: Reduced: Asgore's embers one in
+     eight, his held spear from a kept picture (1/4 degree, whole pixels). asg100 65 / 89 ms, asg100d 69 / 143, dust24
+     34 / 40, dust24d 56 / 70, tor22 28 / 33, nap20t 24 / 38, nap20b 23 / 29.
+   - A's survey of 49 battle groups (6.34, 386 options): Asriel's first fight ~1 s a frame once his rainbow walls show
+     (obj_roundedge), his final form 150-290 / up to 550 ms (obj_afinal_body), Sans's Gaster Blasters up to 173 / 1071
+     ms, Glyde, Mettaton EX and NEO, Amalgamate, Lost Soul Toriel/Asgore, Muffet, Undyne the Undying 60-120 ms without
+     a 387 at their worst; everything else under 45 ms without a 387. See "6.35 in short".
+   - Running (2026-12-08, B's round 5 on clean 91add57): spec 082 (Asriel's walls: under Scenery: Reduced each wall
+     pixel drawn once, opaque), Sans's Gaster Blasters exactly (the draw_line_width beams and turned skulls in soft
+     float), Asriel's final form and Glyde's shots, then the monster bodies (Mettaton EX and NEO, Undyne the Undying,
+     Muffet, Amalgamate, Lost Souls, ...). Harness windows asr255, asf256, sans95, gly135, mex81, neo94, mem85, rip90,
+     muf56, undx92 (B's dos-battles2.txt).
    - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
      changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.

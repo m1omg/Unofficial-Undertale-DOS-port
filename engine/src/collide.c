@@ -38,6 +38,7 @@ static inline int bb_floor(double v) {
  * (The x87 program keeps bbox_fp: there its double arithmetic costs fewer instructions than these bit tests.) */
 typedef struct {
     uint64_t ka, kx, ky; const Sprite *s; double xc[2], xs_[2], yc[2], ys_[2];
+    int dbl;                                          /* xc .. ys_ made (else only the fixed values: rp_int) */
 #if UT_FIXED_PATHS
     int fx; int64_t fxc[2], fxs[2], fyc[2], fys[2];   /* the products in 2^-40 (dfix40), below 2^14 */
 #endif
@@ -45,6 +46,61 @@ typedef struct {
 #define NRP 128
 static RotProd rp_cache[NRP];
 static uint8_t rp_lru[NRP / 2];
+/* the products as the double code makes them (the angle, scales and sprite are the entry's key) */
+static void rp_dbl(RotProd *p, Instance *in, const Sprite *s) {
+    double a = -in->image_angle * M_PI / 180.0, ca = gm_trig(1, a), sa = gm_trig(0, a), xs[2], ys[2];
+    int i;
+    xs[0] = (s->bl - s->ox) * in->image_xscale;
+    xs[1] = (s->br + 1 - s->ox) * in->image_xscale;
+    ys[0] = (s->bt - s->oy) * in->image_yscale;
+    ys[1] = (s->bb + 1 - s->oy) * in->image_yscale;
+    for (i = 0; i < 2; i++) { p->xc[i] = xs[i] * ca; p->xs_[i] = xs[i] * sa; p->yc[i] = ys[i] * ca; p->ys_[i] = ys[i] * sa; }
+    p->dbl = 1;
+}
+#if UT_FIXED_PATHS
+/* The fixed values without the doubles' sine and cosine (a turned bullet whose angle changes every frame - Napstablook's
+ * tears - made them anew each time: two library sines and twelve soft-float products): fixed.h's integer sine and cosine
+ * of -angle times the corner offsets as the double code rounds them (|offset| < 2^8): within 2^-38.8 of the double
+ * code's products - far inside the walk below's 2^-30 margin, which keeps the double code's floors; the doubles are made
+ * when the margin is not met (rp_dbl).  |angle| < 2^12. */
+static int rp_int(RotProd *p, Instance *in, const Sprite *s) {
+    double xs[2], ys[2];
+    int64_t s62, c62, X[2], Y[2];
+    int i;
+    if (!isc_sincos_deg(-in->image_angle, &s62, &c62)) return 0;
+    xs[0] = (s->bl - s->ox) * in->image_xscale;
+    xs[1] = (s->br + 1 - s->ox) * in->image_xscale;
+    ys[0] = (s->bt - s->oy) * in->image_yscale;
+    ys[1] = (s->bb + 1 - s->oy) * in->image_yscale;
+    for (i = 0; i < 2; i++) {
+        if (!dfix40(xs[i], &X[i]) || !dfix40(ys[i], &Y[i]) || X[i] <= -(1ll << 48) || X[i] >= (1ll << 48) ||
+            Y[i] <= -(1ll << 48) || Y[i] >= (1ll << 48))
+            return 0;
+    }
+    for (i = 0; i < 2; i++) {
+        p->fxc[i] = isc_smul62(X[i], c62); p->fxs[i] = isc_smul62(X[i], s62);
+        p->fyc[i] = isc_smul62(Y[i], c62); p->fys[i] = isc_smul62(Y[i], s62);
+    }
+    p->fx = 1;
+    p->dbl = 0;
+#ifdef UT_SELFCHECK
+    {
+        RotProd q = *p;
+        int64_t d;
+        rp_dbl(&q, in, s);
+        for (i = 0; i < 2; i++) {
+            int64_t f;
+            d = 0;
+            if (dfix40(q.xc[i], &f)) { d = f - p->fxc[i]; SELFCHECK(d > -256 && d < 256, "box product"); }
+            if (dfix40(q.xs_[i], &f)) { d = f - p->fxs[i]; SELFCHECK(d > -256 && d < 256, "box product"); }
+            if (dfix40(q.yc[i], &f)) { d = f - p->fyc[i]; SELFCHECK(d > -256 && d < 256, "box product"); }
+            if (dfix40(q.ys_[i], &f)) { d = f - p->fys[i]; SELFCHECK(d > -256 && d < 256, "box product"); }
+        }
+    }
+#endif
+    return 1;
+}
+#endif
 static int bbox_rot_fixed(Instance *in, Sprite *s, int *b4) {
     uint64_t ka = dbits(in->image_angle), kx = dbits(in->image_xscale), ky = dbits(in->image_yscale);
     /* the set by instance: a swarm's members are consecutive instances, so they do not collide */
@@ -56,15 +112,14 @@ static int bbox_rot_fixed(Instance *in, Sprite *s, int *b4) {
     if (p->s == s && p->ka == ka && p->kx == kx && p->ky == ky) rp_lru[set] = 0;
     else if (p[1].s == s && p[1].ka == ka && p[1].kx == kx && p[1].ky == ky) { p++; rp_lru[set] = 1; }
     else {
-        double a = -in->image_angle * M_PI / 180.0, ca = gm_trig(1, a), sa = gm_trig(0, a), xs[2], ys[2];
         rp_lru[set] ^= 1;
         p = &rp_cache[2 * set + rp_lru[set]];
-        xs[0] = (s->bl - s->ox) * in->image_xscale;
-        xs[1] = (s->br + 1 - s->ox) * in->image_xscale;
-        ys[0] = (s->bt - s->oy) * in->image_yscale;
-        ys[1] = (s->bb + 1 - s->oy) * in->image_yscale;
-        for (i = 0; i < 2; i++) { p->xc[i] = xs[i] * ca; p->xs_[i] = xs[i] * sa; p->yc[i] = ys[i] * ca; p->ys_[i] = ys[i] * sa; }
         p->s = s; p->ka = ka; p->kx = kx; p->ky = ky;
+#if UT_FIXED_PATHS
+        if (!rp_int(p, in, s))
+#endif
+        {
+        rp_dbl(p, in, s);
 #if UT_FIXED_PATHS
         {
             const int64_t lim = (int64_t)1 << 54;          /* 2^14 in 2^-40 units */
@@ -75,6 +130,7 @@ static int bbox_rot_fixed(Instance *in, Sprite *s, int *b4) {
                          p->fxs[i] < lim && p->fyc[i] > -lim && p->fyc[i] < lim && p->fys[i] > -lim && p->fys[i] < lim;
         }
 #endif
+        }
     }
 #if UT_FIXED_PATHS
     if (p->fx) {
@@ -114,6 +170,7 @@ static int bbox_rot_fixed(Instance *in, Sprite *s, int *b4) {
     }
 #endif
     /* px = in->x + xs[i] * ca - ys[j] * sa, py = in->y + xs[i] * sa + ys[j] * ca */
+    if (!p->dbl) rp_dbl(p, in, s);
     for (i = 0; i < 2; i++)
         for (j = 0; j < 2; j++) {
             px[i * 2 + j] = in->x + p->xc[i] - p->ys_[j];
@@ -585,6 +642,20 @@ static int reach_at(Instance *in, int *x, int *y, int64_t *r) {
     if (in->rq_fok < 0) return 0;
     *x = in->rq_fx;
     *y = in->rq_fy;
+    *r = in->rq_r;
+    return 1;
+}
+/* reach_at's numbers for natives.c (the fire helixes' far test against the heart, ~250 a step): the whole position and
+ * the reach; the reach alone */
+int inst_reach_at(Instance *in, int *x, int *y, int64_t *r) { return reach_at(in, x, y, r); }
+int inst_reach_only(Instance *in, int64_t *r) {
+    uint64_t b1 = dbits(in->image_xscale), b2 = dbits(in->image_yscale);
+    int si = inst_mask_sprite(in);
+    if (!(in->rq_rok && in->rq_xs == b1 && in->rq_ys == b2 && in->rq_si == si)) {
+        in->rq_xs = b1; in->rq_ys = b2; in->rq_si = si;
+        in->rq_rok = reach(in, &in->rq_r) ? 1 : -1;
+    }
+    if (in->rq_rok < 0) return 0;
     *r = in->rq_r;
     return 1;
 }

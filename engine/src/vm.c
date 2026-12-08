@@ -110,7 +110,7 @@ static inline void real_trunc(RValue *v) {
  * gives, also in the sign of a zero. */
 static inline int add_small_(RValue *v, int k) {
     int n;
-    if (!bits_get_int(RV_HI(v), RV_LO(v), &n)) return 0;
+    if (!bits_get_int(RV_HI(v), RV_LO(v), &n)) return dbl_add_int(&v->r, k);  /* (not whole: from the bits where exact) */
     n += k;
     if ((unsigned)(n + SMALL_INT_MAX) > 2u * SMALL_INT_MAX) return 0;
     RV_HI(v) = int_dhi(n);

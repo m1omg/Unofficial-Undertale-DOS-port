@@ -42,7 +42,7 @@ static inline int real_var(Instance *in, int key, RValue **out) {
  * here is still found, the slow way (UT_NATIVE_HASH=1 says which). */
 void game_var_slots(const char *const *names, int n, int (*slots)[3]);      /* data.c */
 static const char *const vnames[] = {
-    "a", "acon", "active", "angspeed", "anim", "animchoice", "animspeed", "animtimer", "b", "bb", "blend2", "blend3",
+    "a", "aa", "acon", "active", "angspeed", "anim", "animchoice", "animspeed", "animtimer", "b", "bb", "blend2", "blend3",
     "blk", "bmenuno", "boff", "booky", "booky2", "c", "canquit", "cc", "charname", "cntr", "coff", "con",
     "control_new_state", "control_pressed", "control_state", "counter", "d", "darkmode", "dcon", "dd", "debug",
     "debug_r", "desperate", "dn", "dodraw", "down", "dr", "drawbinfo", "drawhp", "drawrect", "facechange", "facechoice",
@@ -675,7 +675,55 @@ enum { W_VTEXT, W_WRITINGX, W_WRITINGY, W_WRITINGXEND, W_VSPACING, W_MYX, W_MYY,
 static struct { int init, ok, k[W_N], ostr, language, typer, faceemotion, facechoice, facechange; } wr;
 /* the still text option applies to a writer in this room */
 static int wr_still_opt(void) { return g_lite || g_text_still == 2 || (g_text_still == 1 && gfx_room_battle()); }
-static inline uint32_t wr_col(double v) { return (uint32_t)(int64_t)v & 0xFFFFFF; }     /* (draw_set_color's) */
+static inline uint32_t wr_col(double v) {                  /* (draw_set_color's) */
+    int n;
+    if (UT_FIXED_PATHS && dbl_get_int(&v, &n)) return (uint32_t)n & 0xFFFFFF;            /* (a whole number: the same) */
+    return (uint32_t)(int64_t)v & 0xFFFFFF;
+}
+/* v / 2 for a double: the exponent one less for a normal number that stays normal (exact), else the division */
+static inline double dhalf(double v) {
+    uint64_t b = dbits(v);
+    const unsigned e = (unsigned)(b >> 52) & 0x7FF;
+    if (UT_FIXED_PATHS && e > 1u && e < 0x7FFu) { b -= 1ull << 52; memcpy(&v, &b, 8); return v; }
+    return v / 2;
+}
+/* 0 + v: v, but +0 for a -0 */
+static inline double zero_plus(double v) {
+    if (UT_FIXED_PATHS) return dbits(v) == 0x8000000000000000ull ? 0.0 : v;
+    return 0 + v;
+}
+/* floor(v d + 0.5) / d for d = 1 or 2 (dpow12): the rounding of v d to a whole number from its bits (dbl_round_int: also
+ * where the double sum + 0.5 rounds up), the quotient exact; else the doubles */
+static inline double wr_pen(double v, double d, int dpow12) {
+    int n;
+    if (UT_FIXED_PATHS && dpow12) {
+        const int one = dbits(d) == 0x3FF0000000000000ull;          /* d 1, else 2 */
+        uint64_t b = dbits(v);
+        const unsigned e = (unsigned)(b >> 52) & 0x7FF;
+        double w = v;
+        if (!one) {                                                  /* v * 2: the exponent one more (exact) */
+            if (!(e > 0u && e < 0x7FEu)) return floor(v * d + 0.5) / d;
+            b += 1ull << 52;
+            memcpy(&w, &b, 8);
+        }
+        if (dbl_round_int(&w, &n)) {
+            const double r = one ? tx_dbl(n) : dhalf(tx_dbl(n));
+            SELFCHECK(dbl_same(&r, &(double){floor(v * d + 0.5) / d}), "shaken pen");
+            return r;
+        }
+    }
+    return floor(v * d + 0.5) / d;
+}
+/* a + b: whole numbers below 2^21 (no -0: bits_get_int) added as integers - the double sum is the same number, a 0
+ * +0 in both - else the double sum (a waving letter's pen and turn: soft float without a 387) */
+static inline double add_whole(double a, double b) {
+    int x, y;
+    if (UT_FIXED_PATHS && dbl_get_int(&a, &x) && dbl_get_int(&b, &y)) {
+        SELFCHECK(dbl_same(&(double){a + b}, &(double){tx_dbl(x + y)}), "whole sum");
+        return tx_dbl(x + y);
+    }
+    return a + b;
+}
 static void wr_global_num(int slot, double d) {
     RValue t = rv_real(d);
     rv_assign(&g_globals[slot], &t);
@@ -892,13 +940,26 @@ static int native_writer_draw(Instance *self) {
                 ox = 0 + hs; oy = 0 + vs;
             } else if (cmp3_d(&shake, &d41) == 0 || cmp3_d(&shake, &d42) == 0 || cmp3_d(&shake, &d43) == 0) {
                 const int k43 = cmp3_d(&shake, &d43) == 0;
-                m = tx_dbl((cmp3_d(&shake, &d41) == 0 ? 10 : cmp3_d(&shake, &d42) == 0 ? 20 : 30) * ne);
-                inst_set_direction(self, *inst_direction(self) + m);
-                hs = sto ? 0.0 : self->hspeed;
-                if (k43) ox = 0 + (hs * d07 + d10); else ox = 0 + hs;
-                vs = sto ? 0.0 : self->vspeed;
-                if (k43) oy = 0 + vs * d07; else oy = 0 + vs;
-                inst_set_direction(self, *inst_direction(self) - m);
+                const int mi = (cmp3_d(&shake, &d41) == 0 ? 10 : cmp3_d(&shake, &d42) == 0 ? 20 : 30) * ne;
+                m = tx_dbl(mi);
+                if (sto) {
+                    /* the motion read as 0: the offsets are 0 + (0 * 0.7 + 10) = 10 (43) or 0 + 0, both +0 when
+                     * vertical; the writer turned by m and back with nothing reading its motion in between - its
+                     * hspeed and vspeed made once, for the direction it ends on */
+                    inst_set_direction_only(self, add_whole(*inst_direction(self), m));
+                    ox = k43 ? d10 : 0.0;
+                    oy = 0.0;
+                    SELFCHECK(dbl_same(&ox, &(double){k43 ? 0 + (0.0 * d07 + d10) : 0 + 0.0}) &&
+                              dbl_same(&oy, &(double){0 + 0.0 * d07}), "still waving offsets");
+                    inst_set_direction(self, add_whole(*inst_direction(self), -m));
+                } else {
+                    inst_set_direction(self, add_whole(*inst_direction(self), m));
+                    hs = self->hspeed;
+                    if (k43) ox = 0 + (hs * d07 + d10); else ox = 0 + hs;
+                    vs = self->vspeed;
+                    if (k43) oy = 0 + vs * d07; else oy = 0 + vs;
+                    inst_set_direction(self, add_whole(*inst_direction(self), -m));
+                }
             } else ox = oy = 0.0;
             {
                 /* whole pens and offsets at d = 1 or 2 (the still options: the motion read as 0): round(v * d) / d is v,
@@ -927,8 +988,14 @@ static int native_writer_draw(Instance *self) {
         } else {
             r1 = gm_random(shake);
             r2 = gm_random(shake);
-            ox = 0 + (r1 - shake / 2); oy = 0 + (r2 - shake / 2);
-            if (dbl_nonzero(&d)) { X = floor((lx + ox) * d + 0.5) / d; Y = floor((v[W_MYY]->r + oy) * d + 0.5) / d; }
+            {
+                /* shake / 2 and 0 + v from the bits (a halving moves the exponent; +0 + v is v but for -0), the pens at
+                 * d = 1 or 2 as whole numbers (wr_pen): a shaking text's letters, soft float without a 387 */
+                const double hs2 = dhalf(shake);
+                ox = zero_plus(r1 - hs2); oy = zero_plus(r2 - hs2);
+                SELFCHECK(dbl_same(&ox, &(double){0 + (r1 - shake / 2)}) && dbl_same(&oy, &(double){0 + (r2 - shake / 2)}), "shaken offsets");
+            }
+            if (dbl_nonzero(&d)) { X = wr_pen(lx + ox, d, dpow12); Y = wr_pen(v[W_MYY]->r + oy, d, dpow12); }
             else X = Y = 0;
         }
         ch[0] = (char)c; ch[1] = 0;
@@ -941,21 +1008,26 @@ static int native_writer_draw(Instance *self) {
                   t1 > -(1 << 20) && t1 < (1 << 20) && t2 > -(1 << 20) && t2 < (1 << 20)))
                 landed = 0;
         }
-        lx = lx + spc;
-        if (font == 8) {
-            if (c == 'w' || c == 'm') lx = lx + 2;
-            else if (c == 'i' || c == 'l') lx = lx - 2;
-            else if (c == 's' || c == 'j') lx = lx - 1;
-        } else if (font == 9) {
-            switch (c) {
-            case 'D': case 'M': case 'C': case 'A': case 'H': case 'B': case 'G': lx = lx + 1; break;
-            case 'Q': lx = lx + 3; break;
-            case 'L': case 'K': case 'T': case 'F': case 'J': lx = lx - 1; break;
-            case '.': case '!': case '?': lx = lx - 3; break;
-            case 'O': case 'W': lx = lx + 2; break;
-            case 'I': case '\'': lx = lx - 6; break;
-            case 'P': case 'R': lx = lx - 2; break;
+        lx = add_whole(lx, spc);
+        {
+            int adj = 0;
+            if (font == 8) {
+                if (c == 'w' || c == 'm') adj = 2;
+                else if (c == 'i' || c == 'l') adj = -2;
+                else if (c == 's' || c == 'j') adj = -1;
+            } else if (font == 9) {
+                switch (c) {
+                case 'D': case 'M': case 'C': case 'A': case 'H': case 'B': case 'G': adj = 1; break;
+                case 'Q': adj = 3; break;
+                case 'L': case 'K': case 'T': case 'F': case 'J': adj = -1; break;
+                case '.': case '!': case '?': adj = -3; break;
+                case 'O': case 'W': adj = 2; break;
+                case 'I': case '\'': adj = -6; break;
+                case 'P': case 'R': adj = -2; break;
+                }
             }
+            /* (lx + 2, lx - 2 ..: the double add of a whole number, as written) */
+            if (adj) lx = add_whole(lx, tx_dbl(adj));
         }
         v[W_MYX]->r = lx;
         n += c == '^' ? 2 : 1;
@@ -2846,6 +2918,58 @@ static int native_crybullet2_step(Instance *self) {
  * The collision test as spec 033's: a heart whose box the helix's cannot reach is not found, and with every heart so the
  * builtin's answer is "none"; else the builtin itself with the bbox values as the builtin variables give them. */
 static struct { int init, ok, retry, heart, k[3], rh_h; double rh; BuiltinFn coll; } sh;
+/* The far test against the heart (collide.c inst_far_apart) without the helix's whole position: far when floor(xa) and
+ * floor(xb) are more than d = ra + rb + 2 apart, or the y's - that is xa >= floor(xb) + d + 1 or xa < floor(xb) - d -
+ * asked of the helix's own x and y against those bounds (made into doubles once), while the heart's position, scales
+ * and mask and the helix's scales and mask are the bits the bounds were made from (the helixes of a wave share them;
+ * the mask as its two fields, inst_mask_sprite's inputs),
+ * and the helix lies within 2^20 (where inst_far_apart makes its whole position).  The same answers as inst_far_apart:
+ * ~250 helixes a step made their whole positions only for it. */
+int inst_reach_at(Instance *in, int *x, int *y, int64_t *r);       /* collide.c */
+int inst_reach_only(Instance *in, int64_t *r);
+static struct {
+    int ok, hmi, hspr, ami, aspr;      /* the heart's and the helix's mask_index and sprite_index (inst_mask_sprite's) */
+    Instance *h;
+    uint32_t hser, hb[8], ab[4];       /* the heart's x, y, xscale, yscale bits; the helix's xscale, yscale bits */
+    double lo[2], hi[2];               /* far when x < lo[0] or x >= hi[0], y alike */
+} hf;
+static int helix_far(Instance *a, Instance *b) {
+    const uint32_t xh = DBL_HI(&a->x) & 0x7FFFFFFFu, yh = DBL_HI(&a->y) & 0x7FFFFFFFu;
+    if (xh >= 0x41300000u || yh >= 0x41300000u) return inst_far_apart(a, b);     /* (2^20 and up, inf, NaN) */
+    if (!(hf.ok && b == hf.h && b->serial == hf.hser && DBL_LO(&b->x) == hf.hb[0] && DBL_HI(&b->x) == hf.hb[1] &&
+          DBL_LO(&b->y) == hf.hb[2] && DBL_HI(&b->y) == hf.hb[3] && DBL_LO(&b->image_xscale) == hf.hb[4] &&
+          DBL_HI(&b->image_xscale) == hf.hb[5] && DBL_LO(&b->image_yscale) == hf.hb[6] &&
+          DBL_HI(&b->image_yscale) == hf.hb[7] && b->mask_index == hf.hmi && b->sprite_index == hf.hspr &&
+          DBL_LO(&a->image_xscale) == hf.ab[0] && DBL_HI(&a->image_xscale) == hf.ab[1] &&
+          DBL_LO(&a->image_yscale) == hf.ab[2] && DBL_HI(&a->image_yscale) == hf.ab[3] && a->mask_index == hf.ami &&
+          a->sprite_index == hf.aspr)) {
+        int xb, yb;
+        int64_t ra, rb;
+        int32_t d;
+        hf.ok = 0;
+        if (!inst_reach_at(b, &xb, &yb, &rb) || !inst_reach_only(a, &ra) || ((uint64_t)ra >> 28) || ((uint64_t)rb >> 28) ||
+            xb <= -(1 << 29) || xb >= (1 << 29) || yb <= -(1 << 29) || yb >= (1 << 29))
+            return inst_far_apart(a, b);
+        d = (int32_t)ra + (int32_t)rb + 2;
+        hf.lo[0] = int_dbl(xb - d); hf.hi[0] = int_dbl(xb + d + 1);
+        hf.lo[1] = int_dbl(yb - d); hf.hi[1] = int_dbl(yb + d + 1);
+        hf.h = b; hf.hser = b->serial;
+        hf.hb[0] = DBL_LO(&b->x); hf.hb[1] = DBL_HI(&b->x); hf.hb[2] = DBL_LO(&b->y); hf.hb[3] = DBL_HI(&b->y);
+        hf.hb[4] = DBL_LO(&b->image_xscale); hf.hb[5] = DBL_HI(&b->image_xscale);
+        hf.hb[6] = DBL_LO(&b->image_yscale); hf.hb[7] = DBL_HI(&b->image_yscale);
+        hf.hmi = b->mask_index; hf.hspr = b->sprite_index;
+        hf.ab[0] = DBL_LO(&a->image_xscale); hf.ab[1] = DBL_HI(&a->image_xscale);
+        hf.ab[2] = DBL_LO(&a->image_yscale); hf.ab[3] = DBL_HI(&a->image_yscale);
+        hf.ami = a->mask_index; hf.aspr = a->sprite_index;
+        hf.ok = 1;
+    }
+    {
+        const int far = dbl_less_fin(&a->x, &hf.lo[0]) || !dbl_less_fin(&a->x, &hf.hi[0]) ||
+                        dbl_less_fin(&a->y, &hf.lo[1]) || !dbl_less_fin(&a->y, &hf.hi[1]);
+        SELFCHECK(far == inst_far_apart(a, b), "helix far test");
+        return far;
+    }
+}
 /* sin(s / sv) * sf by the bits of s, sv and sf (a pure function of them): the helixes of a wave share s and sf, and sv
  * is +4 and -4 by turns - ~250 helixes a frame ask for a few values (each a division, a sine and a product, soft float
  * without a 387).  The last two values first (consecutive helixes), then a table.  (Its index once dropped the sign of
@@ -2872,7 +2996,10 @@ static int native_asghelix_step(Instance *self) {
     if (!nv_ok(self, NV_HELIX)) nv_fill(self, NV_HELIX, sh.k, 3);
     v = self->nv_v;
     if (!(sv_s = v[0]) || !(sv_sv = v[1]) || !(sv_sf = v[2]) || (sv_s->type | sv_sv->type | sv_sf->type) != VT_REAL) return 0;
-    sv_s->r = sv_s->r + 1;
+#ifdef UT_SELFCHECK
+    { double w_ = sv_s->r + 1, t_ = sv_s->r; if (dbl_add_int(&t_, 1)) SELFCHECK(dbl_same(&w_, &t_), "helix s + 1"); }
+#endif
+    if (!(UT_FIXED_PATHS && dbl_add_int(&sv_s->r, 1))) sv_s->r = sv_s->r + 1;      /* s += 1 */
     {
         const uint32_t a0 = DBL_LO(&sv_s->r), a1 = DBL_HI(&sv_s->r), b0 = DBL_LO(&sv_sv->r), b1 = DBL_HI(&sv_sv->r);
         const uint32_t c0 = DBL_LO(&sv_sf->r), c1 = DBL_HI(&sv_sf->r);
@@ -2901,9 +3028,9 @@ static int native_asghelix_step(Instance *self) {
     {
         Instance *one, **list;
         int n = coll_list(sh.heart, &one, &list), k;
-        if (n < 0) near = one && one != self && !inst_far_apart(self, one);
+        if (n < 0) near = one && one != self && !helix_far(self, one);
         else {
-            for (k = 0; k < n && !near; k++) near = list[k] != self && !inst_far_apart(self, list[k]);
+            for (k = 0; k < n && !near; k++) near = list[k] != self && !helix_far(self, list[k]);
             if (list) inst_free_list(list);
         }
     }
@@ -2954,8 +3081,9 @@ static int native_orangeparticle_step(Instance *self) {
 
 /* ------------------------------------------------------------ spec 080: Asgore's embers made - obj_orangeparticle's Create,
  * obj_orangeparticlegen's Step (one ember a frame).  Scenery: Reduced (g_lite): an ember that Scenery: Reduced does not
- * draw (draw.c lite_plain bit 32: an id that is not a multiple of 4 - spec 080's odd ids, and half of the even ones, a
- * thinner Scenery: Reduced) is not made at all: its id and its Create's nine random draws are used up as if it were.  Only while
+ * draw (draw.c lite_plain bit 32: an id that is not a multiple of 8 - spec 080's odd ids, and three in four of the even
+ * ones, a thinner Scenery: Reduced) is not made at all: its id and its Create's nine random draws are used up as if it
+ * were.  Only while
  * nothing can tell: the ember's only events are this Create and spec 076's Step (both done here, their hashes checked),
  * it has no parent, and no object has a collision event with it. */
 extern const uint32_t g_lite_ember_mask;    /* draw.c */
@@ -3030,6 +3158,82 @@ static int native_orangeparticlegen_step(Instance *self) {
         return 1;
     }
     inst_create(ogen.obj, px, py, 0, 1, self);  /* instance_create (its value unused): the Create above runs in it */
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 081: obj_mercybutton_part, Step (the MERCY button's
+ * pieces in Asgore's battle): image_angle += aa.  Scenery: Reduced (g_lite): a piece that falls for ever (gravity 1 at
+ * 270, friction 0.1, falling, all finite) and whose top is 1000 below every view is removed, as instance_destroy() would
+ * (it has no Destroy event): the pieces cost a square root, an arc tangent, a sine and a cosine a step each for the rest of
+ * the fight (the friction).  Only while nothing can tell: the object's only events are its Create and this Step (both
+ * hashes checked), it has no parent, is not persistent, and no object has a collision event with it. */
+static uint32_t code_hash(int ci);
+static int native_mercypart_step(Instance *self);
+static struct { int init, lite_ok, k_aa; } mbp;
+static void mercypart_init(void) {
+    int o, ci, cs, i, e;
+    mbp.init = 1;
+    mbp.k_aa = key_of("aa");
+    o = find_object("obj_mercybutton_part");
+    if (o < 0) return;
+    ci = event_code("obj_mercybutton_part", EV_CREATE);
+    cs = event_code("obj_mercybutton_part", EV_STEP);
+    if (ci < 0 || cs < 0 || !g_native || g_native[cs] != native_mercypart_step || code_hash(ci) != 0x826E8436u) return;
+    {
+        const int par = G.obj[o].parent;
+        if (par >= 0 && par < G.nobj) return;
+    }
+    if (G.obj[o].persistent) return;
+    for (e = 0; e < EV_SLOTS; e++)
+        if (((G.obj[o].evmask[e >> 5] >> (e & 31)) & 1) && e != EV_CREATE && e != EV_STEP) return;
+    for (i = 0; i < SUB_KINDS; i++) if (G.obj[o].nsub[i]) return;
+    for (e = 0; e < G.nobj; e++)
+        for (i = 0; i < G.obj[e].nsub[SUB_COLLISION]; i++)
+            if (obj_is_a(o, G.obj[e].sub[SUB_COLLISION][i].sub)) return;
+    mbp.lite_ok = 1;
+}
+static inline int dfinite_b(const double *v) { return (DBL_HI(v) & 0x7FF00000u) != 0x7FF00000u; }
+static inline int dsame_b(const double *a, const double *b) { return DBL_HI(a) == DBL_HI(b) && DBL_LO(a) == DBL_LO(b); }
+/* spec 081's test: the piece falls for ever and its top is far below what any view can show */
+static int mercypart_gone(Instance *self) {
+    static const double d1 = 1, d270 = 270, d01 = 0.1, d1000 = 1000;
+    const Sprite *sp;
+    double b, ms, xs, ys, r;
+    int v, any = 0;
+    if (!dsame_b(&self->gravity, &d1) || !dsame_b(&self->gravity_direction, &d270) || !dsame_b(&self->friction, &d01))
+        return 0;
+    if (!dfinite_b(&self->hspeed) || !dfinite_b(&self->vspeed) || !dfinite_b(&self->x) || !dfinite_b(&self->y)) return 0;
+    if ((DBL_HI(&self->vspeed) & 0x80000000u) || !((DBL_HI(&self->vspeed) & 0x7FFFFFFFu) | DBL_LO(&self->vspeed)))
+        return 0;                                               /* (vspeed > 0) */
+    if (self->persistent || (unsigned)self->sprite_index >= (unsigned)G.nspr) return 0;
+    sp = &G.spr[self->sprite_index];
+    /* R: the farthest any of its pixels can be from (x, y), turned or not */
+    xs = fabs(self->image_xscale);
+    ys = fabs(self->image_yscale);
+    ms = ys > xs ? ys : xs;
+    r = int_dbl(abs(sp->ox) + abs(sp->oy) + sp->w + sp->h) * ms;
+    /* B: the lowest row any view shows (as draw.c draws the room: without views, the window or the room) */
+    b = 0;
+    if (R.views_enabled)
+        for (v = 0; v < 8; v++)
+            if (R.view[v].visible && R.view[v].w > 0 && R.view[v].h > 0) {
+                double t = R.view[v].y + R.view[v].h;
+                if (!any || t > b) b = t;
+                any = 1;
+            }
+    if (!any) {
+        int h = G.win_h > 0 ? G.win_h : 480;
+        if (h < R.h) h = R.h;
+        b = int_dbl(h);
+    }
+    return self->y - r > b + d1000;
+}
+static int native_mercypart_step(Instance *self) {
+    RValue *aa;
+    if (!mbp.init) mercypart_init();
+    if (!real_var(self, mbp.k_aa, &aa)) return 0;
+    self->image_angle = self->image_angle + aa->r;          /* image_angle += aa */
+    if (g_lite && mbp.lite_ok && mercypart_gone(self)) inst_destroy(self, 1);
     return 1;
 }
 
@@ -3783,6 +3987,7 @@ void natives_init(void) {
         {"obj_whtpxlgrav", EV_OTHER(OTHER_ANIM_END), 0x3F7CD205u, native_kill_object},
         {"obj_coverup", EV_ALARM0 + 1, 0x3F7CD205u, native_kill_object},
         {"obj_vaporized_new", EV_DRAW, 0xF0552F56u, native_vaporized_draw},
+        {"obj_mercybutton_part", EV_STEP, 0x062C9604u, native_mercypart_step},
         {NULL, 0, 0, NULL}
     };
     /* scripts: {script, the byte code's hash, handler} */

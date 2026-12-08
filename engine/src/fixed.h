@@ -31,6 +31,107 @@
 static inline uint64_t dbits(double v) { uint64_t b; memcpy(&b, &v, 8); return b; }
 static inline int dzero(double v) { return (dbits(v) << 1) == 0; }          /* +0 or -0 */
 static inline int done(double v) { return dbits(v) == 0x3FF0000000000000ull; } /* exactly 1.0 */
+/* *x + k for a whole k as the double sum gives it, from the high word alone: for 1 <= |x| < 2^21 (exponent E, 0..20)
+ * and |k| < 2^(E + 1), k is a whole number of the high word's units of x (2^(E - 20)), the low word is not touched, and
+ * the sum is exact while its exponent stays E (with equal signs below 2^(E + 1), with opposite signs not below 2^E).
+ * 0 otherwise (the caller adds).  (A counter that is not a whole number, + 1 every step: ~250 fire helixes a frame, soft
+ * float without a 387) */
+typedef uint32_t __attribute__((may_alias)) fx_u32a;      /* (a double's words read and written in place) */
+static inline int dbl_add_int(double *x, int32_t k) {
+    const uint32_t hi = ((const fx_u32a *)x)[1];
+    const uint32_t e = ((hi >> 20) & 0x7FFu) - 1023u;
+    const uint32_t ak = k < 0 ? 0u - (uint32_t)k : (uint32_t)k;
+    uint32_t hm, kk;
+    if (e > 20u || !ak || (ak >> e) > 1u) return 0;
+    kk = ak << (20u - e);                                   /* (below 2^21) */
+    hm = (hi & 0xFFFFFu) | 0x100000u;
+    if (((int32_t)hi < 0) == (k < 0)) { hm += kk; if (hm >> 21) return 0; }
+    else { if (hm < kk + 0x100000u) return 0; hm -= kk; }
+    ((fx_u32a *)x)[1] = (hi & 0xFFF00000u) | (hm & 0xFFFFFu);
+    return 1;
+}
+#if UT_FIXED_PATHS
+/* ---- integer sine and cosine of an angle in degrees, 2^-62 fixed point (gfx.c rot_xf_int, collide.c bbox_rot_int: a
+ * turned sprite's transform and box without soft float).  The angle to 2^-40 of a degree, reduced modulo 360 exactly,
+ * Taylor series on [0, 45] degrees to x^15 / 15! and x^16 / 16!: within 2^-46.8 of the true values (tested against the C
+ * library over 4 million angles); for |angle| < 2^12 the double code's radians, rounded, are within 2^-46 of the true
+ * angle too. */
+static inline uint64_t isc_umul128(uint64_t a, uint64_t b, uint64_t *lo) {
+    uint32_t al = (uint32_t)a, ah = (uint32_t)(a >> 32), bl = (uint32_t)b, bh = (uint32_t)(b >> 32);
+    uint64_t ll = (uint64_t)al * bl, lh = (uint64_t)al * bh, hl = (uint64_t)ah * bl, hh = (uint64_t)ah * bh;
+    uint64_t mid = (ll >> 32) + (uint32_t)lh + (uint32_t)hl;
+    *lo = (mid << 32) | (uint32_t)ll;
+    return hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+}
+/* (a b) / 2^62 toward zero, for a product below 2^124 */
+static inline uint64_t isc_mul62(uint64_t a, uint64_t b) {
+    uint64_t lo, hi = isc_umul128(a, b, &lo);
+    return (hi << 2) | (lo >> 62);
+}
+static inline int64_t isc_smul62(int64_t a, int64_t b) {
+    uint64_t r = isc_mul62(a < 0 ? 0 - (uint64_t)a : (uint64_t)a, b < 0 ? 0 - (uint64_t)b : (uint64_t)b);
+    return (a < 0) != (b < 0) ? -(int64_t)r : (int64_t)r;
+}
+/* sin and cos of rot degrees in 2^-62; 0 when |rot| >= 2^12 or not a number (the double code's radians, rounded, are then
+ * within 2^-46 of the true angle too) */
+static int isc_sincos_deg(double rot, int64_t *s62, int64_t *c62) {
+    static const uint64_t K69 = 10302605451487463598ull;          /* pi / 180 * 2^69 */
+    static const uint64_t S[8] = {4611686018427387904ull, 768614336404564651ull, 38430716820228233ull, 915017067148291ull,
+                                  12708570377060ull, 115532457973ull, 740592679ull, 3526632ull};     /* 1/1!, 1/3! .. 1/15! */
+    static const uint64_t C[9] = {4611686018427387904ull, 2305843009213693952ull, 192153584101141163ull,
+                                  6405119470038039ull, 114377133393536ull, 1270857037706ull, 9627704831ull, 52899477ull,
+                                  220414ull};                                                        /* 1/0!, 1/2! .. 1/16! */
+    uint64_t b = dbits(rot), m, R, r, x, z, ts, tc, sn, cs, t;
+    int e = (int)((b >> 52) & 0x7FF), sh, q, k;
+    const int neg = (int)(b >> 63);
+    if (e >= 1023 + 12) return 0;                          /* |rot| >= 2^12, inf, NaN */
+    if (!e) R = 0;
+    else {
+        m = (b & 0xFFFFFFFFFFFFFull) | (1ull << 52);       /* |rot| = m 2^(e - 1075); R = |rot| 2^40 rounded */
+        sh = e - 1075 + 40;
+        if (sh >= 0) R = m << sh;
+        else if (sh <= -60) R = 0;
+        else R = (m + (1ull << (-sh - 1))) >> -sh;
+    }
+    r = ((uint64_t)((uint32_t)(R >> 43) % 45u) << 43) | (R & ((1ull << 43) - 1));     /* modulo 360 2^40 = 45 2^43 */
+    q = 0;
+    if (r >= (180ull << 40)) { r -= 180ull << 40; q = 2; }
+    if (r >= (90ull << 40)) { r -= 90ull << 40; q++; }
+    k = r > (45ull << 40);                                 /* (above 45 degrees: the other one of 90 - r) */
+    if (k) r = (90ull << 40) - r;
+    x = isc_umul128(r << 17, K69, &t);                     /* radians in 2^-62 */
+    z = isc_mul62(x, x);
+    ts = S[7];
+    for (sh = 6; sh >= 0; sh--) ts = S[sh] - isc_mul62(z, ts);
+    sn = isc_mul62(x, ts);
+    tc = C[8];
+    for (sh = 7; sh >= 0; sh--) tc = C[sh] - isc_mul62(z, tc);
+    cs = tc;
+    if (k) { t = sn; sn = cs; cs = t; }
+    switch (q) {
+    case 0: *s62 = (int64_t)sn; *c62 = (int64_t)cs; break;
+    case 1: *s62 = (int64_t)cs; *c62 = -(int64_t)sn; break;
+    case 2: *s62 = -(int64_t)sn; *c62 = -(int64_t)cs; break;
+    default: *s62 = -(int64_t)cs; *c62 = (int64_t)sn; break;
+    }
+    if (neg) *s62 = -*s62;
+    return 1;
+}
+#endif
+/* s * g == 0.5 as the doubles say it, for g a positive power of two (a view scale): s == 2^(-1 - k) by the bits - a
+ * product with a power of two only moves the exponent, short of the subnormal numbers, which 0.5 is far from; else
+ * the product (a writer's letters ask it once a letter: soft float without a 387) */
+static inline int dmul_half(double s, double g) {
+#if UT_FIXED_PATHS
+    const uint64_t bg = dbits(g);
+    const unsigned eg = (unsigned)(bg >> 52) & 0x7FF;
+    if (!(bg & 0x800FFFFFFFFFFFFFull) && eg - 1u < 0x7FEu) {        /* g = 2^k, positive and normal: eg = k + 1023 */
+        const int es = 2045 - (int)eg;                               /* the exponent field of 2^(-1 - k) */
+        if (es >= 1 && es <= 2046) return dbits(s) == (uint64_t)es << 52;
+    }
+#endif
+    return s * g == 0.5;
+}
 /* v as a fixed-point value with 24 fractional bits, if v is a multiple of 2^-12 with |v| < 2^24.
  * Such values have at most 36 significant bits, so sums and power-of-two scalings of a few of
  * them are exact in double arithmetic too: computing with these integers gives the same

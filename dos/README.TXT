@@ -774,6 +774,37 @@ What differs:
         smoothly (the end of Undyne's spears in Waterfall).  The game is
         the same.
 
+  * Version 6.35 (2026-12-08):
+      - Busy battles faster on a 386.  At about a 386DX-40's speed, a
+        frame (step, draw and show) with the 386 options:
+                                       with a 387     without a 387
+          Asgore's fire                 98 ->  65 ms  144 ->  89 ms
+          a monster turning to dust     34 ->  34 ms   44 ->  40 ms
+          Toriel's fire                 30 ->  28 ms   36 ->  33 ms
+          Napstablook's tears           24 ->  24 ms   41 ->  38 ms
+          Napstablook's speech bubbles  24 ->  23 ms   32 ->  29 ms
+        and in the default game (no Slow PC options):
+          Asgore's fire                 69 ->  69 ms  146 -> 143 ms
+          a monster turning to dust     57 ->  56 ms   74 ->  70 ms
+        Asgore's fight: the 22 pieces of the broken MERCY button, which
+        keep falling far below the screen for the rest of the fight,
+        are turned by the program's own code instead of the game's
+        interpreted code; the test whether a fireball is near your SOUL
+        no longer works out each fireball's whole position; the
+        fireballs' small copies are kept and drawn cheaper.  Without a
+        387, a turned sprite (Napstablook's tears, Asgore's spear) is
+        set up with whole numbers, and letters (waving, shaking, small)
+        are placed with fewer floating-point steps.  The game and its
+        pictures are the same (checked against 6.34 in every battle and
+        room, frame by frame).
+      - Scenery effects: Reduced: Asgore's embers are made and drawn one
+        in eight (6.34: one in four); his held spear and hands are drawn
+        from a kept picture, turned to the nearest quarter of a degree
+        and placed on whole pixels (at most half a pixel off at their
+        ends); the MERCY button's pieces are removed about two seconds
+        after the button breaks, once they can never be seen again.
+        The game is the same.
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 
