@@ -168,15 +168,27 @@ allocated at first use).
    fight slower than a build a few days older: not found in the cloud) and in DOSBox with the 486 profiles.
 4. (Done 2026-12-05: the 6.25 installers, repacked from 6.24's.) A change of the installer's code or of the
    converter needs a real rebuild (build_installer.sh) on the user's PC.
-5. 386 speed: the gloves segment and per-bullet scripts in battles. Battles measured 2026-12-06 (386 options):
-   Toriel's fire (battle group 22, ~93 blt_minihelix a frame) 456 K host instructions a frame, Napstablook
-   (group 20; inputs/actloop.txt reaches his tears) 230-290 K; the smooth Flowey knife round is 167 K. Exact
-   engine speed-ups first (session B, 6.28: Toriel's fire 91.4 %, others unchanged). The bullets' own events are a
-   few lines each (handlers would save ~8 %); the cost is the engine's per-bullet drawing (~1.5 K host instructions a
-   small sprite), the retained frame, motion, collision and bounding boxes. Napstablook's speech bubbles: the
-   waving letters (shake > 38) run in the VM (spec 035 leaves them): a spec for that branch would pay in every
-   battle with a bubble. Session A has a private bytecode disassembler (scratch: UT_DISASM=name in a copy of the
-   engine with dis.c; fullbin cleanroom/acheck/dis.c) to write such specs.
+5. 386 speed in busy battles. The yardstick is the DOS harness (testdata tests/dosmeas.sh, tests/dos-battles.txt,
+   tests/dos-base629/). Done: 6.30 (Asgore's fire 46 / 65 % of 6.29's frame time with / without a 387, Napstablook's
+   bubbles 67 / 73 %, battle entry 724 -> 448 ms) and 6.31 (no FPU: Toriel's fire 77 %, Asgore's 54 %). Not moved:
+   the monster dust (dust24: ~72 / 97 ms a frame, every kill) and Napstablook's tears (nap20t ~27 / 50 ms).
+   - Tried and rejected (2026-12-08): drawing only part of the dust under Scenery: Reduced. Half the particles,
+     left out of the draw list, saved only 9-12 % of a dust frame; not worth a thinner cloud. In the clean repo
+     after 558bc2f: 2883495, 7165786, a409575 = the test switch -litedust N (one particle in 2^N), off by default:
+     the picture is 6.29's. Not yet in a release (nothing visible changes).
+   - Next (B's design, not built): an exact quick path per dust particle in draw.c's general draw loop
+     (`if (!quick(in)) draw_instance(in);`). It applies when: g_flite_vis is NULL, dr_rec is 0, Lite's cells are
+     off, the object has no Draw handler or g_lite_hold entry and (g_lite_plain[obj] & 15) == 0, the scales are
+     exactly 1, the angle 0 and the alpha 1, the view scale is 0.5 with a whole offset, the frame is one colour and
+     loaded, and dbl_floor_guard_any holds on x and y. It keeps the chain's side effects in order (the pump
+     countdown, g_draw_inst, g->lru = gfx_clock), then solid_half's box and fill_fb_box (the tint table when
+     image_blend is not white). Estimate: 100-150 of ~285 instructions a particle, ~10-14 ms of dust24's
+     53 / 66 ms of drawing; profile line by line first. Also open: the integer set-up for turned and scaled
+     sprites at arbitrary scales (the tears, Asgore's embers: the column steps are rounded doubles too, so they
+     need near-edge checks), gravity's sine as a sign flip (~1 ms), the outside test, draw-list sort and
+     animation for ~960 instances. B's helper scripts: /home/user/clean-tmp/bin (container only).
+   - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
+     changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.
 7. (Done 6.29: paged mode's stripes. They were the plane-at-a-time writes into the shown page, not a scroll
    timing effect; fixed by writing bands of rows. To confirm on the user's PCem ET4000.)
