@@ -36,6 +36,11 @@ is public. All rights to UNDERTALE belong to Toby Fox; GPL-3.0 covers only the e
   `engine/README.md` (build instructions). `make sdl` works anywhere with gcc and SDL2. The DOS build needs
   DJGPP gcc 12.2 (andrewwutw/build-djgpp v3.4, djgpp-linux64-gcc1220) and CWSDPMI 7b: a web session installs
   them itself (about 80 MB; with them 6.24's DOS programs came out byte-identical to the release).
+  Releases are built from THIS `engine/src`: it is the clean-room repo's engine plus session A's
+  datacheck.c/h (6.26: -checkdata, SETUP's "Check the game files" and its test hooks). To take B's work, apply
+  the clean repo's `git diff OLD NEW -- engine/src` here (6.30-6.32 did), then `make dos OUT=dir` and
+  `make dos-nofpu OUT=dir` (engine/tools links to the toolchain). A build of the clean repo alone lacks the
+  data check (6.32's first build did; caught before release).
 
 ## What is NOT in this repo
 - The DJGPP cross-compiler and CWSDPMI (download them, above), and the installers' build environments.
@@ -68,6 +73,15 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
 - Tests passed with both: a fresh install gave all five files IDENTICAL, an overwrite was refused without
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
+
+## 6.32 in short
+Scenery: Reduced draws a monster's dust thinner: one particle (obj_whtpxlgrav) in four (clean 227659b sets
+g_lite_dust 2; B's 7165786 leaves the others out of the draw list: they exist and move, the game is the same;
+-litedust N, 0 all). The cut had been rejected after 6.31 by A while the user slept; the user wants it (thinning
+decoration is what Scenery: Reduced is for). dust24 with the 386 options: 72 -> 59 ms a frame (387), 97 -> 84 ms (no
+FPU). Checked against 6.31 (run_632.sh): hc default and portable identical; with the 386 options the state identical
+in all 592 and, with -litedust 0, the pictures too (with the cut 71 battles' pictures differ: the dust); the busy
+battles played long with the 386 options, state identical every frame.
 
 ## 6.31 in short
 B's 558bc2f (gfx.c): the blit set-up of unrotated sprites at fractional positions in fixed point (32 fraction bits;
@@ -155,6 +169,8 @@ allocated at first use).
   with every change.
 - Lossy speed-ups only in optional modes (Plain Flowey fight, Scenery: Reduced). The default must play
   exactly like the original. The "Low" mode was rejected.
+- In those modes, thinning or simplifying decoration (dust, embers, sparkles) is a wanted trade on a 386: never
+  reject such a cut because it looks thinner (the user, 2026-12-08). What can hurt the player stays exact.
 - The whole game should run on a 386 (8 MB, no 387 with UTNOFPU). A 486 is already smooth.
 - Each new build is added next to the old ones. Never change older released builds.
 - Tests run silently (no sound) and headless. Don't wake the user's screen.
@@ -170,23 +186,17 @@ allocated at first use).
    converter needs a real rebuild (build_installer.sh) on the user's PC.
 5. 386 speed in busy battles. The yardstick is the DOS harness (testdata tests/dosmeas.sh, tests/dos-battles.txt,
    tests/dos-base629/). Done: 6.30 (Asgore's fire 46 / 65 % of 6.29's frame time with / without a 387, Napstablook's
-   bubbles 67 / 73 %, battle entry 724 -> 448 ms) and 6.31 (no FPU: Toriel's fire 77 %, Asgore's 54 %). Not moved:
-   the monster dust (dust24: ~72 / 97 ms a frame, every kill) and Napstablook's tears (nap20t ~27 / 50 ms).
-   - Tried and rejected (2026-12-08): drawing only part of the dust under Scenery: Reduced. Half the particles,
-     left out of the draw list, saved only 9-12 % of a dust frame; not worth a thinner cloud. In the clean repo
-     after 558bc2f: 2883495, 7165786, a409575 = the test switch -litedust N (one particle in 2^N), off by default:
-     the picture is 6.29's. Not yet in a release (nothing visible changes).
-   - Next (B's design, not built): an exact quick path per dust particle in draw.c's general draw loop
-     (`if (!quick(in)) draw_instance(in);`). It applies when: g_flite_vis is NULL, dr_rec is 0, Lite's cells are
-     off, the object has no Draw handler or g_lite_hold entry and (g_lite_plain[obj] & 15) == 0, the scales are
-     exactly 1, the angle 0 and the alpha 1, the view scale is 0.5 with a whole offset, the frame is one colour and
-     loaded, and dbl_floor_guard_any holds on x and y. It keeps the chain's side effects in order (the pump
-     countdown, g_draw_inst, g->lru = gfx_clock), then solid_half's box and fill_fb_box (the tint table when
-     image_blend is not white). Estimate: 100-150 of ~285 instructions a particle, ~10-14 ms of dust24's
-     53 / 66 ms of drawing; profile line by line first. Also open: the integer set-up for turned and scaled
-     sprites at arbitrary scales (the tears, Asgore's embers: the column steps are rounded doubles too, so they
-     need near-edge checks), gravity's sine as a sign flip (~1 ms), the outside test, draw-list sort and
-     animation for ~960 instances. B's helper scripts: /home/user/clean-tmp/bin (container only).
+   bubbles 67 / 73 %, battle entry 724 -> 448 ms) and 6.31 (no FPU: Toriel's fire 77 %, Asgore's 54 %). Not moved
+   by 6.31: the monster dust (dust24: ~72 / 97 ms a frame, every kill) and Napstablook's tears (nap20t ~27 / 50 ms).
+   - 6.32: under Scenery: Reduced one dust particle in four is drawn (the others left out of the draw list;
+     -litedust N). dust24 with the 386 options 72 -> 59 / 97 -> 84 ms.
+   - Running (2026-12-08, a fresh B): specs 077-079 (the particle's Create, the vaporizer's Draw - with Scenery:
+     Reduced the left-out particles are not made at all, their ids and random draws kept, so the picture stays
+     6.32's - and the kill-only events); Asgore's fire (asg100 157 / 304 ms: ~500 fireballs a frame, sprite blits
+     79 / 161 ms, step events 34 / 71 ms: memoized sines, cheaper blits, the arbitrary-scale integer set-up); the
+     tears (nap20t 27 / 50); Toriel (tor22 34 / 48); the exact quick path per dust particle for the default game
+     (B's earlier design: in draw.c's general loop when the particle is an unscaled, unturned, opaque one-colour
+     frame at view scale 0.5 with a whole offset; ~100-150 of ~285 instructions a particle).
    - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
      changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.

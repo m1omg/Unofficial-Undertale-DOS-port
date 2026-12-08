@@ -229,6 +229,8 @@ static int dl_slot_index(int slot) {
 }
 extern int g_null_render;
 extern uint8_t *g_flite_vis;
+extern uint8_t *g_lite_plain;               /* (below: -lite's per-object rules) */
+extern int g_lite_dust;
 static void build_list(void) {
     Instance *in;
     dln = 0;
@@ -340,8 +342,13 @@ static void build_list(void) {
         static uint64_t *qd;
         static int qn = -1, qcap;
         int same = 1, sdep = 1, i;
+        /* (-lite: the dust's particles left out but one in 2^g_lite_dust - lite_plain_tab's bit 16: no Draw event, so
+         * the game is the same; never sorted nor dispatched) */
+        const uint32_t dmask = g_lite_plain ? (1u << g_lite_dust) - 1 : 0;
         for (in = g_inst_first; in; in = in->next)
             if (!in->marked && in->active && dln < dlcap) {
+                if (dmask && (unsigned)in->obj < (unsigned)G.nobj && (g_lite_plain[in->obj] & 16) && ((uint32_t)in->id & dmask))
+                    continue;
                 if (same) {
                     if (dln >= qn || ql[dln] != in || qr[dln] != in->serial) same = 0;
                     else if (qd[dln] != dbits(in->depth)) sdep = 0;
@@ -495,6 +502,7 @@ Instance *g_draw_inst;      /* the instance whose Draw event runs (ffast.c: what
  * state is identical to without -lite.  `alpha`: its sprites are drawn at that steady alpha (of 255). */
 uint8_t *g_lite_hold, *g_lite_alpha;        /* by object; NULL without -lite */
 uint8_t *g_lite_plain;                      /* by object: its own sprite drawn upright and solid or not at all (below) */
+int g_lite_dust = 2;                        /* -litedust N: with -lite, one dust particle in 2^N drawn (build_list); 0 all */
 static uint8_t *s_lite_hold, *s_lite_alpha, *s_lite_plain;
 /* of those, the ones drawn where they are in the room (draw_self, no view-relative position): their hold goes on while
  * the view scrolls (dr.c dr_hold_epoch, dr_reissue rehead).  Waterfall's river ripples: the fog room before Papyrus's
@@ -522,13 +530,16 @@ static const struct { const char *name; uint8_t frames, alpha; } lite_hold_tab[]
  *   1 steam upright & solid when alpha >= 0.5, else dropped
  *   2 rain splashes not drawn
  *   4 one rain drop in three drawn (by instance id)
- *   8 talking face portraits kept on subimage 0 (image_index still animates in state) */
+ *   8 talking face portraits kept on subimage 0 (image_index still animates in state)
+ *  16 a monster's dust: one particle in 2^g_lite_dust drawn (6.32: 2, one in four; -litedust N, 0 all), by instance
+ *     id - ~960 a frame where a monster turns to dust, each a fill; the others are left out of the draw list
+ *     (build_list); the particles move and exist as before */
 static const struct { const char *name; uint8_t bits; } lite_plain_tab[] = {
     {"obj_bouncersteam", 1}, {"obj_steamplume2", 1}, {"obj_normalplink", 2}, {"obj_normaldrop", 4},
     {"obj_face_torieltalk", 8}, {"obj_face_floweytalk", 8}, {"obj_face_sans", 8}, {"obj_face_papyrus", 8},
     {"obj_face_undyne", 8}, {"obj_face_alphys", 8}, {"obj_face_asgore", 8}, {"obj_face_mettaton", 8},
     {"obj_face_asriel", 8}, {"obj_face_torglasses", 8}, {"obj_face_torielblink", 8},
-    {"obj_torface", 8}, {"obj_floface", 8},
+    {"obj_torface", 8}, {"obj_floface", 8}, {"obj_whtpxlgrav", 16},
 };
 #define HOLD_N 128
 static struct HoldEnt { Instance *in; int32_t id; uint32_t gen, epoch, frame0; int16_t op0, nops; } ho[HOLD_N];

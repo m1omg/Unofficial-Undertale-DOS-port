@@ -705,6 +705,18 @@ What differs:
         than whole-number sums, as on a 386.  The game and its pictures
         are the same (checked against 6.29 in every battle and room).
 
+  * Version 6.32 (2026-12-08):
+      - Scenery effects: Reduced draws a monster's dust thinner: one
+        particle in four.  The particles still exist and move as before,
+        so the game is the same; only fewer of them are drawn.  With
+        Reduced and the other 386 options, at about a 386DX-40's speed,
+        step + draw a frame while a monster turns to dust:
+          with a 387       72 -> 59 ms
+          without a 387    97 -> 84 ms
+        Command line: -litedust N draws one particle in 2^N (0: all).
+        Without Reduced nothing changes (checked against 6.31 in every
+        battle and room, frame by frame).
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 

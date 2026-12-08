@@ -855,6 +855,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-plainflowey") || !strcmp(argv[i], "-lowflowey")) { g_flowey_fast = 3; opt_floweyfast = 1; }
         else if (!strcmp(argv[i], "-386flowey")) { g_flowey_fast = 4; opt_floweyfast = 1; }     /* Plain cut further for 386 PCs */
         else if (!strcmp(argv[i], "-no386cut") && i + 1 < argc) { extern int g_f386_off; g_f386_off = atoi(argv[++i]); }   /* (test) */
+        else if (!strcmp(argv[i], "-litedust") && i + 1 < argc) { extern int g_lite_dust; g_lite_dust = atoi(argv[++i]) & 7; }   /* with -lite: one dust particle in 2^N drawn (6.32: 2; 0 all) */
         else if (!strcmp(argv[i], "-liteflowey")) { g_flowey_fast = 2; opt_floweyfast = 1; }   /* the fast picture cut further */
 #ifdef __DJGPP__
         else if (!strcmp(argv[i], "-isa")) { extern int g_span_opt; g_span_opt = 1; }
