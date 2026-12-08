@@ -74,6 +74,53 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.36 in short
+B's round 5 (clean 2e10c3b, from A's spec 082). Lossy, -lite only: Asriel's walls (obj_roundedge's 78 stretched
+spr_asrielbg strips, obj_afinal_body's six) drawn once a pixel, opaque and tinted, through the hook asriel_wall, called
+only for sprite 2470's blits from those two Draws (156322c, d767c93; 2e10c3b restores draw_sprite_general_q's inlining).
+Exact:
+- tinted blits' colour tables, 64 kept and found by a hash of the colour (3a33f64);
+- a narrow stretched blit's row that shows the same source row as the row above, copied from it (59dae0b);
+- at quarter and half turns, a pixel next to a whole number taken from the bits (nw_floor, fuzzed on 30 M cases;
+  9bb829d, 5ab57b1);
+- polygon edges in fixed point with a margin, the doubles only near pixel edges: the Gaster Blasters' beams
+  (2d9d81e);
+- quarter and half turns walked by lines, each pixel's two floors looked up (d95256b; all builds; -norotaxis turns it
+  off);
+- one-pixel lines (e3f499a; 54bb298: flat lines, and long sides between whole points through a per-steps table) and
+  polygon rows and vertices from the bits (2d91e4a). These are only in UT_FIXED_PATHS builds (the no-FPU program and
+  the Linux test build): the 387 program keeps the double code for fills, lines and vertices, because DOSBox counts an
+  x87 instruction as one and the integer walk made asf256 10.6 ms slower there;
+- blended turned sprites by their own walk (c07a75c; Glyde's shots, no faster).
+Harness, ms a frame (387 / no FPU):
+- 386 options: asr255 1052 -> 278 / 1138 -> 336, asf256 286 -> 183 / 540 -> 258, sans95 178 -> 65 / 1080 -> 105, mex81 61 ->
+  62 / 114 -> 92, neo94 85 -> 79 / 92 -> 86, muf56 44 -> 44 / 76 -> 59, undx92 54 -> 54 / 80 -> 68; unchanged within ~1 ms:
+  gly135 179 / 232, mem85 34 / 95, rip90 59 / 93, asg100 65 / 89, dust24 34 / 41, tor22 28 / 33, nap20t 24 / 38, nap20b
+  23 / 30.
+- Default options: asr255d 1041 -> 984 / 1127 -> 1071, asf256d 171 -> 171 / 195 -> 187, asg100d 69 / 144, dust24d 56 / 70
+  (sans95d's frames 1450-1510 come before the blasters in the default game: 33 / 42 in both).
+Checks against 6.35's engine (run_636.sh):
+- hc: default, portable and -nonative 592/592 identical.
+- With the 386 options and the state switches: the states identical in all 592, and the pictures too, except
+  walk_afinaltest (from frame 515: the final form's walls).
+- Eight long battles (22, 20, 24, 100, 101, 255, 256, 95): default identical; portable 255, 256 and 95 identical; with
+  the 386 options the states identical, and the pictures differ only in 255 (from 1631) and 256 (from 966).
+- DOS frame hashes (test builds of the public tree printing FH to stdout, both programs, 6.35 against 6.36): sans95
+  and gly135 (386 options) and asr255d (default) identical in both programs over every frame (1510, 1690, 1730);
+  asf256d, sans95d, gly135d, mex81d and muf56d still running when this was written.
+- The public tree's build against clean 2e10c3b: hc 592/592.
+- No x87 in the no-FPU assembly.
+What A saw in the frame dumps (scratch only):
+- Under the 386 quality (dithered alpha, the 4x4 bayer screen door), the original walls show, on the alpha dots, the
+  texel of the topmost strip that is not transparent there, and black off the dots.
+- The opaque version paints the off-dot pixels too, and leaves the transparent texels black (spr_asrielbg has some),
+  so it looks brighter and blockier.
+- B's round 6 changes rule 1 and rule 2 (spec 082) to draw at the call's own alpha, front to back. Under dithered
+  alpha that is the original picture exactly.
+- Spec 083 (A) covers Asriel's star trails (obj_ultimatrail: integer lines under Reduced; the star's End Step reads
+  trail.xprev[12]) and his afterimages (obj_afterimage_asriel: drawn only at alpha 0.25 or more, one in two). On
+  2e10c3b the afterimages' Draw, 23 a frame, is asr255's largest draw cost.
+
 ## 6.35 in short
 B's round after 6.34 (clean 42f95d4, from A's spec 081): obj_mercybutton_part's Step in C, and under Scenery: Reduced a
 MERCY piece removed once it falls for ever 1000 px below every view (only while the object has exactly its Create and
@@ -284,11 +331,16 @@ allocated at first use).
      (obj_roundedge), his final form 150-290 / up to 550 ms (obj_afinal_body), Sans's Gaster Blasters up to 173 / 1071
      ms, Glyde, Mettaton EX and NEO, Amalgamate, Lost Soul Toriel/Asgore, Muffet, Undyne the Undying 60-120 ms without
      a 387 at their worst; everything else under 45 ms without a 387. See "6.35 in short".
-   - Running (2026-12-08, B's round 5 on clean 91add57): spec 082 (Asriel's walls: under Scenery: Reduced each wall
-     pixel drawn once, opaque), Sans's Gaster Blasters exactly (the draw_line_width beams and turned skulls in soft
-     float), Asriel's final form and Glyde's shots, then the monster bodies (Mettaton EX and NEO, Undyne the Undying,
-     Muffet, Amalgamate, Lost Souls, ...). Harness windows asr255, asf256, sans95, gly135, mex81, neo94, mem85, rip90,
-     muf56, undx92 (B's dos-battles2.txt).
+   - 6.36: Asriel's walls under Scenery: Reduced drawn once a pixel, opaque (spec 082); Sans's Gaster Blasters' quarter
+     turns by table, and without a 387 their beams' edges, lines and fills from whole numbers; 64 tint tables; repeated
+     stretched rows copied. asr255 278 / 336 ms, asf256 183 / 258, sans95 65 / 105, mex81 62 / 92, neo94 79 / 86, muf56
+     44 / 59, undx92 54 / 68; unchanged: gly135 179 / 232, mem85 34 / 95, rip90 59 / 93; default game: asr255d 984 /
+     1071, asf256d 171 / 187.
+   - Running (2026-12-08, B's round 6 on clean aa1eb64): spec 082's walls at the call's own alpha, front to back (the
+     original picture exactly under dithered alpha); spec 083 under Scenery: Reduced (Asriel's star trails with integer
+     lines, his afterimages only at alpha >= 0.25 and one in two); then exact work: obj_ultimabullet's Draw, Glyde's
+     shots, the rest of the Gaster Blasters, obj_cfire's Step (Lost Souls), mem85's blit set-up, the ratings graph and
+     the bodies (Mettaton NEO, Muffet, Undyne the Undying).
    - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
      changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.

@@ -805,6 +805,37 @@ What differs:
         after the button breaks, once they can never be seen again.
         The game is the same.
 
+  * Version 6.36 (2026-12-08):
+      - Asriel's two fights and Sans's Gaster Blasters much faster on a
+        386.  At about a 386DX-40's speed, a frame (step, draw and show)
+        with the 386 options:
+                                        with a 387       without a 387
+          Asriel's first fight        1052 -> 278 ms  1138 ->  336 ms
+          Asriel's final form          286 -> 183 ms   540 ->  258 ms
+          Sans's Gaster Blasters       178 ->  65 ms  1080 ->  105 ms
+          Mettaton EX                   61 ->  62 ms   114 ->   92 ms
+          Mettaton NEO                  85 ->  79 ms    92 ->   86 ms
+          Muffet                        44 ->  44 ms    76 ->   59 ms
+          Undyne the Undying            54 ->  54 ms    80 ->   68 ms
+        and in the default game (no Slow PC options):
+          Asriel's first fight        1041 -> 984 ms  1127 -> 1071 ms
+          Asriel's final form          171 -> 171 ms   195 ->  187 ms
+        Sans's Gaster Blasters, turned a quarter or half turn, are drawn
+        by looking each pixel up in tables.  Without a 387, the edges of
+        their beams, thin lines (Mettaton's ratings graph, Muffet's
+        threads, the trails in Asriel's final form) and the corners of
+        filled shapes are worked out with whole numbers wherever that
+        gives the same pixels.  Tinted sprites keep more colour tables
+        (64 instead of 16), and a stretched sprite's row that repeats the
+        row above is copied.  The game and its pictures are the same
+        (checked against 6.35 in every battle and room, frame by frame).
+      - Scenery effects: Reduced: Asriel's rainbow tunnel walls (in both
+        his fights) are drawn once a pixel and solid instead of in up to
+        13 half-transparent layers, so they look brighter and plainer.
+        On a 386, turn Scenery effects to Reduced for his fights: in the
+        default game his first fight still takes about a second a frame.
+        The game is the same.
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 
