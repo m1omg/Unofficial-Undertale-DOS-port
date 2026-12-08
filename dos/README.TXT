@@ -692,6 +692,18 @@ What differs:
           - Music is read in 16 KB pieces (about 3 seconds of it at
             11 kHz) instead of 8 KB: half as many of the small pauses a
             read can make.  The music is the same.
+  * Version 6.31 (2026-12-08):
+      - Busy battles on a 386 without a math co-processor (UTNOFPU.EXE),
+        and with a slow one: a sprite at a position between pixels (a
+        moving bullet nearly always is) has its drawing set up in whole
+        numbers, falling back to the exact floating-point sums only
+        where the result could round the other way.  Without a 387, at
+        about a 386DX-40's speed, step + draw a frame:
+          Toriel's fire     62 -> 48 ms  (6.29: 62, 6.30: 60)
+          Asgore's fire    560 -> 304 ms (6.29: 560, 6.30: 363)
+        UNDERTAL.EXE takes the same path where it finds the 387 slower
+        than whole-number sums, as on a 386.  The game and its pictures
+        are the same (checked against 6.29 in every battle and room).
 
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).

@@ -69,6 +69,15 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.31 in short
+B's 558bc2f (gfx.c): the blit set-up of unrotated sprites at fractional positions in fixed point (32 fraction bits;
+the doubles only within 2^-20 of a rounding edge, or 16 units of 2^-32 for the 16.16 sampling start), where the
+integer set-ups apply (whole rectangle and origin, power-of-two scales, fixed view offset) and in the programs that
+use them (no FPU, or g_geo_int: a 387 slower than integer sums - DOSBox's is not, so the harness shows the 387
+program unchanged); a turned blit's sine and cosine from gm_sincos. Harness, no FPU: Toriel's fire 77 % of 6.29's
+frame time, Asgore's 54 %. Checked against 6.29 as 6.30 (run_630.sh). Next (B): the dust (exact batching where the
+retained frame rests; fewer particles drawn under Scenery: Reduced), the tears' and embers' arbitrary scales.
+
 ## 6.30 in short
 Busy battles and disk pauses on a 386 (engine/NOTES_630.md). A new yardstick: the DOS programs in DOSBox at a fixed
 10 M instructions a second (testdata tests/dosmeas.sh, windows in tests/dos-battles.txt, 6.29's numbers in

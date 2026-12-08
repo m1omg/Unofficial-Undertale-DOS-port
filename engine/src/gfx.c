@@ -1155,6 +1155,8 @@ typedef struct {
     int axpos;                  /* ax > 0 */
     int kx, ky, nx, ny;         /* ax = (-1)^nx 2^kx, ay = (-1)^ny 2^ky */
     int64_t bx, by;
+    int prec;                   /* 1: geo_frac_b's - bx32, by32 in 2^-32 (bx, by unused) */
+    int64_t bx32, by32;
 } Geo;
 /* the view transform in exact form, converted again only when its bits change */
 static uint64_t gt_bits[4] = {1, 1, 1, 1};
@@ -1456,6 +1458,103 @@ static int dfixn(double v, int n, int64_t *out) {
     *out = (b >> 63) ? -(int64_t)m : (int64_t)m;
     return 1;
 }
+/* Fractional positions (6.31): x and y at any value - bullets moved by sines, the dust's drift - and the rest as
+ * geo_fixed's (b->iw: whole rectangle and origin; scales and view scales powers of two from 1/16 to 16; the view's
+ * offset fixed).  bx = (x - ox xs) g_xs + g_xo is kept in 2^-32 (x rounded to it: under 2^-33 off after the view's
+ * scale, the other terms exact); the double code's own value is within 2^-38 of the exact one (a few roundings,
+ * |values| < 2^14).  A result is taken where the 2^-32 value lies farther from the integer the double code rounds or
+ * truncates at than both errors together: 2^-20 for the box (else this returns 0: the double code), 16 units of 2^-32
+ * of a source pixel for a 16.16 sample (geo_f32; else the double code's own expression, geo_fq).  GEOM_CHECK builds
+ * compare both with the doubles. */
+#define GF_MB (1ll << 12)
+#define GF_MS 16
+static int geo_cnear(int64_t v, int *out) {        /* ceil(v / 2^32), 0 when v is near a whole number */
+    uint32_t f = (uint32_t)(uint64_t)v;
+    if (f < GF_MB || f > 0xFFFFFFFFu - GF_MB) return 0;
+    *out = (int)((v >> 32) + 1);
+    return 1;
+}
+static inline int64_t gf_scale(int64_t v, int k) { return k >= 0 ? (int64_t)((uint64_t)v << k) : v >> -k; }
+static int geo_frac_b(Geo *q, int tx, int ty, int w, int h, const BlitArgs *restrict b) {
+    int64_t X, Y, t, X0, X1, Y0, Y1;
+    int kxs, kys, nxs, nys, u0, u1, v0, v1;
+    if (!gt_fixed() || !dpow2(b->xs, &kxs, &nxs) || !dpow2(b->ys, &kys, &nys)) return 0;
+    if (kxs < -4 || kxs > 4 || kys < -4 || kys > 4 || gt_kx < -4 || gt_kx > 4 || gt_ky < -4 || gt_ky > 4) return 0;
+    if (!dfixn(b->x, 32, &X) || !dfixn(b->y, 32, &Y)) return 0;
+    if (X <= -(1ll << 50) || X >= (1ll << 50) || Y <= -(1ll << 50) || Y >= (1ll << 50)) return 0;     /* |x| < 2^18 */
+    if (b->iox <= -(1 << 16) || b->iox >= (1 << 16) || b->ioy <= -(1 << 16) || b->ioy >= (1 << 16) ||
+        b->irl <= -(1 << 16) || b->irl >= (1 << 16) || b->irt <= -(1 << 16) || b->irt >= (1 << 16) ||
+        b->irw < 0 || b->irw >= (1 << 16) || b->irh < 0 || b->irh >= (1 << 16))
+        return 0;
+    if (gt_xo <= -(1ll << 42) || gt_xo >= (1ll << 42) || gt_yo <= -(1ll << 42) || gt_yo >= (1ll << 42)) return 0;
+    u0 = b->irl > tx ? b->irl : tx;
+    v0 = b->irt > ty ? b->irt : ty;
+    u1 = b->irl + b->irw < tx + w ? b->irl + b->irw : tx + w;
+    v1 = b->irt + b->irh < ty + h ? b->irt + b->irh : ty + h;
+    q->prec = 1;
+    q->bx = q->by = 0;
+    q->empty = u1 <= u0 || v1 <= v0;
+    if (q->empty) return 1;
+    q->kx = kxs + gt_kx; q->nx = nxs;
+    q->ky = kys + gt_ky; q->ny = nys;
+    /* bx = (x - ox xs) g_xs + g_xo, by alike */
+    t = gf_scale((int64_t)b->iox << 32, kxs);
+    q->bx32 = gf_scale(X - (nxs ? -t : t), gt_kx) + (int64_t)((uint64_t)gt_xo << 8);
+    t = gf_scale((int64_t)b->ioy << 32, kys);
+    q->by32 = gf_scale(Y - (nys ? -t : t), gt_ky) + (int64_t)((uint64_t)gt_yo << 8);
+    /* the box: X0 = ax u0 + bx ..., c0 = ceil(X0 - 1/2) ... */
+    t = gf_scale((int64_t)u0 << 32, q->kx); X0 = (q->nx ? -t : t) + q->bx32;
+    t = gf_scale((int64_t)u1 << 32, q->kx); X1 = (q->nx ? -t : t) + q->bx32;
+    t = gf_scale((int64_t)v0 << 32, q->ky); Y0 = (q->ny ? -t : t) + q->by32;
+    t = gf_scale((int64_t)v1 << 32, q->ky); Y1 = (q->ny ? -t : t) + q->by32;
+    if (X0 > X1) { t = X0; X0 = X1; X1 = t; }
+    if (Y0 > Y1) { t = Y0; Y0 = Y1; Y1 = t; }
+    if (!geo_cnear(X0 - (1ll << 31), &q->c0) || !geo_cnear(X1 - (1ll << 31), &q->c1) ||
+        !geo_cnear(Y0 - (1ll << 31), &q->r0) || !geo_cnear(Y1 - (1ll << 31), &q->r1))
+        return 0;
+    q->iu0 = u0; q->iu1 = u1 - 1; q->iv0 = v0; q->iv1 = v1 - 1;
+    q->ax1 = !q->nx && q->kx == 0;
+    q->off = 0;
+    if (q->ax1) {
+        /* off = floor(0.5 - bx) */
+        int cc;
+        if (!geo_cnear((1ll << 31) - q->bx32, &cc)) return 0;
+        q->off = cc - 1;                                 /* (not near a whole number: floor = ceil - 1) */
+    }
+    q->half = !q->nx && !q->ny && q->kx == -1 && q->ky == -1;
+    q->axpos = !q->nx;
+    return 1;
+}
+/* (int32_t)(((c + 0.5 - b) / a + 8192.0) * 65536.0) from b in 2^-32, a = (-1)^n 2^k; *ok 0 near a truncation */
+static int32_t geo_f32(int64_t b32, int k, int n, int c, int *ok) {
+    int64_t v = ((int64_t)c << 32) + (1ll << 31) - b32;
+    uint32_t lo;
+    v = k >= 0 ? v >> k : (int64_t)((uint64_t)v << -k);
+    if (n) v = -v;
+    v += 8192ll << 32;
+    lo = (uint32_t)v & 0xFFFFu;
+    if (v < 0 || v >= (1ll << 47) || lo < GF_MS || lo > 0x10000u - GF_MS) { *ok = 0; return 0; }
+    *ok = 1;
+    return (int32_t)(v >> 16);
+}
+unsigned long g_st_geo_near;      /* (statistics) samples of geo_frac_b's blits left to the doubles */
+/* a 16.16 sample of column (axis 0) or row (1) c: geo_f's, or for geo_frac_b's geometry geo_f32's, near a truncation
+ * the double code's expression itself */
+static int32_t geo_fq(const Geo *q, int axis, int c, const BlitArgs *restrict b) {
+    int ok;
+    int32_t r;
+    if (!q->prec) return axis ? geo_f(q->by, q->ky, q->ny, c) : geo_f(q->bx, q->kx, q->nx, c);
+    r = axis ? geo_f32(q->by32, q->ky, q->ny, c, &ok) : geo_f32(q->bx32, q->kx, q->nx, c, &ok);
+    if (ok) return r;
+    g_st_geo_near++;
+    if (!axis) {
+        double a = b->xs * g_xs, bb = (b->x - b->ox * b->xs) * g_xs + g_xo;
+        return (int32_t)(((c + 0.5 - bb) / a + 8192.0) * 65536.0);
+    } else {
+        double a = b->ys * g_ys, bb = (b->y - b->oy * b->ys) * g_ys + g_yo;
+        return (int32_t)(((c + 0.5 - bb) / a + 8192.0) * 65536.0);
+    }
+}
 #if UT_FIXED_PATHS
 /* (a * b) / 2^sh toward zero, 64 <= sh < 128, for |a|, |b| < 2^63 and a quotient below 2^63: the 128-bit
  * product of the magnitudes from four 32 x 32 -> 64 multiplications */
@@ -1485,8 +1584,12 @@ static RotXf *rot_xf(double rot, double xs, double ys) {
     e = &rotxf[2 * set + lru[set]];
     g_st_rotxf_miss++;
     {
-        /* blit_image_q's arithmetic, operation for operation */
-        double rad = rot * M_PI / 180.0, ca = cos(rad), sa = sin(rad);
+        /* blit_image_q's arithmetic, operation for operation (the sine and cosine from bi_core.c's memo and one shared
+         * reduction - the library's bits: a turned and scaled tear makes its transform anew every frame, and without a
+         * 387 each of the two was ~500 instructions of soft float) */
+        double rad = rot * M_PI / 180.0, ca, sa;
+        void gm_sincos(double x, double *sn, double *cs);
+        gm_sincos(rad, &sa, &ca);
         double m00 = ca * xs * g_xs, m01 = sa * ys * g_xs;
         double m10 = -sa * xs * g_ys, m11 = ca * ys * g_ys;
         double det = m00 * m11 - m01 * m10;
@@ -1739,18 +1842,21 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
         const int64_t ru = U - ((int64_t)iu0 << 32), rv = V - ((int64_t)iv0 << 32);
         const int64_t ruc = ru + (int64_t)(n - 1) * q->d00, rvc = rv + (int64_t)(n - 1) * q->d10;
         const int64_t rur = (int64_t)(nrow - 1) * q->d01, rvr = (int64_t)(nrow - 1) * q->d11;
-        int64_t lim24 = (int64_t)126 << 32;
         int F = 24;                                    /* the walk's fraction bits (below) */
-#define IN24(a) ((a) > -lim24 && (a) < lim24)
+#define INL24(a, l) ((a) > -(l) && (a) < (l))
+#define INB(l) (INL24(ru, l) && INL24(rv, l) && INL24(ruc, l) && INL24(rvc, l) && INL24(ru + rur, l) && INL24(rv + rvr, l) && \
+                INL24(ruc + rur, l) && INL24(rvc + rvr, l))
         /* (6.30: a bigger sprite - Asgore's spear, 230 x 47 - in 9.23 .. 12.20 the same way: the margin below grows with
-         * the rows and columns only, far below a unit at 2^-20; the 32.32 walk only past +-2046 units) */
-        while (F > 20 && !(IN24(ru) && IN24(rv) && IN24(ruc) && IN24(rvc) && IN24(ru + rur) && IN24(rv + rvr) &&
-                           IN24(ruc + rur) && IN24(rvc + rvr))) {
+         * the rows and columns only, far below a unit at 2^-20; the 32.32 walk only past +-2046 units.  The usual 8.24
+         * test first, with its constant) */
+        int fits = INB((int64_t)126 << 32);
+        while (!fits && F > 20) {
             F--;
-            lim24 = ((int64_t)((1 << (31 - F)) - 2)) << 32;
+            fits = INB(((int64_t)((1 << (31 - F)) - 2)) << 32);
         }
-        if (IN24(ru) && IN24(rv) && IN24(ruc) && IN24(rvc) && IN24(ru + rur) && IN24(rv + rvr) && IN24(ruc + rur) &&
-            IN24(rvc + rvr)) {
+#undef INB
+#undef INL24
+        if (fits) {
             /* the whole box in 8.24 (32-bit): within +-126 of (u0, v0).  Steps rounded to 2^-24 (from the 32.32
              * steps: a second rounding) drift by under 0.502 units each, the start is off by under 1.04 units, so
              * a margin m24 >= rows + columns + 12 keeps a factor of 1.99 or more.  The walk is kept m24 above
@@ -1776,7 +1882,6 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
             const uint32_t *bs = bl_s, *bd = bl_d;
             const uint8_t *inv = G.inv565;
             static int rowo[2048];                           /* iv * w for the rows the walk can reach */
-#undef IN24
             while (m24 < (uint32_t)(n + nrow) + 12) m24 <<= 1;
             mask24 = ((1u << F) - 1) & ~(2 * m24 - 1);
             U1 = nu < cap ? (int32_t)(nu << F) + 2 * (int32_t)m24 : (int32_t)(cap << F);
@@ -1990,8 +2095,10 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
     /* (the 387 program on a 386 / 486, g_geo_int: geo_fixed too - its integers are the double code's, GEOM_CHECK.  Not
      * far_outside: its 64-bit products cost a 386 more than the double set-up it spares where most blits that get that
      * far are on screen - rig, the Core battle: 6% of the frame) */
+    geo.prec = 0;
     fast = dzero(rot) && (((UT_FIXED_PATHS || g_geo_int) && ba->iw && gt_whole() && geo_whole(&geo, tx, ty, w, h, ba)) ||
-                              ((UT_FIXED_PATHS || g_geo_int) && geo_fixed_b(&geo, tx, ty, w, h, ba)));
+                              ((UT_FIXED_PATHS || g_geo_int) && geo_fixed_b(&geo, tx, ty, w, h, ba)) ||
+                              ((UT_FIXED_PATHS || g_geo_int) && ba->iw && geo_frac_b(&geo, tx, ty, w, h, ba)));
     if (UT_FIXED_PATHS && !fast && dzero(rot) && far_outside(tx, ty, w, h, rl, rt, rw, rh, x, y, ox, oy, xs, ys)) {
 #ifdef GEOM_CHECK
         /* test build: the double code must agree that nothing lands on the target */
@@ -2036,8 +2143,8 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
             /* (with a scale of +-1 the walk steps by exactly +-65536: only its whole part, >> 16, is ever read, and a
              * position counted as floor(x + 0.5) gives that part, not the fraction below it) */
             for (c = geo.c0 - 2; c <= geo.c0 + 2; c++) {
-                int32_t du = (int32_t)(((c + 0.5 - bx) / ax + 8192.0) * 65536.0), fu = geo_f(geo.bx, geo.kx, geo.nx, c);
-                int32_t dv = (int32_t)(((c + 0.5 - by) / ay + 8192.0) * 65536.0), fv = geo_f(geo.by, geo.ky, geo.ny, c);
+                int32_t du = (int32_t)(((c + 0.5 - bx) / ax + 8192.0) * 65536.0), fu = geo_fq(&geo, 0, c, ba);
+                int32_t dv = (int32_t)(((c + 0.5 - by) / ay + 8192.0) * 65536.0), fv = geo_fq(&geo, 1, c, ba);
                 err |= (fabs(ax) == 1.0 ? (du >> 16) != (fu >> 16) : du != fu) || (fabs(ay) == 1.0 ? (dv >> 16) != (fv >> 16) : dv != fv);
             }
             err |= (int32_t)((1.0 / ax) * 65536.0) != geo_step(geo.kx, geo.nx) || (int32_t)(65536.0 / ay) != geo_step(geo.ky, geo.ny);
@@ -2146,8 +2253,8 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
         if (!contiguous && is_half && g_blit_gid >= 0 &&
             (mode == MODE_DIRECT || mode == MODE_LUT || mode == MODE_MASK)) {
             /* the general loop's first sampled column and row; both then step by exactly 2 */
-            int32_t uf1 = fast ? geo_f(geo.bx, geo.kx, geo.nx, c0n) : (int32_t)(((c0n + 0.5 - bx) / ax + 8192.0) * 65536.0);
-            int32_t vf1 = fast ? geo_f(geo.by, geo.ky, geo.ny, r0n) : (int32_t)(((r0n + 0.5 - by) / ay + 8192.0) * 65536.0);
+            int32_t uf1 = fast ? geo_fq(&geo, 0, c0n, ba) : (int32_t)(((c0n + 0.5 - bx) / ax + 8192.0) * 65536.0);
+            int32_t vf1 = fast ? geo_fq(&geo, 1, r0n, ba) : (int32_t)(((r0n + 0.5 - by) / ay + 8192.0) * 65536.0);
             int uf, ul, vfst, vl;
             uf1 = (int32_t)((uint32_t)uf1 + (uint32_t)(c0 - c0n) * 131072u);
             vf1 = (int32_t)((uint32_t)vf1 + (uint32_t)(r0 - r0n) * 131072u);
@@ -2175,7 +2282,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
         if (!contiguous) {
             int32_t uf, duf;
             if (fast) {
-                uf = geo_f(geo.bx, geo.kx, geo.nx, c0n);
+                uf = geo_fq(&geo, 0, c0n, ba);
                 duf = geo_step(geo.kx, geo.nx);
             } else {
                 double uu = (c0n + 0.5 - bx) / ax, du = 1.0 / ax;
@@ -2216,7 +2323,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
             cm0 = colmap[0];
         }
         if (fast) {
-            vf = geo_f(geo.by, geo.ky, geo.ny, r0n);
+            vf = geo_fq(&geo, 1, r0n, ba);
             dvf = geo_step(geo.ky, geo.ny);
         } else {
             vf = (int32_t)(((r0n + 0.5 - by) / ay + 8192.0) * 65536.0);
