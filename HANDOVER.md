@@ -105,9 +105,9 @@ Checks against 6.35's engine (run_636.sh):
   walk_afinaltest (from frame 515: the final form's walls).
 - Eight long battles (22, 20, 24, 100, 101, 255, 256, 95): default identical; portable 255, 256 and 95 identical; with
   the 386 options the states identical, and the pictures differ only in 255 (from 1631) and 256 (from 966).
-- DOS frame hashes (test builds of the public tree printing FH to stdout, both programs, 6.35 against 6.36): sans95
-  and gly135 (386 options) and asr255d (default) identical in both programs over every frame (1510, 1690, 1730);
-  asf256d, sans95d, gly135d, mex81d and muf56d still running when this was written.
+- DOS frame hashes (test builds of the public tree printing FH to stdout, both programs, 6.35 against 6.36, -fhash 1
+  over the whole run): sans95 and gly135 with the 386 options, asr255d, asf256d, sans95d, gly135d, mex81d and muf56d in
+  the default game: identical in both programs, every frame (1510 to 2040 frames each).
 - The public tree's build against clean 2e10c3b: hc 592/592.
 - No x87 in the no-FPU assembly.
 What A saw in the frame dumps (scratch only):
