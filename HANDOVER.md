@@ -69,6 +69,18 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.30 in short
+Busy battles and disk pauses on a 386 (engine/NOTES_630.md). A new yardstick: the DOS programs in DOSBox at a fixed
+10 M instructions a second (testdata tests/dosmeas.sh, windows in tests/dos-battles.txt, 6.29's numbers in
+tests/dos-base629/; the response file @A.TXT gets round DOS's 126-character command line). B: gfx.c (blend tables
+only when a blend reads them, turned blits over each row's span and the 32-bit walk for big sprites, souls found by
+size first) and natives for specs 072-076 (waving letters; Toriel's, Napstablook's and Asgore's busiest bullets).
+A: saves rewritten in place, save-folder files read once, music read 16 KB at a time. Asgore's fire ~46 % (387) /
+~65 % (no FPU) of 6.29's frame time, Napstablook's bubbles ~67 / ~73 %, Toriel's fire ~95 / ~98 %, battle entry
+724 -> 448 ms; the dust and Napstablook's tears unchanged (B's next round: an exact integer blit set-up for
+fractional positions, the dust's draw chain, soft-float motion, the outside test). Checked against 6.29: fchk,
+hc 592 in three modes, the busy battles played long, DOS frame dumps.
+
 ## 6.29 in short
 Mode Y's scrolling ring (VGA 320x200 paged, no vsync) wrote its span and cell lists a plane at a time for the whole
 frame; a still picture goes into the page on show, so on the user's PCem ET4000 moving things showed 4-pixel

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install UNDERTALE DOS 6.29 using the player's original game data, or check an installed copy."""
+"""Install UNDERTALE DOS 6.30 using the player's original game data, or check an installed copy."""
 import argparse
 from dataclasses import dataclass
 import hashlib

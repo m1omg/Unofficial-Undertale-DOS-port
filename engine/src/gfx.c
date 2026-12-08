@@ -129,7 +129,15 @@ static struct { int a; uint32_t use; uint32_t s[256], d[256]; } btab[NBLEND];
 static uint8_t bslot[257];        /* alpha -> its table + 1 (0: none; checked against btab[].a) */
 static uint32_t bclock;
 static const uint32_t *bl_s, *bl_d;
-static void blend_setup(int a) {
+/* blit_image_q asks for an alpha's tables with blend_later and they are made at their first use (blend_need): a
+ * dithered blit (the 386 quality) never reads them, and Asgore's 90 fading particles - each its own alpha, past the
+ * 32 kept tables - had two tables of 256 made for every one of them, every frame (~25 % of that battle's drawing) */
+static int bl_pend = -1;          /* the alpha asked for and not made yet (-1: none) */
+static void blend_make(int a);
+static void blend_setup(int a) { bl_pend = -1; blend_make(a); }
+static inline void blend_later(int a) { bl_pend = a; }
+static inline void blend_need(void) { if (__builtin_expect(bl_pend >= 0, 0)) { int a = bl_pend; bl_pend = -1; blend_make(a); } }
+static void blend_make(int a) {
     int i, best = 0;
     if ((unsigned)a <= 256 && bslot[a] && btab[bslot[a] - 1].a == a && btab[bslot[a] - 1].use) {
         i = bslot[a] - 1;
@@ -156,6 +164,7 @@ static inline uint8_t blend_sum(uint32_t v) {
 /* requires blend_setup(a) to have been called for this alpha */
 static inline uint8_t blend_idx(uint8_t s, uint8_t d, int a) {
     (void)a;
+    blend_need();
     return blend_sum(bl_s[s] + bl_d[d]);
 }
 
@@ -174,7 +183,9 @@ static uint32_t am_clock;
 int g_no_amap;                    /* test switch -noamap: always blend per pixel */
 static void am_row(AMap *am, int s) {
     uint8_t *row = am->m + (s << 8);
-    uint32_t sp = bl_s[s];
+    uint32_t sp;
+    blend_need();
+    sp = bl_s[s];
     int d;
     for (d = 0; d < 256; d++) row[d] = blend_sum(sp + bl_d[d]);
     am->ok[s] = 1;
@@ -222,6 +233,7 @@ static inline __attribute__((always_inline)) void am_run_full_op(const uint8_t *
 static void am_run_opaque(AMap *am, uint8_t *dst, const uint8_t *sp, int n, const uint8_t *lut) {
     const uint8_t *m = am->m;
     int k;
+    blend_need();
     if (am->nok == 256) {
         if (lut) { for (k = 0; k < n; k++) dst[k] = m[((unsigned)lut[sp[k]] << 8) | dst[k]]; }
         else am_run_full_op(m, dst, sp, n);
@@ -305,6 +317,7 @@ static inline __attribute__((always_inline)) void am_run_full_op(const uint8_t *
 static void am_run(AMap *am, uint8_t *dst, const uint8_t *sp, int n, const uint8_t *lut) {
     const uint8_t *m = am->m;
     int k;
+    blend_need();
     if (am->nok == 256) {
         if (lut) { for (k = 0; k < n; k++) { unsigned p = sp[k]; if (p) dst[k] = m[((unsigned)lut[p] << 8) | dst[k]]; } }
         else am_run_full(m, dst, sp, n);
@@ -936,8 +949,11 @@ static int soul_is(int gid) {
         for (i = 0; i < G.nspr; i++) {
             const Sprite *sp = &G.spr[i];
             if (!sp->name || !sp->frames) continue;
+            /* (the size first: the names of the ~1100 sprites were each compared with the 27 souls' at the first battle
+             * frame, ~1.7 M instructions of a 386's battle start) */
+            if ((sp->w & 1) || (sp->h & 1) || sp->w > 32 || sp->h > 32) continue;
             for (k = 0; soul_names[k] && strcmp(soul_names[k], sp->name->s); k++) ;
-            if (!soul_names[k] || (sp->w & 1) || (sp->h & 1) || sp->w > 32 || sp->h > 32) continue;
+            if (!soul_names[k]) continue;
             for (f = 0; f < sp->nframes; f++)
                 if (sp->frames[f] >= 0 && sp->frames[f] < gfx_static) soul_gid[sp->frames[f]] = 1;
         }
@@ -1723,8 +1739,16 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
         const int64_t ru = U - ((int64_t)iu0 << 32), rv = V - ((int64_t)iv0 << 32);
         const int64_t ruc = ru + (int64_t)(n - 1) * q->d00, rvc = rv + (int64_t)(n - 1) * q->d10;
         const int64_t rur = (int64_t)(nrow - 1) * q->d01, rvr = (int64_t)(nrow - 1) * q->d11;
-        const int64_t lim24 = (int64_t)126 << 32;
+        int64_t lim24 = (int64_t)126 << 32;
+        int F = 24;                                    /* the walk's fraction bits (below) */
 #define IN24(a) ((a) > -lim24 && (a) < lim24)
+        /* (6.30: a bigger sprite - Asgore's spear, 230 x 47 - in 9.23 .. 12.20 the same way: the margin below grows with
+         * the rows and columns only, far below a unit at 2^-20; the 32.32 walk only past +-2046 units) */
+        while (F > 20 && !(IN24(ru) && IN24(rv) && IN24(ruc) && IN24(rvc) && IN24(ru + rur) && IN24(rv + rvr) &&
+                           IN24(ruc + rur) && IN24(rvc + rvr))) {
+            F--;
+            lim24 = ((int64_t)((1 << (31 - F)) - 2)) << 32;
+        }
         if (IN24(ru) && IN24(rv) && IN24(ruc) && IN24(rvc) && IN24(ru + rur) && IN24(rv + rvr) && IN24(ruc + rur) &&
             IN24(rvc + rvr)) {
             /* the whole box in 8.24 (32-bit): within +-126 of (u0, v0).  Steps rounded to 2^-24 (from the 32.32
@@ -1733,7 +1757,12 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
              * the value: then floor is its integer part, and "within m24 of a whole number" is (uu & mask24) == 0. */
             uint32_t m24 = 64, mask24;
             int32_t ur, vr, U1, V1, ua, va, ue, ve;
-            const int32_t su = q->e00, sv = q->e10, sur = q->e01, svr = q->e11;
+            /* (the steps rounded to 2^-F from the 32.32 ones: for F = 24 the e.. of the memo, the same numbers) */
+            const int32_t su = F == 24 ? q->e00 : (int32_t)((q->d00 + ((int64_t)1 << (31 - F))) >> (32 - F));
+            const int32_t sv = F == 24 ? q->e10 : (int32_t)((q->d10 + ((int64_t)1 << (31 - F))) >> (32 - F));
+            const int32_t sur = F == 24 ? q->e01 : (int32_t)((q->d01 + ((int64_t)1 << (31 - F))) >> (32 - F));
+            const int32_t svr = F == 24 ? q->e11 : (int32_t)((q->d11 + ((int64_t)1 << (31 - F))) >> (32 - F));
+            const uint32_t cap = (1u << (31 - F)) - 1;       /* 127 for 8.24 */
             /* Each row visits only its columns [ca, ce] where the walk's values lie in [0, U1) x [0, V1), U1 = the
              * source width in 2^-24 plus the 2 m24 band above a whole number (the walk's "near a whole number"
              * test; above 126 units no value reaches it).  Every column the old loop drew is in there: a pixel
@@ -1746,15 +1775,15 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
             const uint8_t *lt = lut ? lut : idmap;
             const uint32_t *bs = bl_s, *bd = bl_d;
             const uint8_t *inv = G.inv565;
-            static int rowo[127];                            /* iv * w for the rows the walk can reach */
+            static int rowo[2048];                           /* iv * w for the rows the walk can reach */
 #undef IN24
             while (m24 < (uint32_t)(n + nrow) + 12) m24 <<= 1;
-            mask24 = 0xFFFFFFu & ~(2 * m24 - 1);
-            U1 = nu < 127 ? (int32_t)(nu << 24) + 2 * (int32_t)m24 : (int32_t)(127u << 24);
-            V1 = nv < 127 ? (int32_t)(nv << 24) + 2 * (int32_t)m24 : (int32_t)(127u << 24);
-            for (k = 0, c = 0; k < (int)(nv < 127 ? nv : 127); k++, c += w) rowo[k] = c;
-            ur = (int32_t)(ru >> 8) + (int32_t)m24;
-            vr = (int32_t)(rv >> 8) + (int32_t)m24;
+            mask24 = ((1u << F) - 1) & ~(2 * m24 - 1);
+            U1 = nu < cap ? (int32_t)(nu << F) + 2 * (int32_t)m24 : (int32_t)(cap << F);
+            V1 = nv < cap ? (int32_t)(nv << F) + 2 * (int32_t)m24 : (int32_t)(cap << F);
+            for (k = 0, c = 0; k < (int)(nv < cap ? nv : cap); k++, c += w) rowo[k] = c;
+            ur = (int32_t)(ru >> (32 - F)) + (int32_t)m24;
+            vr = (int32_t)(rv >> (32 - F)) + (int32_t)m24;
             ua = ue = ur;
             va = ve = vr;
 #define RIN(a, b) ((uint32_t)(a) < (uint32_t)U1 && (uint32_t)(b) < (uint32_t)V1)
@@ -1814,8 +1843,8 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
                         iv = (unsigned)(b_ - iv0);                                                         \
                         p = src[iv * w + iu];                                                              \
                     } else {                                                                               \
-                        iu = (unsigned)uu >> 24;                                                           \
-                        iv = (unsigned)vv >> 24;                                                           \
+                        iu = (unsigned)uu >> F;                                                            \
+                        iv = (unsigned)vv >> F;                                                            \
                         ROTCHK(c0 + (int)(dp - dst), r, iu < nu && iv < nv, iu, iv);                       \
                         p = src[rowo[iv] + iu];                                                            \
                     }                                                                                      \
@@ -1835,31 +1864,80 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
 #undef RIN
             return 1;
         }
-        /* the 32.32 walk */
-        for (r = r0; r < r1; r++, U += q->d01, V += q->d11) {
-            uint8_t *dst = T.pix + r * T.w + c0;
-            int64_t uu = U, vv = V;
-            for (c = 0; c < n; c++, uu += q->d00, vv += q->d10) {
-                unsigned iu, iv;
-                uint8_t p;
-                if ((uint32_t)((uint32_t)uu + RMRG) < 2 * RMRG || (uint32_t)((uint32_t)vv + RMRG) < 2 * RMRG) {
-                    int a_, b_;
-                    g_st_rotslow++;
-                    if (!have_c) { cxo = x * g_xs + g_xo; cyo = y * g_ys + g_yo; have_c = 1; }
-                    if (!rot_px(q, cxo, cyo, ox, oy, u0, v0, u1, v1, c0 + c, r, &a_, &b_)) continue;
-                    iu = (unsigned)(a_ - iu0);
-                    iv = (unsigned)(b_ - iv0);
-                } else {
-                    iu = (unsigned)((int32_t)(uu >> 32) - iu0);
-                    iv = (unsigned)((int32_t)(vv >> 32) - iv0);
-                    ROTCHK(c0 + c, r, iu < nu && iv < nv, iu, iv);
-                    if (iu >= nu || iv >= nv) continue;
+        /* the 32.32 walk.  Each row visits only its columns [ca, ce] where the walk's values lie within RMRG of the
+         * source rectangle (u in [iu0 - 2^-18, iu1 + 2^-18), v alike): every pixel the walk drew is in there - a pixel
+         * outside has its integer part out of range and is not near a whole number, or is near one outside the
+         * rectangle, which the doubles reject as well (the walk is within 2^-21 of the exact value).  The values are
+         * linear in the column, so the set is one interval, found from the last row's ends as in the 8.24 walk; inside
+         * it, every pixel as before.  (A long turned sprite - Asgore's spear, 230 x 47 - fills a small part of its
+         * box: the walk tested ~6 of every 7 pixels for nothing) */
+        {
+            const int64_t su = q->d00, sv = q->d10, sur = q->d01, svr = q->d11;
+            const int64_t ULO = (int64_t)((uint64_t)(int64_t)iu0 << 32) - RMRG, UHI = (int64_t)((uint64_t)(int64_t)iu1 << 32) + RMRG;
+            const int64_t VLO = (int64_t)((uint64_t)(int64_t)iv0 << 32) - RMRG, VHI = (int64_t)((uint64_t)(int64_t)iv1 << 32) + RMRG;
+            int64_t ua = U, va = V, ue = U, ve = V;
+            int ca = 0, ce = 0;
+            static int rowo32[2048];                         /* iv * w (no multiplication a pixel: imul is 9-38 clocks) */
+            const int haverow = nv <= 2048;
+            if (haverow) for (c = 0; c < (int)nv; c++) rowo32[c] = c * w;
+#define RIN64(a, b) ((a) >= ULO && (a) < UHI && (b) >= VLO && (b) < VHI)
+            for (r = r0; r < r1; r++, ua += sur, va += svr, ue += sur, ve += svr) {
+                uint8_t *dst = T.pix + r * T.w + c0;
+                int64_t uu, vv;
+                int found = 0, dir = 0;
+                for (;;) {
+                    int du = 0, dv = 0, d;
+                    if (ua < ULO) du = su > 0 ? 1 : su < 0 ? -1 : 2;
+                    else if (ua >= UHI) du = su > 0 ? -1 : su < 0 ? 1 : 2;
+                    if (va < VLO) dv = sv > 0 ? 1 : sv < 0 ? -1 : 2;
+                    else if (va >= VHI) dv = sv > 0 ? -1 : sv < 0 ? 1 : 2;
+                    if (!du && !dv) { found = 1; break; }
+                    if (du == 2 || dv == 2 || (du && dv && du != dv)) break;
+                    d = du ? du : dv;
+                    if (dir && d != dir) break;
+                    dir = d;
+                    if (d > 0) { if (ca + 1 >= n) break; ca++; ua += su; va += sv; }
+                    else { if (ca == 0) break; ca--; ua -= su; va -= sv; }
                 }
-                p = src[iv * w + iu];
-                if (!p) continue;
-                if (opq) dst[c] = map[p];
-                else dst[c] = blend_sum(bl_s[mode == MODE_ALPHA ? (lut ? lut[p] : p) : fixed] + bl_d[dst[c]]);
+                if (!found) {
+#ifdef ROT_CHECK
+                    for (c = 0; c < n; c++) ROTCHK(c0 + c, r, 0, 0, 0);
+#endif
+                    continue;
+                }
+                while (ca > 0 && RIN64(ua - su, va - sv)) { ca--; ua -= su; va -= sv; }
+                if (ce < ca) { ce = ca; ue = ua; ve = va; }
+                if (RIN64(ue, ve)) { while (ce + 1 < n && RIN64(ue + su, ve + sv)) { ce++; ue += su; ve += sv; } }
+                else { do { ce--; ue -= su; ve -= sv; } while (!RIN64(ue, ve)); }
+#ifdef ROT_CHECK
+                for (c = 0; c < n; c++) if (c < ca || c > ce) ROTCHK(c0 + c, r, 0, 0, 0);
+#endif
+                uu = ua;
+                vv = va;
+                for (c = ca; c <= ce; c++, uu += su, vv += sv) {
+                    unsigned iu, iv;
+                    uint8_t p;
+                    if ((uint32_t)((uint32_t)uu + RMRG) < 2 * RMRG || (uint32_t)((uint32_t)vv + RMRG) < 2 * RMRG) {
+                        int a_, b_;
+                        g_st_rotslow++;
+                        if (!have_c) { cxo = x * g_xs + g_xo; cyo = y * g_ys + g_yo; have_c = 1; }
+                        if (!rot_px(q, cxo, cyo, ox, oy, u0, v0, u1, v1, c0 + c, r, &a_, &b_)) continue;
+                        iu = (unsigned)(a_ - iu0);
+                        iv = (unsigned)(b_ - iv0);
+                        p = src[iv * w + iu];
+                    } else {
+                        iu = (unsigned)((int32_t)(uu >> 32) - iu0);
+                        iv = (unsigned)((int32_t)(vv >> 32) - iv0);
+                        ROTCHK(c0 + c, r, iu < nu && iv < nv, iu, iv);
+                        if (iu >= nu || iv >= nv) continue;
+                        p = haverow ? src[rowo32[iv] + iu] : src[iv * w + iu];
+                    }
+                    if (!p) continue;
+                    if (opq) dst[c] = map[p];
+                    else dst[c] = blend_sum(bl_s[mode == MODE_ALPHA ? (lut ? lut[p] : p) : fixed] + bl_d[dst[c]]);
+                }
             }
+#undef RIN64
         }
     }
     return 1;
@@ -1995,7 +2073,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
     }
     if (a256 >= 252 || !g_alphablend) a256 = 256;
     col &= 0xFFFFFF;
-    if (a256 < 256) blend_setup(a256);
+    if (a256 < 256) blend_later(a256);       /* (made where a blend reads them: blend_need) */
     if (mask_mode) {
         fixed = col_index(col);
         if (!fixed) fixed = 1;
@@ -2174,7 +2252,9 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                     case MODE_ALPHA:
                         if (DITHER_ALPHA) dither_span(drow - c0, c0 + ka, c0 + kb, r, lut ? lut[p] : p, thr);
                         else {
-                            uint32_t sp = bl_s[lut ? lut[p] : p];
+                            uint32_t sp;
+                            blend_need();
+                            sp = bl_s[lut ? lut[p] : p];
                             for (q = ka; q < kb; q++) drow[q] = blend_sum(sp + bl_d[drow[q]]);
                         }
                         break;
@@ -2303,7 +2383,9 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                                 if (brow[(dx + q) & 3] < thr) d2[q] = lut ? lut[s2[q]] : s2[q];
                         } else if (am) am_run_opaque(am, d2, s2, m, lut);
                         else {
-                            const uint32_t *bs = bl_s, *bd = bl_d;
+                            const uint32_t *bs, *bd;
+                            blend_need();
+                            bs = bl_s; bd = bl_d;
                             const uint8_t *inv = G.inv565;
                             for (q = 0; q < m; q++) {
                                 uint32_t vv = bs[lut ? lut[s2[q]] : s2[q]] + bd[d2[q]];
@@ -2317,7 +2399,9 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                             for (q = 0; q < m; q++)
                                 if (brow[(dx + q) & 3] < thr) d2[q] = fixed;
                         } else {
-                            uint32_t fs = bl_s[fixed];
+                            uint32_t fs;
+                            blend_need();
+                            fs = bl_s[fixed];
                             for (q = 0; q < m; q++) d2[q] = blend_sum(fs + bl_d[d2[q]]);
                         }
                         break;
@@ -2336,8 +2420,10 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                     for (k = 0; k < n; k++) { uint8_t p = sp[k]; if (p) dst[k] = lut[p]; }
                     break;
                 case MODE_ALPHA: {
-                    const uint32_t *bs = bl_s, *bd = bl_d;
+                    const uint32_t *bs, *bd;
                     const uint8_t *inv = G.inv565;
+                    blend_need();
+                    bs = bl_s; bd = bl_d;
                     if (am) {
                         /* (a graphic without transparent pixels: the same pixels without the tests) */
                         if (g_blit_opaque && !lut && am->nok == 256) am_run_full_op(am->m, dst, sp, n);
@@ -2419,7 +2505,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                 for (k = 0; k < n; k++) { uint8_t p = src[colmap[k]]; if (p) dst[k] = lut[p]; }
                 break;
             case MODE_ALPHA: {
-                const uint32_t *bs = bl_s, *bd = bl_d;
+                const uint32_t *bs, *bd;
                 const uint8_t *inv = G.inv565;
                 const int *cm = colmap;
                 if (DITHER_ALPHA) {
@@ -2431,6 +2517,8 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                     }
                     break;
                 }
+                blend_need();
+                bs = bl_s; bd = bl_d;
                 if (am) {
                     const uint8_t *m = am->m;
                     for (k = 0; k < n; k++) {
@@ -2466,6 +2554,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
         /* rotated: inverse map each destination pixel */
         {
             const double uvq[4] = {u0, v0, u1, v1};   /* blit_rot_dda reads them in place */
+            blend_need();                             /* (the turned blits blend, dithered quality or not) */
             if (blit_rot_dda(pix, w, h, tx, ty, uvq, ba, mode, lut, fixed, a256)) return;
         }
         double rad = rot * M_PI / 180.0, ca = cos(rad), sa = sin(rad);

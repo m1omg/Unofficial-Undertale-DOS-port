@@ -402,14 +402,17 @@ static void adpcm_tables(void) {
     adpcm_ready = 1;
 }
 /* music read-ahead: a few slots of RA_BLOCKS consecutive blocks, so a playing stream costs
- * one DOS read per RA_BLOCKS blocks (~0.75 s at 22 kHz) instead of one per block */
+ * one DOS read per RA_BLOCKS blocks (~1.5 s at 22 kHz, ~3 s at 11 kHz) instead of one per block.  (6.30: 16, was 8.
+ * A read's cost on a 386 with an early IDE disk is mostly its head move and the DOS call, not the bytes - the rig
+ * measured up to ~90 ms when other files had been read in between - so half as many reads are half as many of those
+ * small pauses; the slots are allocated only for the streams that play) */
 #define RA_SLOTS 4
-#define RA_BLOCKS 8
+#define RA_BLOCKS 16
 /* the last Flowey fight with the reduced picture (ffast.c): its drawn frames load graphics between two music
  * reads, and on the 386DX-40 (8 MB: 4 blocks a read) such a read then took about 90 ms; 16 blocks a read there */
 #define RA_BLOCKS_FIGHT 16
 static struct { int snd; uint32_t first, bytes, lru, cap; uint8_t *data; } ra[RA_SLOTS];
-static uint32_t ra_blocks = RA_BLOCKS;   /* 4 when memory is short (8 KB less per stream slot) */
+static uint32_t ra_blocks = RA_BLOCKS;   /* half when memory is short (8 KB less per stream slot) */
 static uint32_t ra_clock;
 static int ra_init;
 /* the bytes of block bno of sound snd - exactly what fread(1024) at that offset returned before;

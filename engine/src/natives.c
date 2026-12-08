@@ -724,6 +724,7 @@ static int native_writer_draw(Instance *self) {
     const unsigned char *S;
     double shake, d, vw, wx, wxe, vsp, spc, hts, vts;
     int i, n, P, len, still, papyrus, font, keepable, landed = 1, nletters = 0, halt_set = 0, fe_set = 0, fc_set = 0, n0 = 0;
+    int wave;
     int dpow12;
     double fe = 0, fc = 0;
     uint32_t u0 = 0;
@@ -741,8 +742,6 @@ static int native_writer_draw(Instance *self) {
         if (wr.ostr < 0 || wr.language < 0 || wr.typer < 0 || wr.faceemotion < 0 || wr.facechoice < 0 || wr.facechange < 0) wr.ok = 0;
     }
     if (!wr.ok) return 0;
-    /* (the wobbling text without the still option: the VM's whatever the tests below say - found with one look-up) */
-    if (real_var(self, wr.k[W_SHAKE], &v[W_SHAKE]) && cmp3_d(&v[W_SHAKE]->r, &d38) > 0 && !wr_still_opt()) return 0;
     for (i = 0; i < W_N; i++) if (!real_var(self, wr.k[i], &v[i])) return 0;
     os = ivar(self, wr.ostr);
     if (!os || os->type != VT_STR) return 0;
@@ -751,17 +750,17 @@ static int native_writer_draw(Instance *self) {
     if (dbl_gt_half(&v[W_VTEXT]->r)) return 0;
     if (!dbl_get_int(&v[W_STRINGPOS]->r, &P)) return 0;
     shake = v[W_SHAKE]->r;
-    if (cmp3_d(&shake, &d38) > 0) {
-        /* the wobbling text is the VM's; drawn still, its event reads the writer's motion as 0 (bvars.c) */
-        if (wr_still_opt()) { g_wr_still_inst = self; vm_still_motion(1); }
-        return 0;
-    }
+    /* spec 072: shake above 38, the waving letters (their offsets from the writer's motion, its direction turned) */
+    wave = cmp3_d(&shake, &d38) > 0;
+    /* (a give-up from here on leaves a waving writer to the VM as 6.29 did: drawn still, its event reads the writer's
+     * motion as 0 - bvars.c) */
+#define WR_GIVEUP() do { if (wave && wr_still_opt()) { g_wr_still_inst = self; vm_still_motion(1); } return 0; } while (0)
     S = (const unsigned char *)os->s->s;
     len = os->s->len;
     {
         unsigned hi = 0;
         for (i = 0; i < len; i++) hi |= S[i];
-        if (hi & 0x80) return 0;
+        if (hi & 0x80) WR_GIVEUP();
     }
 #define SB(k) ((unsigned)((k) - 1) < (unsigned)len ? S[(k) - 1] : 0)
     /* the codes this handler leaves to the VM, before anything is written */
@@ -770,13 +769,13 @@ static int native_writer_draw(Instance *self) {
         if (c == '^' && SB(n + 1) != '0') { n += 2; continue; }
         if (c == '\\') {
             int c1 = SB(n + 1);
-            if (c1 == 'C' || c1 == 'M' || c1 == 'T' || c1 == 'z' || c1 == '*' || c1 == '>') return 0;
+            if (c1 == 'C' || c1 == 'M' || c1 == 'T' || c1 == 'z' || c1 == '*' || c1 == '>') WR_GIVEUP();
             n += c1 == 'E' || c1 == 'F' || c1 == 'S' ? 3 : 2;
             continue;
         }
         if (c == '&') { n++; continue; }
         if (c == '/') break;
-        if (c == '%') return 0;
+        if (c == '%') WR_GIVEUP();
         n += c == '^' ? 2 : 1;
     }
 
@@ -791,7 +790,7 @@ static int native_writer_draw(Instance *self) {
     dpow12 = d == 1.0 || d == 2.0;
     /* kept letters: the same as the frame before? */
     keepable = NATIVE_OPS && dr_rec == 1 && T.pix == g_screen.pix && !g_null_render && len < 256 &&
-               (still || (shake > 0 && shake <= 1)) &&
+               !wave && (still || (shake > 0 && shake <= 1)) &&
                (g_draw_text == draw_text_plain || (g_draw_text == draw_text_w200 && (g_w200_glyph == 1 || g_w200_glyph == 2)));
     if (keepable) {
         memset(&key, 0, sizeof key);
@@ -875,7 +874,33 @@ static int native_writer_draw(Instance *self) {
         }
         g_draw_font = dbl_trunc(&v[W_MYFONT]->r);
         g_draw_color = wr_col(v[W_MYCOLOR]->r);
-        if (still) {
+        if (wave) {
+            /* spec 072: no random call; the event's position counter is the letter's place, a ^ drawn before a 0 the
+             * 0's; the motion read as 0 under the still options (the VM's g_wr_still_inst), direction written anyway */
+            static const double d39 = 39, d40 = 40, d41 = 41, d42 = 42, d43 = 43, d10 = 10, d07 = 0.7;
+            const int sto = wr_still_opt();
+            double hs, vs, m;
+            int ne = n + (c == '^');
+            if (cmp3_d(&shake, &d39) == 0) {
+                inst_set_direction(self, *inst_direction(self) + d10);
+                hs = sto ? 0.0 : self->hspeed; vs = sto ? 0.0 : self->vspeed;
+                ox = 0 + hs; oy = 0 + vs;
+            } else if (cmp3_d(&shake, &d40) == 0) {
+                hs = sto ? 0.0 : self->hspeed; vs = sto ? 0.0 : self->vspeed;
+                ox = 0 + hs; oy = 0 + vs;
+            } else if (cmp3_d(&shake, &d41) == 0 || cmp3_d(&shake, &d42) == 0 || cmp3_d(&shake, &d43) == 0) {
+                const int k43 = cmp3_d(&shake, &d43) == 0;
+                m = tx_dbl((cmp3_d(&shake, &d41) == 0 ? 10 : cmp3_d(&shake, &d42) == 0 ? 20 : 30) * ne);
+                inst_set_direction(self, *inst_direction(self) + m);
+                hs = sto ? 0.0 : self->hspeed;
+                if (k43) ox = 0 + (hs * d07 + d10); else ox = 0 + hs;
+                vs = sto ? 0.0 : self->vspeed;
+                if (k43) oy = 0 + vs * d07; else oy = 0 + vs;
+                inst_set_direction(self, *inst_direction(self) - m);
+            } else ox = oy = 0.0;
+            if (dbl_nonzero(&d)) { X = floor((lx + ox) * d + 0.5) / d; Y = floor((v[W_MYY]->r + oy) * d + 0.5) / d; }
+            else X = Y = 0;
+        } else if (still) {
             /* drawn still: the two numbers are not looked at - the generator moves as the two calls move it; a pen of
              * whole numbers at d = 1 or 2 is on the display's grid already (round(v * d) / d is v) */
             int t1, t2;
@@ -2733,6 +2758,125 @@ static int native_musicnote_step(Instance *self) {
     return 1;
 }
 
+/* ------------------------------------------------------------ spec 073: blt_minihelix, Step (Toriel's fire) */
+static int native_minihelix_step(Instance *self) {
+    static int k_h = -2, k_r = -2;
+    static const double d5 = 5, d8 = 8;
+    RValue *h, *r;
+    double sn;
+    if (k_h == -2) { k_h = key_of("h"); k_r = key_of("r"); }
+    if (!real_var(self, k_h, &h) || !real_var(self, k_r, &r)) return 0;
+    sn = gm_trig(0, h->r / d5);
+    inst_set_hspeed(self, sn * d8);
+    if (num_is0(&r->r)) inst_set_hspeed(self, (-sn) * d8);    /* (not r != 0: a second write, as the VM's) */
+    h->r = h->r + 1;
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 074: blt_crybullet and blt_crybullet2, Step (Napstablook's tears) */
+static struct { int init, idealborder; } cb;
+static int native_crybullet_step(Instance *self) {
+    static const double d90 = 90;
+    RValue *g, *e;
+    if (!cb.init) { cb.init = 1; cb.idealborder = -2; }
+    if (cb.idealborder < 0) cb.idealborder = global_slot("idealborder");    /* (asked again until the game has it) */
+    if (cb.idealborder < 0) return 0;
+    g = &g_globals[cb.idealborder];
+    if (g->type != VT_ARR || g->a->nrows < 1 || g->a->rows[0].len < 4) return 0;
+    e = &g->a->rows[0].v[3];
+    if (e->type != VT_REAL) return 0;
+    self->image_angle = *inst_direction(self) + d90;
+    if (num_gt(&self->y, &e->r)) inst_destroy(self, 1);            /* (not y <= idealborder[3]) */
+    return 1;
+}
+static int native_crybullet2_step(Instance *self) {
+    static int k_dis = -2;
+    static const double d90 = 90, d008 = 0.08, d01 = 0.1;
+    RValue *dis;
+    if (k_dis == -2) k_dis = key_of("disappear");
+    if (!real_var(self, k_dis, &dis)) return 0;
+    self->image_angle = *inst_direction(self) + d90;
+    if (num_is1(&dis->r)) {
+        self->image_alpha = self->image_alpha - d008;
+        if (num_lt(&self->image_alpha, &d01)) inst_destroy(self, 1);    /* (not image_alpha >= 0.1) */
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 075: obj_sinefire_asghelix, Step (Asgore's fire helixes)
+ * The collision test as spec 033's: a heart whose box the helix's cannot reach is not found, and with every heart so the
+ * builtin's answer is "none"; else the builtin itself with the bbox values as the builtin variables give them. */
+static struct { int init, ok, retry, heart, k_s, k_sv, k_sf; BuiltinFn coll; } sh;
+static int native_asghelix_step(Instance *self) {
+    static const double d100 = 100;
+    RValue *sv_s, *sv_sv, *sv_sf;
+    double rh;
+    int near = 0;
+    if (!sh.init || (!sh.ok && sh.retry && --sh.retry == 0)) {
+        sh.init = 1;
+        sh.heart = find_object("obj_heart");
+        sh.coll = builtin_lookup("collision_rectangle");
+        sh.k_s = key_of("s"); sh.k_sv = key_of("sv"); sh.k_sf = key_of("sf");
+        sh.ok = sh.heart >= 0 && sh.coll;
+        sh.retry = !sh.ok ? 64 : 0;
+    }
+    if (!sh.ok) return 0;
+    if (!real_var(self, sh.k_s, &sv_s) || !real_var(self, sh.k_sv, &sv_sv) || !real_var(self, sh.k_sf, &sv_sf)) return 0;
+    sv_s->r = sv_s->r + 1;
+    self->x = self->x + gm_trig(0, sv_s->r / sv_sv->r) * sv_sf->r;
+    rh = tx_dbl(R.h) + d100;
+    if (num_gt(&self->y, &rh)) inst_destroy(self, 1);                /* (not y <= room_height + 100; the event goes on) */
+    {
+        Instance *one, **list;
+        int n = coll_list(sh.heart, &one, &list), k;
+        if (n < 0) near = one && one != self && !inst_far_apart(self, one);
+        else {
+            for (k = 0; k < n && !near; k++) near = list[k] != self && !inst_far_apart(self, list[k]);
+            if (list) inst_free_list(list);
+        }
+    }
+    if (near) {
+        RValue a[7], ret;
+        BBox b;
+        if (inst_bbox(self, &b)) { a[0] = rv_real(b.l); a[1] = rv_real(b.t); a[2] = rv_real(b.r); a[3] = rv_real(b.b); }
+        else { a[0] = rv_real(self->x); a[1] = rv_real(self->y); a[2] = rv_real(self->x); a[3] = rv_real(self->y); }
+        a[4] = rv_real(sh.heart); a[5] = rv_real(0); a[6] = rv_real(1);
+        ret = rv_real(0);
+        sh.coll(&ret, 7, a);
+        if (ret.type == VT_REAL && dbl_gt_half(&ret.r)) {
+            Handler *h = obj_handler(self->obj, EV_OTHER(OTHER_USER0 + 0));    /* event_user(0) */
+            if (h) event_perform_handler(self, g_other, h);
+        }
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 076: obj_orangeparticle, Step (the embers in Asgore's battle) */
+enum { OP_GOALSIZE, OP_SIZE, OP_SINER, OP_GG, OP_RR, OP_VV, OP_N };
+static struct { int init, k[OP_N]; } opart;
+static int native_orangeparticle_step(Instance *self) {
+    static const char *const nm[OP_N] = {"goalsize", "size", "siner", "gg", "rr", "vv"};
+    static const double d01 = 0.1, d003 = 0.03, d001 = 0.01;
+    RValue *v[OP_N];
+    double t, q;
+    int i;
+    if (!opart.init) { opart.init = 1; for (i = 0; i < OP_N; i++) opart.k[i] = key_of(nm[i]); }
+    for (i = 0; i < OP_N; i++) if (!real_var(self, opart.k[i], &v[i])) return 0;
+    t = v[OP_SIZE]->r + d01;
+    if (num_gt(&v[OP_GOALSIZE]->r, &t)) v[OP_SIZE]->r = v[OP_SIZE]->r + d003;      /* (not goalsize <= size + 0.1) */
+    t = v[OP_SIZE]->r - d01;
+    if (num_lt(&v[OP_GOALSIZE]->r, &t)) v[OP_SIZE]->r = v[OP_SIZE]->r - d003;      /* (not goalsize >= size - 0.1) */
+    self->image_xscale = v[OP_SIZE]->r;
+    self->image_yscale = v[OP_SIZE]->r;
+    self->image_alpha = self->image_alpha - d001;
+    if (num_lt(&self->image_alpha, &d001)) inst_destroy(self, 1);                  /* (the event goes on) */
+    v[OP_SINER]->r = v[OP_SINER]->r + 1;
+    q = v[OP_SINER]->r / v[OP_GG]->r;
+    self->x = self->x + gm_trig(0, q) * v[OP_RR]->r;
+    self->y = self->y + gm_trig(1, q) * v[OP_VV]->r;
+    return 1;
+}
+
 /* ------------------------------------------------------------ spec 025: obj_6shoe_master, Draw on frames that are not drawn
  * On a skipped frame the line of stars only moves on; a heart at the line (or above it) is the VM's. */
 static struct { int init, ok, siner, type, starx, stary, ioff, stsp, i; BuiltinFn line; } sm;
@@ -3250,6 +3394,11 @@ void natives_init(void) {
         {"obj_floweypipetest", EV_DRAW, 0xC34F9BA1u, native_pipes1_draw},
         {"obj_floweypipetest_2", EV_DRAW, 0x951CC1C2u, native_pipes2_draw},
         {"obj_floweypipetest_3", EV_DRAW, 0xD1B6633Du, native_pipes3_draw},
+        {"blt_minihelix", EV_STEP, 0x1893592Du, native_minihelix_step},
+        {"blt_crybullet", EV_STEP, 0x533CCBA0u, native_crybullet_step},
+        {"blt_crybullet2", EV_STEP, 0x4D6192AEu, native_crybullet2_step},
+        {"obj_sinefire_asghelix", EV_STEP, 0xB4EF90CEu, native_asghelix_step},
+        {"obj_orangeparticle", EV_STEP, 0x32955AB3u, native_orangeparticle_step},
         {NULL, 0, 0, NULL}
     };
     /* scripts: {script, the byte code's hash, handler} */

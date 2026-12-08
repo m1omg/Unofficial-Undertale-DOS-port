@@ -2,6 +2,7 @@
 #include "bi.h"
 #include "savename.h"
 #include <ctype.h>
+#include <unistd.h>
 
 char g_save_dir[256] = "";
 char g_data_dir[256] = "";
@@ -39,22 +40,133 @@ FILE *gm_fopen(const char *gm, const char *mode) {
     }
     return f;
 }
+/* Save-folder files the game reads again and again (the title reads UNDERTALE.INI once for every setting it shows:
+ * 64 opens at the start; every save reads it before writing it) are kept in memory once read, by their DOS name,
+ * until the game itself writes, deletes or renames that file - nothing else can change them while it runs (DOS runs
+ * one program at a time; SAVECONV is not run alongside).  A file found missing is remembered as missing too.  On a
+ * 386 without a disk cache each open, read and close was a few directory and FAT reads and a head move or two.  The
+ * bytes read are the same.  (A file found only in the game's folder - credits.txt - is not kept.) */
+#define FC_N 8
+#define FC_MAX 65536L
+static struct { char path[300]; char *data; long len; int miss; unsigned use; } fc[FC_N];
+static unsigned fc_clock;
+static int fc_find(const char *path) {
+    int k;
+    for (k = 0; k < FC_N; k++) if (fc[k].path[0] && !strcmp(fc[k].path, path)) return k;
+    return -1;
+}
+static void fc_drop(const char *path) {
+    int k = fc_find(path);
+    if (k >= 0) { free(fc[k].data); memset(&fc[k], 0, sizeof fc[k]); }
+}
+static void fc_put(const char *path, const char *data, long len, int miss) {
+    int k = fc_find(path), j;
+    if (k < 0) {
+        for (k = 0, j = 1; j < FC_N; j++) if (fc[j].use < fc[k].use) k = j;
+        free(fc[k].data);
+        memset(&fc[k], 0, sizeof fc[k]);
+        strncpy(fc[k].path, path, sizeof fc[k].path - 1);
+    }
+    free(fc[k].data);
+    fc[k].data = NULL;
+    fc[k].miss = miss;
+    fc[k].len = len;
+    if (!miss) { fc[k].data = (char *)xmalloc(len + 1); memcpy(fc[k].data, data, len); fc[k].data[len] = 0; }
+    fc[k].use = ++fc_clock;
+}
+/* the whole file (malloc'd, a 0 after it) and its length, or NULL when it cannot be opened - as gm_fopen(gm, "rb")
+ * then reading it all */
+static char *gm_read_all(const char *gm, long *len) {
+    char path[300], *b;
+    FILE *f;
+    long n;
+    int k;
+    dos_name(gm, path);
+    k = fc_find(path);
+    if (k >= 0) {
+        fc[k].use = ++fc_clock;
+        if (fc[k].miss) return NULL;
+        b = (char *)xmalloc(fc[k].len + 1);
+        memcpy(b, fc[k].data, fc[k].len + 1);
+        *len = fc[k].len;
+        return b;
+    }
+    f = fopen(path, "rb");
+    if (!f) {
+        if (strcmp(g_save_dir, g_data_dir) && bundled(gm) && (f = gm_fopen(gm, "rb"))) {
+            fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+            b = (char *)xmalloc(n + 1); n = (long)fread(b, 1, n, f); b[n] = 0; fclose(f);
+            *len = n;
+            return b;
+        }
+        fc_put(path, NULL, 0, 1);
+        return NULL;
+    }
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    b = (char *)xmalloc(n + 1);
+    n = (long)fread(b, 1, n, f);
+    b[n] = 0;
+    fclose(f);
+    if (n <= FC_MAX) fc_put(path, b, n, 0);
+    *len = n;
+    return b;
+}
 int gm_file_exists(const char *gm) {
-    FILE *f = gm_fopen(gm, "rb");
+    char path[300];
+    int k;
+    FILE *f;
+    dos_name(gm, path);
+    k = fc_find(path);
+    if (k >= 0) { fc[k].use = ++fc_clock; if (!fc[k].miss) return 1; if (!(strcmp(g_save_dir, g_data_dir) && bundled(gm))) return 0; }
+    f = gm_fopen(gm, "rb");
     if (f) { fclose(f); return 1; }
     return 0;
 }
 int gm_file_delete(const char *gm) {
     char path[300];
     dos_name(gm, path);
+    fc_drop(path);
     return remove(path) == 0;
 }
 int gm_file_rename(const char *a, const char *b) {
     char pa[300], pb[300];
     dos_name(a, pa);
     dos_name(b, pb);
+    fc_drop(pa);
+    fc_drop(pb);
     remove(pb);
     return rename(pa, pb) == 0;
+}
+
+/* A save or ini file written over the one already there: opened without truncating and written from its start, then
+ * cut to the new length if it got shorter (rw_close).  With "wb" DOS freed the file's clusters at the open and
+ * allocated them again at the first write: two more updates of both FAT copies and of the directory, each a head move
+ * between the FAT and the data on an early IDE disk without a cache - three files at every save (FILE0, FILE9,
+ * UNDERTALE.INI; the user's PCem: a pause at each save).  Overwritten in place, a file that keeps to its clusters
+ * changes only its data and its directory entry.  The bytes written and the file left are the same. */
+FILE *gm_fopen_rewrite(const char *gm, long *oldlen) {
+    char path[300];
+    FILE *f;
+    dos_name(gm, path);
+    fc_drop(path);
+    f = fopen(path, "r+b");
+    if (f) {
+        *oldlen = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+        if (*oldlen < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); f = NULL; }
+        else return f;
+    }
+    *oldlen = 0;
+    return fopen(path, "wb");
+}
+int gm_fclose_rewrite(FILE *f, long oldlen) {
+    int r = 0;
+    if (fflush(f) == 0) {
+        long len = ftell(f);
+        if (len >= 0 && len < oldlen) r = ftruncate(fileno(f), (off_t)len);
+    }
+    return fclose(f) | r;
 }
 
 BI(file_exists) { ret_real(ret, gm_file_exists(AS(argc, a, 0))); }
@@ -63,7 +175,7 @@ BI(file_rename) { ret_real(ret, gm_file_rename(AS(argc, a, 0), AS(argc, a, 1)));
 
 /* ---------------------------------------------------------- text files */
 #define MAXTF 32
-typedef struct TFile { int used, write; char *buf; long len, pos; FILE *f; } TFile;
+typedef struct TFile { int used, write, rewrite; char *buf; long len, pos, oldlen; FILE *f; } TFile;   /* rewrite: gm_fopen_rewrite */
 static TFile tf[MAXTF];
 
 static int tf_alloc(void) {
@@ -73,17 +185,9 @@ static int tf_alloc(void) {
 }
 BI(file_text_open_read) {
     int i = tf_alloc();
-    FILE *f;
     if (i < 0) { ret_real(ret, -1); return; }
-    f = gm_fopen(AS(argc, a, 0), "rb");
-    if (!f) { ret_real(ret, -1); return; }
-    fseek(f, 0, SEEK_END);
-    tf[i].len = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    tf[i].buf = (char *)xmalloc(tf[i].len + 1);
-    tf[i].len = (long)fread(tf[i].buf, 1, tf[i].len, f);
-    tf[i].buf[tf[i].len] = 0;
-    fclose(f);
+    tf[i].buf = gm_read_all(AS(argc, a, 0), &tf[i].len);
+    if (!tf[i].buf) { ret_real(ret, -1); return; }
     /* the runner skips a UTF-8 byte order mark (Notepad adds one) */
     tf[i].pos = (tf[i].len >= 3 && !memcmp(tf[i].buf, "\xEF\xBB\xBF", 3)) ? 3 : 0;
     tf[i].used = 1;
@@ -92,13 +196,17 @@ BI(file_text_open_read) {
     ret_real(ret, i);
 }
 static int tf_open_w(const char *name, const char *mode) {
-    int i = tf_alloc();
+    int i = tf_alloc(), rw = !strcmp(mode, "wb");
+    long oldlen = 0;
     FILE *f;
     if (i < 0) return -1;
-    f = gm_fopen(name, mode);
+    if (!rw) { char path[300]; dos_name(name, path); fc_drop(path); }       /* (append) */
+    f = rw ? gm_fopen_rewrite(name, &oldlen) : gm_fopen(name, mode);
     if (!f) return -1;
     tf[i].used = 1;
     tf[i].write = 1;
+    tf[i].rewrite = rw;
+    tf[i].oldlen = oldlen;
     tf[i].f = f;
     tf[i].buf = NULL;
     return i;
@@ -109,7 +217,7 @@ BI(file_text_close) {
     int i = AI(argc, a, 0);
     UNUSED;
     if (i <= 0 || i >= MAXTF || !tf[i].used) return;
-    if (tf[i].f) fclose(tf[i].f);
+    if (tf[i].f) { if (tf[i].rewrite) gm_fclose_rewrite(tf[i].f, tf[i].oldlen); else fclose(tf[i].f); }
     free(tf[i].buf);
     memset(&tf[i], 0, sizeof(TFile));
 }
@@ -260,26 +368,16 @@ static char *ini_serialize(void) {
     return out;
 }
 BI(ini_open) {
-    FILE *f;
     UNUSED;
     ini_free();
     strncpy(ini_name, AS(argc, a, 0), 255);
     ini_name[255] = 0;
     ini_open_flag = 1;
     ini_dirty = 0;
-    f = gm_fopen(ini_name, "rb");
-    if (f) {
+    {
         long n;
-        char *b;
-        fseek(f, 0, SEEK_END);
-        n = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        b = (char *)xmalloc(n + 1);
-        n = (long)fread(b, 1, n, f);
-        b[n] = 0;
-        fclose(f);
-        ini_parse(b);
-        free(b);
+        char *b = gm_read_all(ini_name, &n);
+        if (b) { ini_parse(b); free(b); }
     }
 }
 BI(ini_open_from_string) {
@@ -293,8 +391,9 @@ BI(ini_open_from_string) {
 BI(ini_close) {
     char *s = ini_serialize();
     if (ini_open_flag && ini_name[0] && ini_dirty) {
-        FILE *f = gm_fopen(ini_name, "wb");
-        if (f) { fputs(s, f); fclose(f); }
+        long oldlen;
+        FILE *f = gm_fopen_rewrite(ini_name, &oldlen);
+        if (f) { fputs(s, f); gm_fclose_rewrite(f, oldlen); }
     }
     ret_cstr(ret, s);
     free(s);

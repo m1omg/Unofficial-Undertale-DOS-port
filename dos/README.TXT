@@ -664,6 +664,34 @@ What differs:
         bytes there than mode 13h; in battles and the last Flowey fight,
         where the picture stands still, it sends about as much as 13h.
         With vsync it gives a tear-free picture.
+  * Version 6.30 (2026-12-08):
+      - Busy battles on a 386 (timed with the DOS programs at about a
+        386DX-40's speed, with / without a 387, step + draw a frame):
+          Asgore's fire (hundreds of flames)   349 -> 160 ms / 560 -> 363 ms
+          Napstablook's speech bubbles           35 ->  24 ms /  52 ->  38 ms
+          Toriel's fire                           36 ->  34 ms /  62 ->  61 ms
+        Translucent sprites no longer build colour tables the 386
+        quality never uses; turned sprites (Asgore's spear) are drawn
+        faster; the waving letters of the monsters' speech bubbles and
+        the busiest bullets of Toriel, Napstablook and Asgore now run as
+        built-in code instead of the game's scripts; the first frame of
+        a battle is about a quarter of a second shorter.  The game and
+        its pictures are exactly the same (checked against 6.29 in every
+        battle and room, frame by frame).  The monster dust and
+        Napstablook's tears are next.
+      - Fewer pauses from the disk (an early IDE disk without a disk
+        cache, as on a 386):
+          - Saving rewrites FILE0, FILE9 and UNDERTALE.INI in place
+            instead of creating them anew, so DOS no longer frees and
+            allocates their clusters at every save: fewer FAT and
+            directory writes, each a move of the disk's head.  The files
+            are the same.
+          - The files in the save folder are read once and kept: the
+            title screen read UNDERTALE.INI once for every setting it
+            shows (64 times), and every save read it again.
+          - Music is read in 16 KB pieces (about 3 seconds of it at
+            11 kHz) instead of 8 KB: half as many of the small pauses a
+            read can make.  The music is the same.
 
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
