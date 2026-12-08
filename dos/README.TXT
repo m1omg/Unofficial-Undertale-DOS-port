@@ -669,7 +669,7 @@ What differs:
         386DX-40's speed, with / without a 387, step + draw a frame):
           Asgore's fire (hundreds of flames)   349 -> 160 ms / 560 -> 363 ms
           Napstablook's speech bubbles           35 ->  24 ms /  52 ->  38 ms
-          Toriel's fire                           36 ->  34 ms /  62 ->  61 ms
+          Toriel's fire                           36 ->  34 ms /  62 ->  60 ms
         Translucent sprites no longer build colour tables the 386
         quality never uses; turned sprites (Asgore's spear) are drawn
         faster; the waving letters of the monsters' speech bubbles and
