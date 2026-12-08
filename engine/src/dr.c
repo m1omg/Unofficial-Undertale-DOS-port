@@ -34,6 +34,8 @@ int gfx_sharp_frame(void);
 int w200_active(void);
 int w200_cut(void);
 int dr_replaying;                       /* gfx.c / win200.c: an op is being drawn from its record (hooks stay quiet) */
+int gfx_quick_sprx(int spr, const double *sub, const double *x, const double *y, const double *xs, const double *ys,
+                   const double *rot, uint32_t col, const double *alpha);                     /* gfx.c */
 
 /* ---------------------------------------------------------------- records */
 typedef struct { double xo, fyo, yo; int32_t ixo, ifyo; int32_t iok; int16_t trow, th; } DrHead;   /* compared with the scroll; iok: xo,
@@ -422,6 +424,13 @@ static int far_off_i(double x, double y, int ext, double xs, double ys) {
     mx = (vt_k1 >= 0 ? m << vt_k1 : (m >> 1) + 1) + 4;
     my = (vt_k2 >= 0 ? m << vt_k2 : (m >> 1) + 1) + 4;
     return sx + mx < 0 || sx - mx > T.w || sy + my < 0 || sy - my > T.h;
+}
+/* gfx.c: a turned sprite drawn at once whose pixels cannot reach the target (far_off_i's reach: any angle, scales below
+ * 8) - nothing to draw, so its transform need not be made (Asgore's shattered MERCY button: 22 turning pieces fallen far
+ * below the battle, ~1.4 ms each of a 386's frame without a 387) */
+int dr_far_turned(int spr, const double *x, const double *y, const double *xs, const double *ys) {
+    const Sprite *sp = &G.spr[spr];
+    return far_off_i(*x, *y, sp->w + sp->h + iabs_(sp->ox) + iabs_(sp->oy) + 2, *xs, *ys);
 }
 /* |v| <= 1, from its bits */
 static inline int dabs_le1(const double *v) {
@@ -911,6 +920,8 @@ static void op_draw(const DrList *L, const DrOp *o) {
             if (a->ka < 0) break;
             if (blit_srow(a->spr, a->gid, cx, 0, 0, 1, cy, a->ka)) break;
         }
+        /* (at scale 1 in a battle's half-scale view: with whole numbers, gfx.c quick_spr) */
+        if (gfx_quick_sprx(a->spr, &a->sub, &a->x, &a->y, &a->xs, &a->ys, &a->rot, a->col, &a->alpha)) break;
         draw_sprite_ext(a->spr, a->sub, a->x, a->y, a->xs, a->ys, a->rot, a->col, a->alpha);
         break;
     }

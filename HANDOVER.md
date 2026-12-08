@@ -74,6 +74,23 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.33 in short
+B's round after 6.32 (clean 0c79cf6, from A's specs 077-079): a monster's dust in C (natives.c: the particle's Create,
+the vaporizer's Draw, the events that are only action_kill_object(), found by their bytes); with Scenery: Reduced the
+particles 6.32 did not draw are not made at all, their ids and both random draws used up (the picture is 6.32's;
+-statenodust leaves the particles out of the state dump for the checks). gfx.c quick_spr: battle sprites at scale 1,
+unturned, alpha 1, in the half-scale view, drawn with whole numbers (the dust's fills, Asgore's fireballs; also from
+dr.c's replay). Asgore's helix sines memoized by their exact arguments, the embers' sine and cosine from one reduction;
+turned sprites far off the target not set up (Asgore's shattered MERCY button, at y ~190000); the turned-sprite walk
+in its own function (rot_walk24, ~20 instructions a pixel on a 386 instead of ~30). Lossy, -lite only: Asgore's
+embers drawn one in two (lite_plain bit 32). Harness, ms a frame (387 / no FPU), 386 options: asg100 157 -> 127 /
+304 -> 204, dust24 59 -> 38 / 84 -> 50, tor22 34 -> 32 / 48 -> 41; default options: asg100d 97 -> 81 / 208 -> 161,
+dust24d 71 -> 59 / 98 -> 83; nap20t, nap20b unchanged. Checked against 6.32's engine (run_633.sh): hc default,
+portable and -nonative 592/592 identical; with the 386 options (-statenodust on both sides) the states identical in
+all 592, the pictures too except battle 101 (the embers); the busy battles played long: default identical, 386
+options states identical (pictures differ in 100 and 101: embers); d24 with -litedust 0 identical. No x87 in the
+no-FPU assembly.
+
 ## 6.32 in short
 Scenery: Reduced draws a monster's dust thinner: one particle (obj_whtpxlgrav) in four (clean 227659b sets
 g_lite_dust 2; B's 7165786 leaves the others out of the draw list: they exist and move, the game is the same;
@@ -190,13 +207,16 @@ allocated at first use).
    by 6.31: the monster dust (dust24: ~72 / 97 ms a frame, every kill) and Napstablook's tears (nap20t ~27 / 50 ms).
    - 6.32: under Scenery: Reduced one dust particle in four is drawn (the others left out of the draw list;
      -litedust N). dust24 with the 386 options 72 -> 59 / 97 -> 84 ms.
-   - Running (2026-12-08, a fresh B): specs 077-079 (the particle's Create, the vaporizer's Draw - with Scenery:
-     Reduced the left-out particles are not made at all, their ids and random draws kept, so the picture stays
-     6.32's - and the kill-only events); Asgore's fire (asg100 157 / 304 ms: ~500 fireballs a frame, sprite blits
-     79 / 161 ms, step events 34 / 71 ms: memoized sines, cheaper blits, the arbitrary-scale integer set-up); the
-     tears (nap20t 27 / 50); Toriel (tor22 34 / 48); the exact quick path per dust particle for the default game
-     (B's earlier design: in draw.c's general loop when the particle is an unscaled, unturned, opaque one-colour
-     frame at view scale 0.5 with a whole offset; ~100-150 of ~285 instructions a particle).
+   - 6.33: the dust in C (specs 077-079; under Scenery: Reduced the undrawn particles not made), battle sprites at
+     scale 1 with whole numbers, Asgore's sines memoized, far-off turned sprites skipped, a shorter turned walk,
+     Asgore's embers drawn one in two under Scenery: Reduced. asg100 127 / 204 ms, dust24 38 / 50, dust24d 59 / 83,
+     tor22 32 / 41; Napstablook unchanged (nap20t 27 / 50).
+   - Running (2026-12-08, a fresh B on clean c831c45): spec 080 (Asgore's embers made in C; under Scenery: Reduced
+     the undrawn half not made, ids and the nine random draws kept), then asg100's rest (the helixes' Step ~33 / 67 ms
+     for ~500 calls, the spear's turned walk, the fireballs' half-size copies, fade flushes 9 ms, soft-float motion),
+     Napstablook's tears (the turned and scaled tears' set-up), the default dust's motion and Outside Room test,
+     Toriel's fire. Also asked: why hc against -nonative with the 386 options differs (since 6.32 at least: 86
+     scenarios in pictures, the states in tundra3A, tundra_town and fogroom).
    - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
      changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.

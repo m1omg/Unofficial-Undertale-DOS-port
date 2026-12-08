@@ -296,6 +296,8 @@ static GMStr *one_char(unsigned char c) {
     }
     return tab[c];
 }
+/* the string string_char_at gives for the ASCII character c (c < 128): natives.c (spec 078) */
+GMStr *str_one_char(unsigned c) { return one_char((unsigned char)(c & 127)); }
 /* u8off(s->s, s->len, ci) for the remembered string */
 static int sc_off(const GMStr *s, int ci) {
     int i, n;
@@ -319,6 +321,8 @@ static int scan_count(const GMStr *s) {
     }
     return sc_n;
 }
+/* string_length's (and string_char_at's) count of the characters of s, through the same memory: natives.c (spec 078) */
+int str_char_count(const GMStr *s) { return scan_count(s); }
 /* u8off(s->s, s->len, ci) for the string scan_count was last asked about: when every byte is a
  * character the offset is the index (game text is mostly ASCII; the text lookup walks a whole
  * line with string_copy, which was a quadratic scan per line) */

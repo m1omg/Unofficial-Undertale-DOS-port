@@ -1655,6 +1655,27 @@ static void __attribute__((destructor)) rot_check_report(void) {
 #else
 #define ROTCHK(c, r, in, iu, iv) ((void)0)
 #endif
+/* The 2^-F walk of blit_rot_dda's opaque modes over one row's pixels [dp, de) from the values (*pu, *pv): each pixel
+ * src[rowp[vv >> F] + (uu >> F)] through map where it is not 0, the walk's values moved on by (su, sv) a pixel; it stops
+ * at a pixel near a whole number (mask) - the caller's double code - or at de.  A function of its own with its constants
+ * in one block: inside blit_rot_dda the 386's few registers held none of them (~30 instructions a pixel; Asgore's spear,
+ * ~11000 pixels a frame) */
+typedef struct { int32_t su, sv; uint32_t mask; unsigned F; const uint8_t *map; } RotWalk;
+static const uint8_t *rw_rowp[2048];          /* src + iv * w for the rows the walk can reach (a fixed address: no register) */
+static __attribute__((noinline)) uint8_t *rot_walk24(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalk *k) {
+    uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv;
+    const uint32_t mask = k->mask;
+    const unsigned F = k->F;
+    for (; dp < de; dp++, uu += (uint32_t)k->su, vv += (uint32_t)k->sv) {
+        uint8_t p;
+        if (!(uu & mask) || !(vv & mask)) break;
+        p = rw_rowp[vv >> F][uu >> F];
+        if (p) *dp = k->map[p];
+    }
+    *pu = (int32_t)uu;
+    *pv = (int32_t)vv;
+    return dp;
+}
 /* 1 if the rotated blit was done here (or draws nothing), 0 to leave it to the double code.  (Not inlined:
  * inside blit_image_q it changed the compiler's choices for the unrotated paths.) */
 /* The source rectangle uv[4] = u0, v0, u1, v1 and the blit's parameters by address: passed by value, the 387
@@ -1882,11 +1903,14 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
             const uint32_t *bs = bl_s, *bd = bl_d;
             const uint8_t *inv = G.inv565;
             static int rowo[2048];                           /* iv * w for the rows the walk can reach */
+            RotWalk W;
             while (m24 < (uint32_t)(n + nrow) + 12) m24 <<= 1;
             mask24 = ((1u << F) - 1) & ~(2 * m24 - 1);
             U1 = nu < cap ? (int32_t)(nu << F) + 2 * (int32_t)m24 : (int32_t)(cap << F);
             V1 = nv < cap ? (int32_t)(nv << F) + 2 * (int32_t)m24 : (int32_t)(cap << F);
             for (k = 0, c = 0; k < (int)(nv < cap ? nv : cap); k++, c += w) rowo[k] = c;
+            if (opq) for (k = 0; k < (int)(nv < cap ? nv : cap); k++) rw_rowp[k] = src + rowo[k];
+            W.su = su; W.sv = sv; W.mask = mask24; W.F = (unsigned)F; W.map = map;
             ur = (int32_t)(ru >> (32 - F)) + (int32_t)m24;
             vr = (int32_t)(rv >> (32 - F)) + (int32_t)m24;
             ua = ue = ur;
@@ -1955,7 +1979,27 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
                     }                                                                                      \
                     if (p) STORE;                                                                          \
                 }
-                if (opq) { ROT_PX24(*dp = map[p]) }
+                if (opq) {
+                    /* (the walk in rot_walk24; a pixel near a whole number here, as ROT_PX24 does it) */
+                    for (;;) {
+                        unsigned iu, iv;
+                        int a_, b_;
+                        uint8_t p;
+                        dp = rot_walk24(dp, de, &uu, &vv, &W);
+                        if (dp >= de) break;
+                        g_st_rotslow++;
+                        if (!have_c) { cxo = x * g_xs + g_xo; cyo = y * g_ys + g_yo; have_c = 1; }
+                        if (rot_px(q, cxo, cyo, ox, oy, u0, v0, u1, v1, c0 + (int)(dp - dst), r, &a_, &b_)) {
+                            iu = (unsigned)(a_ - iu0);
+                            iv = (unsigned)(b_ - iv0);
+                            p = src[iv * w + iu];
+                            if (p) *dp = map[p];
+                        }
+                        dp++;
+                        uu += su;
+                        vv += sv;
+                    }
+                }
                 else if (mode == MODE_ALPHA) {
                     ROT_PX24({ uint32_t v_ = bs[lt[p]] + bd[*dp];
                                *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)]; })
@@ -3116,6 +3160,7 @@ static void draw_sprite_frame(int spr, int f, const BlitArgs *restrict b) {
     }
 }
 
+int dr_far_turned(int spr, const double *x, const double *y, const double *xs, const double *ys);     /* dr.c */
 /* *d = *s with integer moves (GCC copies a double through the 387: fld + fstp, ~45 clocks on a 386 + 387) */
 static inline void dcopy(double *d, const double *s) {
     ((DBits *)d)->w[0] = ((const DBits *)s)->w[0];
@@ -3129,6 +3174,11 @@ static void draw_sprite_b(int spr, double sub, BlitArgs *restrict b) {
     static double dw, dh, dox, doy;
     Sprite *s = &G.spr[spr];
     int f, gid;
+    /* a turned sprite far off the target draws nothing (dr.c dr_far_turned): its transform is not made.  (Asked only
+     * at 2048 or more from the room's origin: the test is not made for the turned bullets on the screen) */
+    if (!dzero(b->rot) && ((DBL_HI(&b->x) & 0x7FF00000u) >= 0x40A00000u || (DBL_HI(&b->y) & 0x7FF00000u) >= 0x40A00000u) &&
+        !g_lcell_on && !g_ffast_active && dr_far_turned(spr, &b->x, &b->y, &b->xs, &b->ys))
+        return;
     if (s->w != lw || s->h != lh || s->ox != lox || s->oy != loy) {
         lw = s->w; lh = s->h; lox = s->ox; loy = s->oy;
         dw = int_dbl(lw); dh = int_dbl(lh); dox = int_dbl(lox); doy = int_dbl(loy);
@@ -3343,6 +3393,104 @@ void draw_sprite_inst(const Instance *in) {
     b.col = (uint32_t)in->image_blend;
     draw_sprite_b(spr, in->image_index, &b);
 }
+
+/* ---- a sprite drawn at once at scale 1, unturned, at alpha 1, in a view at half scale with a whole offset (a battle), its
+ * position's fractions not within 2^-20 of a whole number (dbl_floor_guard_any: moving things, the dust), its frame
+ * loaded.  The double code's box is then solid_half's (above), and its sample of column c, floor(2 (c + 0.5 - bx)) for
+ * bx = (x - ox) / 2 + g_xo, is 2 (c - g_xo) - nx + ox (with x = nx + f, 0 < f < 1: the value's fraction is 1 - f, the
+ * double code's roundings below 2^-30); rows alike.  So a one-colour frame is draw_solid's fill of that box (the dust),
+ * another one blit_image_q's half-size copy where blit_image_q takes it (the same first column and row, then every
+ * second one: Asgore's fire), without the set-up of either.  0: drawn the usual way (nothing done that it would not do).
+ * For an instance without a Draw event, from draw.c's draw loop (gfx_quick_inst), and from dr.c's replay of such an
+ * instance's recorded draw (gfx_quick_sprx: Toriel's fire, in the frames dr.c records). */
+static unsigned qh_seen = ~0u;
+static int qh_ok, qh_gx, qh_gy;
+unsigned long g_st_quick[2];      /* (statistics) sprites drawn so: fills, half-size copies */
+static int quick_spr(int spr, const double *sub, const double *x, const double *y, uint32_t col) {
+    const Sprite *s;
+    Gfx *g;
+    int f, gid, nx, ny, u0, v0, u1, v1, c0, c1, r0, r1;
+    if (g_lcell_on || g_ffast_active || g_no_fastfill || g_null_render || (unsigned)spr >= (unsigned)G.nspr) return 0;
+    if (qh_seen != gt_gen) {
+        qh_seen = gt_gen;
+        qh_ok = dbits(g_xs) == 0x3FE0000000000000ull && dbits(g_ys) == 0x3FE0000000000000ull && dwhole21(&g_xo, &qh_gx) &&
+                dwhole21(&g_yo, &qh_gy);
+    }
+    if (!qh_ok || !dbl_floor_guard_any(x, &nx) || !dbl_floor_guard_any(y, &ny)) return 0;     /* (whole positions: not here) */
+    s = &G.spr[spr];
+    if ((f = frame_of((Sprite *)s, *sub)) < 0 || (gid = s->frames[f]) < 0) return 0;
+    g = &G.gfx[gid];
+    if (!g->pix) return 0;
+    col &= 0xFFFFFF;
+    u0 = g->tx > 0 ? g->tx : 0;
+    v0 = g->ty > 0 ? g->ty : 0;
+    u1 = s->w < g->tx + g->w ? s->w : g->tx + g->w;
+    v1 = s->h < g->ty + g->h ? s->h : g->ty + g->h;
+    g->lru = gfx_clock;                                   /* (as gfx_pixels) */
+    if (u1 <= u0 || v1 <= v0) return 1;                   /* (nothing drawn: an empty rectangle) */
+    c0 = qh_gx + ((u0 - s->ox + nx - 1) >> 1) + 1;
+    c1 = qh_gx + ((u1 - s->ox + nx - 1) >> 1) + 1;
+    r0 = qh_gy + ((v0 - s->oy + ny - 1) >> 1) + 1;
+    r1 = qh_gy + ((v1 - s->oy + ny - 1) >> 1) + 1;
+    if (g->flags & 4) {
+        /* draw_solid: the box's fill (fill_fb_box cuts it to dr.c's rectangle) */
+        uint8_t ci = g->solid;
+        if (col != 0xFFFFFF) ci = tint_lut(col)[ci];
+        PROF_PUSH(P_FILL);
+        fill_fb_box(c0, c1, r0, r1, ci, 256);
+        PROF_POP();
+        g_st_quick[0]++;
+        return 1;
+    }
+    gfx_flush();                                          /* (blit_image_q's first step) */
+    if (c0 < 0) c0 = 0;
+    if (r0 < 0) r0 = 0;
+    if (c1 > T.w) c1 = T.w;
+    if (r1 > T.h) r1 = T.h;
+    if (gc_on) {
+        if (c0 < gc_x0) c0 = gc_x0;
+        if (r0 < gc_y0) r0 = gc_y0;
+        if (c1 > gc_x1) c1 = gc_x1;
+        if (r1 > gc_y1) r1 = gc_y1;
+    }
+    if (c0 >= c1 || r0 >= r1) return 1;
+    {
+        /* (blit_image_q samples the first column of the target's box and steps by 2 to its clipped first one: the
+         * sample of that one) */
+        const int uf = 2 * (c0 - qh_gx) - nx + s->ox, vf = 2 * (r0 - qh_gy) - ny + s->oy, n = c1 - c0;
+        const uint8_t *lut = col != 0xFFFFFF ? tint_lut(col) : NULL;
+        Half *hv;
+        if (uf < u0 || uf + 2 * (n - 1) > u1 - 1 || vf < v0 || vf + 2 * (r1 - r0 - 1) > v1 - 1) return 0;
+        if (g_w200_glyph == 2 && T.pix == g_screen.pix && T.h == 240 && soul_is(gid)) return 0;
+        if (!(hv = half_get(gid, (uf - g->tx) & 1, (vf - g->ty) & 1))) return 0;
+        g_st_blits++;
+        PROF_PUSH(P_BLIT);
+        blit_half(hv, (uf - g->tx) >> 1, (vf - g->ty) >> 1, n, r1 - r0, T.pix + r0 * T.w + c0, T.w, lut ? MODE_LUT : MODE_DIRECT,
+                  lut, 0);
+        PROF_POP();
+        g_srow = NULL;
+        g_runs = NULL;
+        g_st_quick[1]++;
+    }
+    return 1;
+}
+/* exactly scale 1 both ways, an angle of +-0, alpha exactly 1 */
+static inline int quick_args(const double *xs, const double *ys, const double *rot, const double *alpha) {
+    return dbits(*xs) == 0x3FF0000000000000ull && dbits(*ys) == 0x3FF0000000000000ull && dzero(*rot) && done(*alpha);
+}
+int gfx_quick_inst(const Instance *in) {
+    if (dr_rec || !quick_args(&in->image_xscale, &in->image_yscale, &in->image_angle, &in->image_alpha)) return 0;
+    return quick_spr(in->sprite_index, &in->image_index, &in->x, &in->y, (uint32_t)in->image_blend);
+}
+/* dr.c: an instance's recorded draw (DR_SPRX) drawn again from its record - draw_sprite_ext's (whose -lite alpha is the
+ * recorded one while no instance is being drawn) */
+int gfx_quick_sprx(int spr, const double *sub, const double *x, const double *y, const double *xs, const double *ys,
+                   const double *rot, uint32_t col, const double *alpha) {
+    extern uint8_t *g_lite_alpha;
+    if (dr_rec || (g_lite_alpha && g_draw_inst) || !quick_args(xs, ys, rot, alpha)) return 0;
+    return quick_spr(spr, sub, x, y, col);
+}
+
 
 /* ---- for ffast.c (the reduced picture of the Flowey fight): the tint tables, the memory account */
 const uint8_t *gfx_ffast_tint(uint32_t col) { return tint_lut(col); }

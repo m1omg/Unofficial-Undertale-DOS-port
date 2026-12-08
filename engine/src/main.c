@@ -292,6 +292,8 @@ static uint32_t st_t0;      /* time at -statfrom */
  * One line per frame; -statedump -N adds a line per instance (to find what differs). */
 static int opt_statedump;
 static int opt_stategame;     /* -stategame (test): the state without the decorating body layers of the Flowey fight */
+static int opt_statenodust;   /* -statenodust (test): the state without the dust particles (obj_whtpxlgrav), which
+                               * Scenery: Reduced leaves out at creation (natives.c, spec 078) */
 static uint32_t st_mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
 static uint32_t st_val(const RValue *v, int depth) {
     uint32_t h = 2166136261u;
@@ -352,10 +354,13 @@ static void state_dump(int full) {
         decor = (uint8_t *)xcalloc((size_t)G.nobj, 1);
         for (k = 0; k < (int)(sizeof nm / sizeof nm[0]); k++) { int o = find_object(nm[k]); if (o >= 0) decor[o] = 1; }
     }
-    for (in = g_inst_first; in; in = in->next) n++;
+    static int dust_obj = -2;
+    if (dust_obj == -2) dust_obj = opt_statenodust ? find_object("obj_whtpxlgrav") : -1;
+    for (in = g_inst_first; in; in = in->next) if (dust_obj < 0 || in->obj != dust_obj) n++;
     for (in = g_inst_first; in; in = in->next) {
         uint32_t hv = 0, hf = 2166136261u;
         if (decor && opt_stategame && decor[in->obj]) continue;
+        if (dust_obj >= 0 && in->obj == dust_obj) continue;
         const double *fl[] = {&in->x, &in->y, &in->xprevious, &in->yprevious, &in->xstart, &in->ystart, &in->hspeed,
                               &in->vspeed, &in->friction, &in->gravity, &in->gravity_direction, &in->image_index,
                               &in->image_speed, &in->image_xscale, &in->image_yscale, &in->image_angle, &in->image_alpha,
@@ -795,6 +800,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-dumpfrom") && i + 1 < argc) opt_dumpfrom = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-statedump") && i + 1 < argc) opt_statedump = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-stategame")) opt_stategame = 1;
+        else if (!strcmp(argv[i], "-statenodust")) opt_statenodust = 1;
         else if (!strcmp(argv[i], "-pinvar") && i + 1 < argc) { if (npin_args < NPIN) pin_args[npin_args++] = argv[i + 1]; i++; }
         else if (!strcmp(argv[i], "-skipuntil") && i + 1 < argc) opt_skipuntil = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-statfrom") && i + 1 < argc) opt_statfrom = atoi(argv[++i]);
@@ -1336,6 +1342,7 @@ int main(int argc, char **argv) {
         { extern unsigned long g_st_sharprows, g_st_rowsent; if (g_debug) printf("doubled rows sent: %lu, of them for sharp text changes: %lu\n", g_st_rowsent, g_st_sharprows); }
 #endif
         { extern unsigned long g_st_geo[3]; if (g_debug) printf("blit setup (from -statfrom): %lu with integers, %lu with doubles, %lu skipped far off screen\n", g_st_geo[1], g_st_geo[0], g_st_geo[2]); }
+        { extern unsigned long g_st_quick[2]; if (g_debug) printf("instances drawn at once (gfx_quick_inst, whole run): %lu fills, %lu half-size copies\n", g_st_quick[0], g_st_quick[1]); }
         { extern unsigned long g_st_halfbuilds, g_st_halfbytes;
           if (g_debug) printf("half-size copies: %lu built, %lu KB (whole run)\n", g_st_halfbuilds, g_st_halfbytes / 1024); }
         {

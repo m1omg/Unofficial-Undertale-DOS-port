@@ -717,6 +717,29 @@ What differs:
         Without Reduced nothing changes (checked against 6.31 in every
         battle and room, frame by frame).
 
+  * Version 6.33 (2026-12-08):
+      - Busy battles faster on a 386.  At about a 386DX-40's speed, a
+        frame (step, draw and show) with the 386 options:
+                                       with a 387     without a 387
+          Asgore's fire                157 -> 127 ms  304 -> 204 ms
+          a monster turning to dust     59 ->  38 ms   84 ->  50 ms
+          Toriel's fire                 34 ->  32 ms   48 ->  41 ms
+        and in the default game (no Slow PC options):
+          Asgore's fire                 97 ->  81 ms  208 -> 161 ms
+          a monster turning to dust     71 ->  59 ms   98 ->  83 ms
+        A monster turning to dust now runs as part of the program
+        instead of the game's own interpreted code; moving sprites at
+        full size in a battle (the dust, Asgore's fireballs) are drawn
+        with whole numbers; the sines of Asgore's fire are worked out
+        once for all the fireballs that share them; turned sprites far
+        off the screen (Asgore's broken MERCY button) are skipped; and
+        a turned sprite's pixels (Asgore's spear) take fewer steps.
+        The game and its pictures are the same (checked against 6.32 in
+        every battle and room, frame by frame).
+      - Scenery effects: Reduced: the dust particles that 6.32 did not
+        draw are not made at all (the picture is 6.32's), and Asgore's
+        orange embers are drawn one in two.  The game is the same.
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 

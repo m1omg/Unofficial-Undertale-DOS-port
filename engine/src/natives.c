@@ -18,6 +18,7 @@
 #include "dr.h"
 #include "vmnum.h"
 #include "opcodes.h"
+#include "fdsincos.h"
 
 typedef int (*NativeFn)(Instance *self);      /* 1 = done, 0 = let the VM run the event */
 NativeFn *g_native;                           /* per code entry; NULL: none (vm.c) */
@@ -42,23 +43,23 @@ static inline int real_var(Instance *in, int key, RValue **out) {
 void game_var_slots(const char *const *names, int n, int (*slots)[3]);      /* data.c */
 static const char *const vnames[] = {
     "a", "acon", "active", "angspeed", "anim", "animchoice", "animspeed", "animtimer", "b", "bb", "blend2", "blend3",
-    "bmenuno", "boff", "booky", "booky2", "c", "canquit", "cc", "charname", "cntr", "coff", "con",
+    "blk", "bmenuno", "boff", "booky", "booky2", "c", "canquit", "cc", "charname", "cntr", "coff", "con",
     "control_new_state", "control_pressed", "control_state", "counter", "d", "darkmode", "dcon", "dd", "debug",
-    "debug_r", "desperate", "dodraw", "down", "dr", "drawbinfo", "drawhp", "drawrect", "facechange", "facechoice",
-    "faceemotion", "factor", "flag", "flash", "fog_alpha", "fog_r", "frozen", "glove", "gloveang", "growth",
-    "growth2", "growth3", "h", "halt", "hh", "hp", "hpwrite", "htextscale", "i", "idealborder", "idle", "idle_time",
-    "inita", "introcon", "ioff", "j", "j_ch", "jt", "l", "language", "lastx", "laugh", "laughtimer", "left", "ll",
-    "loadtimer", "lv", "magicfactor", "magicfactor2", "magicfactor3", "maxhp", "maximum", "maxnum", "md", "mega",
-    "memorymode", "mnfight", "mode", "moveme", "moving", "msin", "msin2", "msin3", "my_hp", "my_inv", "mycolor",
-    "myfight", "myfont", "myinteract", "myx", "myy", "num", "offs", "offs2", "offv", "offv2", "offx", "offx2",
-    "offy", "offy2", "on", "onoff", "oo", "op", "originalstring", "osflavor", "ourang", "overnoiser", "paused", "pd",
-    "plot", "quit", "radius", "relx", "rely", "right", "rot", "rotbonus", "rotx", "roty", "s", "savetimer", "shake",
-    "shakeboy", "shudder", "siner", "siner2", "sinerfactor", "size", "slower", "snowx", "snowy", "soul_rescue",
-    "spacing", "spec", "spec_rtimer", "ss", "ssx", "ssx2", "ssx3", "ssy", "started", "starx", "stary", "stringpos",
-    "stsp", "t", "text_data_ja", "textspeed", "time", "try_down", "try_left", "try_right", "try_up", "tt",
-    "turntimer", "turnturn", "tvmode", "type", "typer", "up", "vspacing", "vtext", "vtextscale", "w", "width",
-    "word", "writingx", "writingxend", "writingy", "ww", "x1", "x2", "xbonus", "xox", "xr", "xx", "y1", "y2",
-    "ybonus", "yoy", "ysin", "ysin2", "ysin3", "yy",
+    "debug_r", "desperate", "dn", "dodraw", "down", "dr", "drawbinfo", "drawhp", "drawrect", "facechange", "facechoice",
+    "faceemotion", "factor", "finishedreading", "flag", "flash", "fog_alpha", "fog_r", "frozen", "glove", "gloveang",
+    "growth", "growth2", "growth3", "h", "halt", "hh", "hp", "hpwrite", "ht_a", "ht_b", "ht_c", "htextscale", "i",
+    "idealborder", "idle", "idle_time", "inita", "introcon", "ioff", "j", "j_ch", "jt", "l", "language", "lastx",
+    "laugh", "laughtimer", "left", "line", "ll", "loadtimer", "lv", "magicfactor", "magicfactor2", "magicfactor3",
+    "maxhp", "maximum", "maxnum", "md", "mega", "memorymode", "mnfight", "mode", "moveme", "moving", "msin", "msin2",
+    "msin3", "my_hp", "my_inv", "mychar", "mycolor", "mydata", "myfight", "myfont", "myinteract", "myread", "myvapor",
+    "myx", "myy", "num", "offs", "offs2", "offv", "offv2", "offx", "offx2", "offy", "offy2", "on", "onoff", "oo", "op",
+    "originalstring", "osflavor", "ourang", "overnoiser", "paused", "pd", "plot", "quit", "radius", "relx", "rely",
+    "right", "rot", "rotbonus", "rotx", "roty", "s", "savetimer", "shake", "shakeboy", "shudder", "siner", "siner2",
+    "sinerfactor", "size", "slower", "snowx", "snowy", "soul_rescue", "spacing", "spec", "spec_rtimer", "ss", "ssx",
+    "ssx2", "ssx3", "ssy", "started", "starx", "stary", "stringpos", "stsp", "t", "text_data_ja", "textspeed", "time",
+    "try_down", "try_left", "try_right", "try_up", "tt", "turntimer", "turnturn", "tvmode", "type", "typer", "up",
+    "vspacing", "vtext", "vtextscale", "w", "wd", "width", "word", "writingx", "writingxend", "writingy", "ww", "x1",
+    "x2", "xbonus", "xox", "xr", "xx", "y1", "y2", "ybonus", "yoy", "ysin", "ysin2", "ysin3", "yy",
 };
 #define NVNAMES ((int)(sizeof vnames / sizeof vnames[0]))
 static int vslots[NVNAMES][3];
@@ -2806,26 +2807,45 @@ static int native_crybullet2_step(Instance *self) {
 /* ------------------------------------------------------------ spec 075: obj_sinefire_asghelix, Step (Asgore's fire helixes)
  * The collision test as spec 033's: a heart whose box the helix's cannot reach is not found, and with every heart so the
  * builtin's answer is "none"; else the builtin itself with the bbox values as the builtin variables give them. */
-static struct { int init, ok, retry, heart, k_s, k_sv, k_sf; BuiltinFn coll; } sh;
+static struct { int init, ok, retry, heart, k[3], rh_h; double rh; BuiltinFn coll; } sh;
+/* sin(s / sv) * sf by the bits of s, sv and sf (a pure function of them): the helixes of a wave share s, and sv is +-4 -
+ * ~250 helixes a frame ask for ~32 values (each a division, a sine and a product, soft float without a 387) */
+typedef struct { uint32_t k[6]; double t; int ok; } HxMemo;
+static HxMemo hxm[64];
 static int native_asghelix_step(Instance *self) {
     static const double d100 = 100;
-    RValue *sv_s, *sv_sv, *sv_sf;
-    double rh;
+    RValue **v, *sv_s, *sv_sv, *sv_sf;
+    double t;
     int near = 0;
     if (!sh.init || (!sh.ok && sh.retry && --sh.retry == 0)) {
         sh.init = 1;
         sh.heart = find_object("obj_heart");
         sh.coll = builtin_lookup("collision_rectangle");
-        sh.k_s = key_of("s"); sh.k_sv = key_of("sv"); sh.k_sf = key_of("sf");
+        sh.k[0] = key_of("s"); sh.k[1] = key_of("sv"); sh.k[2] = key_of("sf");
         sh.ok = sh.heart >= 0 && sh.coll;
         sh.retry = !sh.ok ? 64 : 0;
+        sh.rh_h = -1;
     }
     if (!sh.ok) return 0;
-    if (!real_var(self, sh.k_s, &sv_s) || !real_var(self, sh.k_sv, &sv_sv) || !real_var(self, sh.k_sf, &sv_sf)) return 0;
+    /* (the three variables' entries kept with the instance while its table stays: gm.h nv_ok) */
+    if (!nv_ok(self, NV_HELIX)) nv_fill(self, NV_HELIX, sh.k, 3);
+    v = self->nv_v;
+    if (!(sv_s = v[0]) || !(sv_sv = v[1]) || !(sv_sf = v[2]) || (sv_s->type | sv_sv->type | sv_sf->type) != VT_REAL) return 0;
     sv_s->r = sv_s->r + 1;
-    self->x = self->x + gm_trig(0, sv_s->r / sv_sv->r) * sv_sf->r;
-    rh = tx_dbl(R.h) + d100;
-    if (num_gt(&self->y, &rh)) inst_destroy(self, 1);                /* (not y <= room_height + 100; the event goes on) */
+    {
+        const uint32_t a0 = DBL_LO(&sv_s->r), a1 = DBL_HI(&sv_s->r), b0 = DBL_LO(&sv_sv->r), b1 = DBL_HI(&sv_sv->r);
+        const uint32_t c0 = DBL_LO(&sv_sf->r), c1 = DBL_HI(&sv_sf->r);
+        unsigned hh = (a0 * 0x9E3779B1u) ^ (a1 * 0x85EBCA77u) ^ (b1 * 0xC2B2AE3Du) ^ b0 ^ (c1 * 0x27D4EB2Fu) ^ c0;
+        HxMemo *e = &hxm[(hh ^ (hh >> 15) ^ (hh >> 23)) & 63];
+        if (e->ok && e->k[0] == a0 && e->k[1] == a1 && e->k[2] == b0 && e->k[3] == b1 && e->k[4] == c0 && e->k[5] == c1) t = e->t;
+        else {
+            t = gm_trig(0, sv_s->r / sv_sv->r) * sv_sf->r;
+            e->k[0] = a0; e->k[1] = a1; e->k[2] = b0; e->k[3] = b1; e->k[4] = c0; e->k[5] = c1; e->t = t; e->ok = 1;
+        }
+    }
+    self->x = self->x + t;
+    if (sh.rh_h != R.h) { sh.rh_h = R.h; sh.rh = tx_dbl(R.h) + d100; }
+    if (num_gt(&self->y, &sh.rh)) inst_destroy(self, 1);            /* (not y <= room_height + 100; the event goes on) */
     {
         Instance *one, **list;
         int n = coll_list(sh.heart, &one, &list), k;
@@ -2858,7 +2878,7 @@ static int native_orangeparticle_step(Instance *self) {
     static const char *const nm[OP_N] = {"goalsize", "size", "siner", "gg", "rr", "vv"};
     static const double d01 = 0.1, d003 = 0.03, d001 = 0.01;
     RValue *v[OP_N];
-    double t, q;
+    double t, q, sn, cs;
     int i;
     if (!opart.init) { opart.init = 1; for (i = 0; i < OP_N; i++) opart.k[i] = key_of(nm[i]); }
     for (i = 0; i < OP_N; i++) if (!real_var(self, opart.k[i], &v[i])) return 0;
@@ -2872,8 +2892,223 @@ static int native_orangeparticle_step(Instance *self) {
     if (num_lt(&self->image_alpha, &d001)) inst_destroy(self, 1);                  /* (the event goes on) */
     v[OP_SINER]->r = v[OP_SINER]->r + 1;
     q = v[OP_SINER]->r / v[OP_GG]->r;
-    self->x = self->x + gm_trig(0, q) * v[OP_RR]->r;
-    self->y = self->y + gm_trig(1, q) * v[OP_VV]->r;
+    /* the builtins' sin and cos of q (the library's, as gm_trig's memo holds them): from one reduction (fdsincos.h), past
+     * the memo - each ember's angle is its own (~90 a frame, none found there; they only pushed the helixes' out) */
+    fd_sincos(q, &sn, &cs);
+    self->x = self->x + sn * v[OP_RR]->r;
+    self->y = self->y + cs * v[OP_VV]->r;
+    return 1;
+}
+
+/* ------------------------------------------------------------ specs 077-079: a monster turning to dust
+ * spec 079: the events whose whole code is action_kill_object() (a dust particle's Outside Room and Animation End, and
+ * 33 more entries with the same bytes, found when they first run: native_first_run) */
+static BuiltinFn kill_bi;
+static int native_kill_object(Instance *self) {
+    RValue ret, arg;
+    (void)self;
+    if (!kill_bi && !(kill_bi = builtin_lookup("action_kill_object"))) return 0;
+    ret = rv_real(0);
+    arg = rv_real(0);
+    kill_bi(&ret, 0, &arg);         /* (the builtin as the VM calls it: g_self destroyed, its Destroy event run) */
+    return 1;
+}
+
+/* spec 077: obj_whtpxlgrav, Create (a dust particle: its fall and its drift) */
+static struct { int init, ok; BuiltinFn grav, hsp; } wpx;
+static int native_whtpxl_create(Instance *self) {
+    static const double d05 = 0.5, d02 = 0.2, d4 = 4, d2 = 2, d90 = 90;
+    RValue a[2], ret;
+    (void)self;
+    if (!wpx.init) {
+        wpx.init = 1;
+        wpx.grav = builtin_lookup("action_set_gravity");
+        wpx.hsp = builtin_lookup("action_set_hspeed");
+        wpx.ok = wpx.grav && wpx.hsp;
+    }
+    if (!wpx.ok) return 0;
+    a[0] = rv_real(d90);
+    a[1] = rv_real(gm_random(d05) + d02);
+    ret = rv_real(0);
+    wpx.grav(&ret, 2, a);
+    a[0] = rv_real(gm_random(d4) - d2);
+    ret = rv_real(0);
+    wpx.hsp(&ret, 1, a);
+    return 1;
+}
+
+/* spec 078: obj_vaporized_new, Draw (a monster turning to dust).  Each frame the part of the sprite not yet turned to
+ * dust is drawn, then four lines of the run-length string mydata are read: a letter from 39 to 82 is a run of ord - 40
+ * particles (obj_whtpxlgrav, 2 pixels apart), one from 84 to 121 a gap of ord - 85 steps, "}" a line's end, "~" the
+ * data's.  The letters are read here from the string's bytes (only a string whose every byte is a character, and only
+ * when the four lines end before the string does: else the VM's); nothing reads the event's variables while it runs
+ * (the particles' Create is spec 077's, they have no user event 0), so they are written once, where the VM leaves them.
+ * Scenery: Reduced (g_lite): the particles of a run that 6.32 left out of the picture (draw.c build_list: an id not a
+ * multiple of 2^g_lite_dust) are not made at all - their ids and their Create's two random draws are used up as if
+ * they were; never while something that asks whether particles exist is there (obj_coverup, obj_blkpxl0tall). */
+GMStr *str_one_char(unsigned c);            /* bi_core.c */
+int str_char_count(const GMStr *s);         /* bi_core.c: string_length's count (its layout remembered) */
+extern int g_lite_dust;                     /* draw.c */
+static int event_code(const char *obj, int slot);
+enum { VP_LINE, VP_WD, VP_SPEC, VP_FIN, VP_MYDATA, VP_MYREAD, VP_MYVAPOR, VP_DN, VP_HTA, VP_HTB, VP_HTC, VP_WW,
+       VP_MYCHAR, VP_I, VP_BLK, VP_N };
+static struct { int init, ok, lite_ok, obj, nblock, k[VP_N]; int *block; BuiltinFn part; } vp;
+static void vaporized_init(void) {
+    static const char *const nm[VP_N] = {"line", "wd", "spec", "finishedreading", "mydata", "myread", "myvapor", "dn",
+                                         "ht_a", "ht_b", "ht_c", "ww", "mychar", "i", "blk"};
+    int i, ci, o, e, okev;
+    vp.init = 1;
+    for (i = 0; i < VP_N; i++) if ((vp.k[i] = key_of(nm[i])) < 0) return;
+    vp.obj = find_object("obj_whtpxlgrav");
+    vp.part = builtin_lookup("draw_sprite_part_ext");
+    ci = event_code("obj_whtpxlgrav", EV_CREATE);
+    if (vp.obj < 0 || !vp.part || ci < 0 || !g_native || g_native[ci] != native_whtpxl_create) return;
+    if (obj_handler(vp.obj, EV_OTHER(OTHER_USER0))) return;
+    vp.ok = 1;
+    /* leaving particles out: a particle's only events are its Create (spec 077) and the two that kill it (spec 079), and
+     * no object has a collision event with it */
+    okev = 1;
+    for (e = 0; e < EV_SLOTS; e++)
+        if (((G.obj[vp.obj].evmask[e >> 5] >> (e & 31)) & 1) && e != EV_CREATE) {
+            int c = (e == EV_OTHER(OTHER_OUTSIDE) || e == EV_OTHER(OTHER_ANIM_END)) ? event_code("obj_whtpxlgrav", e) : -1;
+            if (c < 0 || g_native[c] != native_kill_object) okev = 0;
+        }
+    for (i = 0; i < SUB_KINDS; i++) if (G.obj[vp.obj].nsub[i]) okev = 0;
+    for (o = 0; o < G.nobj && okev; o++)
+        for (i = 0; i < G.obj[o].nsub[SUB_COLLISION]; i++)
+            if (obj_is_a(vp.obj, G.obj[o].sub[SUB_COLLISION][i].sub)) okev = 0;
+    if (!okev) return;
+    {
+        int c1 = find_object("obj_coverup"), c2 = find_object("obj_blkpxl0tall");
+        vp.block = (int *)xmalloc(sizeof(int) * (G.nobj + 1));
+        for (o = 0; o < G.nobj; o++)
+            if ((c1 >= 0 && obj_is_a(o, c1)) || (c2 >= 0 && obj_is_a(o, c2))) vp.block[vp.nblock++] = o;
+    }
+    vp.lite_ok = 1;
+}
+static int native_vaporized_draw(Instance *self) {
+    static const double d120 = 120;
+    RValue *v[VP_N], t, a[12], ret;
+    const unsigned char *data = NULL;
+    double ln, sh, d2line, xw;
+    int i, rd = 0, len = 0, ix = 0, xint = 0, dmask = 0, nlines, iww, ii = 0, iset = 0, blk = 0, bset = 0, last = '0';
+    int fin, exitev = 0, alarm = 0;
+    if (!vp.init) vaporized_init();
+    if (!vp.ok) return 0;
+    for (i = 0; i <= VP_MYVAPOR; i++) {
+        v[i] = ivar(self, vp.k[i]);
+        if (!v[i] || v[i]->type != (i == VP_MYDATA ? VT_STR : VT_REAL)) return 0;
+    }
+    fin = !num_eq(&v[VP_FIN]->r, &d_zero);
+    if (!fin) {
+        /* the string's letters: myread a whole number inside it, every byte a character (string_char_at's count), and
+         * the four lines' ends ("}", or "~" first) before its end; only ASCII on the way */
+        const GMStr *s = v[VP_MYDATA]->s;
+        int q, n = 0;
+        data = (const unsigned char *)s->s;
+        len = s->len;
+        if (!dbl_get_int(&v[VP_MYREAD]->r, &rd) || rd < 0 || rd >= len || str_char_count(s) != len) return 0;
+        for (q = rd; n < 4; q++) {
+            if (q >= len || data[q] >= 128) return 0;
+            if (data[q] == '}') n++;
+            else if (data[q] == '~') break;
+        }
+    }
+    /* 1-3: dn, the three heights, the part of the sprite still whole */
+    var_num(ivar_make(self, vp.k[VP_DN]), 1);
+    t = rv_real(0);
+    bvar_get(self, BV_sprite_height, -1, &t);
+    sh = t.r;
+    ln = ivar(self, vp.k[VP_LINE])->r;
+    d2line = ln * 2;
+    var_num(ivar_make(self, vp.k[VP_HTA]), sh - d2line);
+    var_num(ivar_make(self, vp.k[VP_HTB]), self->y + d2line);
+    var_num(ivar_make(self, vp.k[VP_HTC]), d2line);
+    t = rv_real(0);
+    bvar_get(self, BV_sprite_index, -1, &t);
+    a[0] = t;
+    a[1] = rv_real(self->image_index);
+    a[2] = rv_real(0);
+    a[3] = rv_real(d2line);
+    a[4] = rv_real(ivar(self, vp.k[VP_WD])->r);
+    a[5] = rv_real(sh - d2line);
+    a[6] = rv_real(self->x);
+    a[7] = rv_real(self->y + d2line);
+    a[8] = rv_real(self->image_xscale);
+    a[9] = rv_real(self->image_yscale);
+    a[10] = rv_real(16777215);
+    a[11] = rv_real(1);
+    ret = rv_real(0);
+    vp.part(&ret, 12, a);
+    if (fin) return 1;
+    /* 5: four lines of the data */
+    if (g_lite && g_lite_dust > 0 && vp.lite_ok) {
+        for (i = 0; i < vp.nblock && !G.obj[vp.block[i]].count; i++) ;
+        if (i == vp.nblock) dmask = (1 << g_lite_dust) - 1;
+    }
+    for (nlines = 0; nlines < 4 && !exitev; nlines++) {
+        const double wd = ivar(self, vp.k[VP_WD])->r, spec = ivar(self, vp.k[VP_SPEC])->r;
+        const int wide = num_gt(&wd, &d120) && num_eq(&spec, &d_zero);
+        double py = self->y + ln * 2, py2 = py + 2;
+        int c;
+        xint = UT_FIXED_PATHS && dbl_get_int(&self->x, &ix) && ix > -(1 << 20) && ix < (1 << 20);
+        iww = 0;
+        do {
+            c = last = data[rd++];
+            if (c >= 84 && c <= 121) {                  /* a gap */
+                ii = c - 85 > 0 ? c - 85 : 0;
+                iset = 1;
+                iww += 2 * ii;
+            }
+            if (c >= 39 && c <= 82) {                   /* a run */
+                if (wide) {
+                    Instance *in;
+                    xw = xint ? tx_dbl(ix + iww) : self->x + tx_dbl(iww);
+                    in = inst_create(vp.obj, xw, py, 0, 1, self);
+                    blk = in ? in->id : -4;
+                    bset = 1;
+                    if (in && !in->marked && in->active) in->image_xscale = tx_dbl(c - 40);    /* (blk.image_xscale: inst_by_id's) */
+                    iww += (c - 40) * 2;
+                } else {
+                    int k, n = c - 40;
+                    for (k = 0; k < n; k++, iww += 2) {
+                        if (dmask && ((uint32_t)g_next_inst_id & (uint32_t)dmask)) {
+                            g_next_inst_id++;               /* (left out: its id and its Create's draws used up) */
+                            gm_random_skipn(2);
+                            continue;
+                        }
+                        xw = xint ? tx_dbl(ix + iww) : self->x + tx_dbl(iww);
+                        inst_create(vp.obj, xw, py2, 0, 1, self);
+                    }
+                    ii = n > 0 ? n : 0;
+                    iset = 1;
+                }
+            }
+        } while (c != '}' && c != '~');
+        ln = ln + 1;
+        if (c == '~') exitev = 1;
+        else alarm = 1;
+    }
+    /* the variables as the VM leaves them; then (the data's end) the instance destroyed */
+    g_draw_color = 16777215;
+    var_num(ivar_make(self, vp.k[VP_WW]), 0);
+    {
+        RValue *e = ivar_make(self, vp.k[VP_MYCHAR]), s;
+        s = rv_str(str_one_char((unsigned)last));
+        var_set(e, &s);
+    }
+    if (iset) var_num(ivar_make(self, vp.k[VP_I]), tx_dbl(ii));
+    if (bset) var_num(ivar_make(self, vp.k[VP_BLK]), tx_dbl(blk));
+    var_num(ivar(self, vp.k[VP_MYREAD]), tx_dbl(rd));
+    var_num(ivar(self, vp.k[VP_LINE]), ln);
+    if (alarm) {
+        t = rv_real(1 + ivar(self, vp.k[VP_MYVAPOR])->r);
+        bvar_set(self, BV_alarm, 0, &t);
+    }
+    if (exitev) {
+        var_num(ivar(self, vp.k[VP_FIN]), 1);
+        inst_destroy(self, 1);
+    }
     return 1;
 }
 
@@ -3271,16 +3506,25 @@ int native_probe(Instance *self) { (void)self; return 0; }
 static void code_bounds(int ci, CodePage **pg, uint32_t *start, uint32_t *end);
 /* vm.c: code entry ci runs for the first time.  (Its end without a search: the entries of a page are neighbours in
  * the table, in the order of their places - natives_init has made sure, or this is not asked.) */
+/* spec 079: the bytes of action_kill_object() and the exit, from obj_whtpxlgrav's Outside Room event (its hash checked) */
+static uint8_t kill_bytes[16];
+static uint32_t kill_len;
+static int kill_on;
 NativeFn native_first_run(int ci) {
+    const CodeEnt *ce;
+    CodePage *pg;
+    uint32_t end;
     g_native[ci] = NULL;
-    if (npc_bs_on) {
-        const CodeEnt *ce = &G.code[ci];
-        CodePage *pg = code_page(ce->page);
-        uint32_t end = ci + 1 < G.ncode && G.code[ci + 1].page == ce->page ? G.code[ci + 1].off : ((const uint32_t *)(pg + 1))[0];
-        if (end >= ce->off + sizeof npc_bs_bytes && !memcmp(pg->code + ce->off, npc_bs_bytes, sizeof npc_bs_bytes)) {
-            g_native[ci] = native_npc_beginstep;
-            if (getenv("UT_NATIVE_HASH")) fprintf(stderr, "[native] code %d: the NPCs' Begin Step\n", ci);
-        }
+    if (!npc_bs_on && !kill_on) return NULL;
+    ce = &G.code[ci];
+    pg = code_page(ce->page);
+    end = ci + 1 < G.ncode && G.code[ci + 1].page == ce->page ? G.code[ci + 1].off : ((const uint32_t *)(pg + 1))[0];
+    if (npc_bs_on && end >= ce->off + sizeof npc_bs_bytes && !memcmp(pg->code + ce->off, npc_bs_bytes, sizeof npc_bs_bytes)) {
+        g_native[ci] = native_npc_beginstep;
+        if (getenv("UT_NATIVE_HASH")) fprintf(stderr, "[native] code %d: the NPCs' Begin Step\n", ci);
+    } else if (kill_on && end - ce->off == kill_len && !memcmp(pg->code + ce->off, kill_bytes, kill_len)) {
+        g_native[ci] = native_kill_object;
+        if (getenv("UT_NATIVE_HASH")) fprintf(stderr, "[native] code %d: action_kill_object() alone\n", ci);
     }
     return g_native[ci];
 }
@@ -3399,6 +3643,11 @@ void natives_init(void) {
         {"blt_crybullet2", EV_STEP, 0x4D6192AEu, native_crybullet2_step},
         {"obj_sinefire_asghelix", EV_STEP, 0xB4EF90CEu, native_asghelix_step},
         {"obj_orangeparticle", EV_STEP, 0x32955AB3u, native_orangeparticle_step},
+        {"obj_whtpxlgrav", EV_CREATE, 0x0D4D0117u, native_whtpxl_create},
+        {"obj_whtpxlgrav", EV_OTHER(OTHER_OUTSIDE), 0x3F7CD205u, native_kill_object},
+        {"obj_whtpxlgrav", EV_OTHER(OTHER_ANIM_END), 0x3F7CD205u, native_kill_object},
+        {"obj_coverup", EV_ALARM0 + 1, 0x3F7CD205u, native_kill_object},
+        {"obj_vaporized_new", EV_DRAW, 0xF0552F56u, native_vaporized_draw},
         {NULL, 0, 0, NULL}
     };
     /* scripts: {script, the byte code's hash, handler} */
@@ -3436,23 +3685,32 @@ void natives_init(void) {
          * one the handler was written for (17 bytes ending in the exit, calling the scripts' entries 116 and 111,
          * which have their handlers).  Every other entry is looked at when it first runs (native_first_run). */
         int ci = event_code("obj_townnpc_bunboy", EV_STEP_BEGIN), c1 = script_code("scr_depth"), c2 = script_code("scr_npc_anim");
+        int ck = event_code("obj_whtpxlgrav", EV_OTHER(OTHER_OUTSIDE)), ordered = 1;
         CodePage *pg;
         uint32_t a, b;
+        /* (the other entries only if the table is in order: a page's entries together, by their places) */
+        for (i = 1; i < G.ncode && ordered; i++)
+            if (G.code[i].page == G.code[i - 1].page ? G.code[i].off <= G.code[i - 1].off : G.code[i].page < G.code[i - 1].page)
+                ordered = 0;
         if (ci >= 0 && g_native && g_native[ci] == native_npc_beginstep) {
             code_bounds(ci, &pg, &a, &b);
             if (b - a == sizeof npc_bs_bytes && pg->code[b - 1] == OP_EXIT && c1 == 116 && c2 == 111 &&
                 g_native[c1] == native_scr_depth && g_native[c2] == native_scr_npc_anim) {
-                /* (the other entries only if the table is in order: a page's entries together, by their places) */
-                int ordered = 1;
-                for (i = 1; i < G.ncode && ordered; i++)
-                    if (G.code[i].page == G.code[i - 1].page ? G.code[i].off <= G.code[i - 1].off : G.code[i].page < G.code[i - 1].page)
-                        ordered = 0;
                 memcpy(npc_bs_bytes, pg->code + a, sizeof npc_bs_bytes);
-                if (ordered) {
-                    npc_bs_on = 1;
-                    for (i = 0; i < G.ncode; i++) if (!g_native[i]) g_native[i] = native_probe;
-                }
+                npc_bs_on = ordered;
             } else g_native[ci] = NULL;
         }
+        /* spec 079: every entry with the bytes of obj_whtpxlgrav's Outside Room event (if that is the one the handler was
+         * written for: its hash) */
+        if (ck >= 0 && g_native && g_native[ck] == native_kill_object) {
+            code_bounds(ck, &pg, &a, &b);
+            if (b - a <= sizeof kill_bytes && b > a && pg->code[b - 1] == OP_EXIT) {
+                memcpy(kill_bytes, pg->code + a, b - a);
+                kill_len = b - a;
+                kill_on = ordered;
+            }
+        }
+        if (npc_bs_on || kill_on)
+            for (i = 0; i < G.ncode; i++) if (!g_native[i]) g_native[i] = native_probe;
     }
 }

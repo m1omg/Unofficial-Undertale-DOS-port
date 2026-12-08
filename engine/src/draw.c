@@ -342,12 +342,13 @@ static void build_list(void) {
         static uint64_t *qd;
         static int qn = -1, qcap;
         int same = 1, sdep = 1, i;
-        /* (-lite: the dust's particles left out but one in 2^g_lite_dust - lite_plain_tab's bit 16: no Draw event, so
-         * the game is the same; never sorted nor dispatched) */
+        /* (-lite: the dust's particles left out but one in 2^g_lite_dust, Asgore's embers but one in two - lite_plain_tab's
+         * bits 16 and 32: no Draw event, so the game is the same; never sorted nor dispatched) */
         const uint32_t dmask = g_lite_plain ? (1u << g_lite_dust) - 1 : 0;
         for (in = g_inst_first; in; in = in->next)
             if (!in->marked && in->active && dln < dlcap) {
-                if (dmask && (unsigned)in->obj < (unsigned)G.nobj && (g_lite_plain[in->obj] & 16) && ((uint32_t)in->id & dmask))
+                if (g_lite_plain && (unsigned)in->obj < (unsigned)G.nobj && (g_lite_plain[in->obj] & 48) &&
+                    ((uint32_t)in->id & (g_lite_plain[in->obj] & 16 ? dmask : 1u)))
                     continue;
                 if (same) {
                     if (dln >= qn || ql[dln] != in || qr[dln] != in->serial) same = 0;
@@ -533,13 +534,15 @@ static const struct { const char *name; uint8_t frames, alpha; } lite_hold_tab[]
  *   8 talking face portraits kept on subimage 0 (image_index still animates in state)
  *  16 a monster's dust: one particle in 2^g_lite_dust drawn (6.32: 2, one in four; -litedust N, 0 all), by instance
  *     id - ~960 a frame where a monster turns to dust, each a fill; the others are left out of the draw list
- *     (build_list); the particles move and exist as before */
+ *     (build_list); the particles move and exist as before (natives.c, spec 078: those of a run are not even made)
+ *  32 Asgore's embers: one in two drawn, by instance id, the others left out of the draw list (as 16; ~90 a frame of
+ *     scaled translucent sparks, ~260 us each on a 386 with a 387, ~600 without) */
 static const struct { const char *name; uint8_t bits; } lite_plain_tab[] = {
     {"obj_bouncersteam", 1}, {"obj_steamplume2", 1}, {"obj_normalplink", 2}, {"obj_normaldrop", 4},
     {"obj_face_torieltalk", 8}, {"obj_face_floweytalk", 8}, {"obj_face_sans", 8}, {"obj_face_papyrus", 8},
     {"obj_face_undyne", 8}, {"obj_face_alphys", 8}, {"obj_face_asgore", 8}, {"obj_face_mettaton", 8},
     {"obj_face_asriel", 8}, {"obj_face_torglasses", 8}, {"obj_face_torielblink", 8},
-    {"obj_torface", 8}, {"obj_floface", 8}, {"obj_whtpxlgrav", 16},
+    {"obj_torface", 8}, {"obj_floface", 8}, {"obj_whtpxlgrav", 16}, {"obj_orangeparticle", 32},
 };
 #define HOLD_N 128
 static struct HoldEnt { Instance *in; int32_t id; uint32_t gen, epoch, frame0; int16_t op0, nops; } ho[HOLD_N];
@@ -660,6 +663,33 @@ static void draw_instance(Instance *in) {
     else draw_instance_body(in);
     g_draw_inst = NULL;
     PROF_POP();
+}
+/* an instance without a Draw event whose sprite gfx.c draws at once (gfx_quick_inst: a battle's moving sprites at scale
+ * 1, the dust) - what draw_instance does for it, in its order: the sound card fed, the instance marked as the one drawn */
+int gfx_quick_inst(const Instance *in);
+static inline int quick_inst(Instance *in) {
+    extern int g_pump_countdown;
+    extern void audio_pump_mid(void);
+    extern int dr_rec;
+    /* (the frame drawn at once, scale exactly 1, unturned, alpha 1 first: most instances that are not drawn so - turned or
+     * scaled bullets, or any in a frame dr.c records - stop there) */
+    if (dr_rec || DBL_HI(&in->image_xscale) != 0x3FF00000u || DBL_LO(&in->image_xscale) ||
+        DBL_HI(&in->image_yscale) != 0x3FF00000u || DBL_LO(&in->image_yscale) ||
+        ((DBL_HI(&in->image_angle) << 1) | DBL_LO(&in->image_angle)) || DBL_HI(&in->image_alpha) != 0x3FF00000u ||
+        DBL_LO(&in->image_alpha) || (unsigned)in->obj >= (unsigned)G.nobj || ((G.obj[in->obj].evmask[0] >> EV_DRAW) & 1) ||
+        (g_lite_hold && g_lite_hold[in->obj]) || (g_lite_plain && (g_lite_plain[in->obj] & 15)))
+        return 0;
+    PROF_PUSH(P_INST);
+    g_draw_inst = in;
+    if (!gfx_quick_inst(in)) {
+        g_draw_inst = NULL;
+        PROF_POP();
+        return 0;
+    }
+    g_draw_inst = NULL;
+    PROF_POP();
+    if (--g_pump_countdown < 0) audio_pump_mid();     /* (the sound card's feed: no picture, no game state) */
+    return 1;
 }
 static void draw_instance_body(Instance *in) {
     Handler *h = obj_handler(in->obj, EV_DRAW);
@@ -2252,7 +2282,7 @@ static void draw_layers(void) {
                     g_ffast_capture = 1;                              /* a vine's warning: its lines after the body */
                     draw_instance(in);
                     g_ffast_capture = 0;
-                } else draw_instance(in);
+                } else if (!quick_inst(in)) draw_instance(in);
             } else if (j < R.ntiles) i = skip_hidden(i, j);
         }
     }
