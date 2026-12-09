@@ -6197,6 +6197,90 @@ static uint32_t code_hash(int ci) {
     for (k = a; k < end; k++) h = (h ^ pg->code[k]) * 16777619u;
     return h;
 }
+/* ------------------------------------------------------------ spec 103: obj_glydeshot, Draw (Glyde's small shots)
+ * The two turned see-through blits of sprite 259, the growth and the end, as the VM does them: the same doubles, the same
+ * builtins in the same order.  A bullet: nothing left out in any mode.  What every shot of one age shares is made once,
+ * each value by the VM's own operation the first time its operands come (so the same doubles): the two alphas of a whole
+ * siner, 0.7 + sin(siner / 3) and (-sin(siner / 3)) + 0.7 (sin from gm_trig, as the builtin; ~45 shots a frame share a
+ * dozen ages), and without a 387 the scale's next value (x + 0.05: the same 21 doubles for every shot).  Whole numbers
+ * (siner, the angle) add from their bits where the no-FPU program would call the library. */
+#define GS_N 256
+static struct { int init, ok, retry, siner, aa, turntimer; } gs;
+static double gs_al[GS_N][2];
+static uint8_t gs_have[GS_N];
+/* x + k, k a small whole number, as the VM's double add gives it */
+INL double gs_addk(double x, int k) {
+#if UT_FIXED_PATHS
+    int n;
+    if (dbl_get_int(&x, &n)) return tx_dbl(n + k);
+    if (dbl_add_int(&x, k)) return x;
+#endif
+    return x + tx_dbl(k);
+}
+#if UT_FIXED_PATHS
+static struct { uint32_t lo, hi, ok; double r; } gs_inc[32];
+#endif
+/* x + 0.05 (0.050000000000000003), as the VM adds it */
+INL double gs_add005(double x) {
+#if UT_FIXED_PATHS
+    const uint32_t lo = DBL_LO(&x), hi = DBL_HI(&x), h = ((lo ^ hi) * 0x9E3779B1u) >> 27;
+    if (gs_inc[h].ok && gs_inc[h].lo == lo && gs_inc[h].hi == hi) return gs_inc[h].r;
+    gs_inc[h].lo = lo; gs_inc[h].hi = hi; gs_inc[h].ok = 1;
+    return gs_inc[h].r = x + 0.05;
+#else
+    return x + 0.05;
+#endif
+}
+static int native_glydeshot_draw(Instance *self) {
+    static const double d2 = 2, d3 = 3, d500 = 500;
+    RValue *sn, *aa, *tt;
+    int k;
+    if (!gs.init || (!gs.ok && gs.retry && --gs.retry == 0)) {
+        gs.init = 1;
+        gs.siner = key_of("siner"); gs.aa = key_of("aa"); gs.turntimer = global_slot("turntimer");
+        gs.ok = gs.siner >= 0 && gs.aa >= 0 && gs.turntimer >= 0;
+        gs.retry = !gs.ok && gs.siner >= 0 && gs.aa >= 0 ? 64 : 0;      /* (the global not set yet: asked again later) */
+    }
+    if (!gs.ok || !real_var(self, gs.siner, &sn) || !real_var(self, gs.aa, &aa) || g_globals[gs.turntimer].type != VT_REAL)
+        return 0;
+    /* 1, 2: siner += 1; image_angle += aa */
+    sn->r = gs_addk(sn->r, 1);
+    if (dbl_get_int(&aa->r, &k)) self->image_angle = gs_addk(self->image_angle, k);
+    else self->image_angle = self->image_angle + aa->r;
+    /* 3, 4: the two blits (their arguments have no other effect: not made when nothing is drawn) */
+    if (!g_null_render) {
+        const uint32_t col = (uint32_t)self->image_blend & 0xFFFFFF;
+        double a0, a1;
+        if (dbl_get_int(&sn->r, &k) && (unsigned)k < GS_N) {
+            if (!gs_have[k]) {
+                const double s = gm_trig(0, sn->r / 3);
+                gs_al[k][0] = 0.7 + s;
+                gs_al[k][1] = -s + 0.7;
+                gs_have[k] = 1;
+            }
+            a0 = gs_al[k][0]; a1 = gs_al[k][1];
+        } else {
+            const double s = gm_trig(0, sn->r / 3);
+            a0 = 0.7 + s; a1 = -s + 0.7;
+        }
+        draw_sprite_ext(259, 0, self->x, self->y, self->image_xscale, self->image_yscale, self->image_angle, col, a0);
+        draw_sprite_ext(259, 1, self->x, self->y, self->image_xscale, self->image_yscale, gs_addk(self->image_angle, 45), col,
+                        a1);
+    }
+    /* 5: the growth, while image_xscale < 3 */
+    if (cmp3_d(&self->image_xscale, &d3) < 0) {
+        self->image_xscale = gs_add005(self->image_xscale);
+        self->image_yscale = gs_add005(self->image_yscale);
+    }
+    /* 6, 7: the end (a second instance_destroy does nothing: the instance is marked by the first) */
+    if (cmp3_d(&self->y, &d500) > 0) inst_destroy(self, 1);
+    if (!self->marked) {
+        tt = &g_globals[gs.turntimer];                    /* (a real: nothing has run since it was looked at) */
+        if (cmp3_d(&tt->r, &d2) < 0) inst_destroy(self, 1);
+    }
+    return 1;
+}
+
 /* the code entry of object obj's own event in slot (not one it inherits), -1 if none */
 static int event_code(const char *obj, int slot) {
     int o = find_object(obj);
@@ -6303,6 +6387,7 @@ void natives_init(void) {
         {"obj_ultimabullet", EV_STEP, 0x4E59A8C1u, native_ultimabullet_step},
         {"obj_ultimabullet", EV_STEP_END, 0xDD10BB22u, native_ultimabullet_endstep},
         {"obj_ultimabullet", EV_DRAW, 0x908540E7u, native_ultimabullet_draw},
+        {"obj_glydeshot", EV_DRAW, 0xC51C51D6u, native_glydeshot_draw},
         {NULL, 0, 0, NULL}
     };
     /* scripts: {script, the byte code's hash, handler} */

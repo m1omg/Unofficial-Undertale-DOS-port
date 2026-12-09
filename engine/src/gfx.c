@@ -1869,31 +1869,59 @@ static void rot_xf_need_dbl(RotXf *e) {
     memcpy(&gx, &e->k[3], 8); memcpy(&gy, &e->k[4], 8);
     rot_xf_dbl(e, r, xs, ys, gx, gy);
 }
+/* (round 13) The transforms by their numbers too: a second table of NROTXF2 entries (2 ways a set, by the five values'
+ * bits; made at the first use), looked at where the instance's set misses, its entry copied whole into the instance's
+ * way.  An entry is a function of the five values alone (rot_xf_int and rot_xf_dbl compute from them; the box's
+ * corner offsets carry their own key), so the copy is the entry the instance would make.  Glyde's shots: ~60 turned
+ * blits a frame by ~10 numbers - a group made on one frame shares the angles, scales and alphas of its age. */
+#define NROTXF2 64
+static RotXf *rotxf2;
+static uint8_t rotxf2_lru[NROTXF2 / 2];
+static void rot_xf_make(RotXf *e, double rot, double xs, double ys);
 static RotXf *rot_xf(double rot, double xs, double ys) {
     uint64_t k0 = dbits(rot), k1 = dbits(xs), k2 = dbits(ys), k3 = dbits(g_xs), k4 = dbits(g_ys);
     uint32_t hh = ((uint32_t)k0 ^ (uint32_t)(k0 >> 32)) * 0x9E3779B1u ^ ((uint32_t)(k1 >> 32) ^ (uint32_t)(k2 >> 20)) * 0x85EBCA77u;
     static uint8_t lru[NROTXF / 2];          /* per set: the way used last */
     /* the set by the instance being drawn (a swarm's members are consecutive instances: no collisions),
      * else by the transform's bits */
-    unsigned set = (g_draw_inst ? (unsigned)g_draw_inst->id : hh >> 20) & (NROTXF / 2 - 1);
-    RotXf *e = &rotxf[2 * set];
+    unsigned set = (g_draw_inst ? (unsigned)g_draw_inst->id : hh >> 20) & (NROTXF / 2 - 1), s2 = (hh >> 24) & (NROTXF2 / 2 - 1);
+    RotXf *e = &rotxf[2 * set], *f;
     if (e->used && e->k[0] == k0 && e->k[1] == k1 && e->k[2] == k2 && e->k[3] == k3 && e->k[4] == k4) { lru[set] = 0; return e; }
     e++;
     if (e->used && e->k[0] == k0 && e->k[1] == k1 && e->k[2] == k2 && e->k[3] == k3 && e->k[4] == k4) { lru[set] = 1; return e; }
     lru[set] ^= 1;                           /* the other way is replaced */
     e = &rotxf[2 * set + lru[set]];
+    if (!rotxf2) rotxf2 = (RotXf *)calloc(NROTXF2, sizeof *rotxf2);
+    if (rotxf2) {
+        f = &rotxf2[2 * s2];
+        if (!(f->used && f->k[0] == k0 && f->k[1] == k1 && f->k[2] == k2 && f->k[3] == k3 && f->k[4] == k4)) f++;
+        if (f->used && f->k[0] == k0 && f->k[1] == k1 && f->k[2] == k2 && f->k[3] == k3 && f->k[4] == k4) {
+            rotxf2_lru[s2] = (uint8_t)(f - &rotxf2[2 * s2]);
+            *e = *f;
+            return e;
+        }
+    }
     g_st_rotxf_miss++;
     e->used = 1;
     e->k[0] = k0; e->k[1] = k1; e->k[2] = k2; e->k[3] = k3; e->k[4] = k4;
+    rot_xf_make(e, rot, xs, ys);
+    if (rotxf2) {
+        rotxf2_lru[s2] ^= 1;
+        rotxf2[2 * s2 + rotxf2_lru[s2]] = *e;
+    }
+    return e;
+}
+/* a transform's entries (its key set) */
+static void rot_xf_make(RotXf *e, double rot, double xs, double ys) {
 #if UT_FIXED_PATHS
-    if (rot_xf_int(e, rot, xs, ys)) return e;
+    if (rot_xf_int(e, rot, xs, ys)) return;
 #endif
     {
         /* (a turned and scaled tear makes its transform anew every frame, and without a 387 each of the sine and cosine
          * was ~500 instructions of soft float: rot_xf_int above) */
         rot_xf_dbl(e, rot, xs, ys, g_xs, g_ys);
         e->fx = 0;
-        if (!e->ok) return e;
+        if (!e->ok) return;
         /* |entries| < 2^6 (scales down to about 1/64) */
         e->fx = dfixn(e->i00, 32, &e->d00) && dfixn(e->i01, 32, &e->d01) && dfixn(e->i10, 32, &e->d10) &&
                 dfixn(e->i11, 32, &e->d11)
@@ -1914,7 +1942,6 @@ static RotXf *rot_xf(double rot, double xs, double ys) {
         e->bk_ok = 0;
 #endif
     }
-    return e;
 }
 /* one pixel by blit_image_q's double code: 1 and the source pixel if it is inside */
 static int rot_px(RotXf *q, double cxo, double cyo, double ox, double oy, double u0, double v0, double u1,
@@ -2145,6 +2172,55 @@ static inline void ax_set(int k, int cf, int byu, const uint8_t *src, unsigned n
     else axi[k] = (unsigned)cf < nu ? cf : -1;
 }
 #define RMRG (1u << 14)
+/* (round 13) A row's columns by arithmetic.  For one coordinate - a + c s at column c (a the row's value at column 0
+ * and s the step, both below 2^31 in size for every row of the box) - the columns where 0 <= a + c s < lim are, for
+ * s > 0, ceil(-a / s) to floor((lim - 1 - a) / s), and for s < 0, ceil((a - lim + 1) / -s) to floor(a / -s); for s 0
+ * all or none.  With q, r the floor quotient and remainder of N = -a (s > 0) or N = a (s < 0) by d = |s| and lim - 1
+ * = k d + kr: s > 0 lo = q + (r > 0), hi = q + k + (r + kr >= d); s < 0 hi = q, lo = q - k + (r > kr).  N grows by
+ * dn = -sa or sa a row (a grows by sa): q and r carried with dn's quotient and remainder, every value in 32 bits (q
+ * is below 2^31 in size; hi and lo are formed only where they cannot overflow: q < n, q >= 0).  The same columns as
+ * the search it replaces, which stepped each row's two ends column by column from the row before's, in a few
+ * instructions a row and coordinate (Glyde's shots: ~1600 rows a frame in ~70 small turned blits). */
+typedef struct { int32_t q, dq, k, a, sa, lim; uint32_t r, dr, d, kr; int pos, zero; } RowCols;
+static void rcols_init(RowCols *b, int32_t a, int32_t s, int32_t sa, int32_t lim) {
+    int32_t n_, dn, q, dq;
+    uint32_t d;
+    b->zero = s == 0; b->a = a; b->sa = sa; b->lim = lim;
+    if (b->zero) return;
+    b->pos = s > 0;
+    d = b->pos ? (uint32_t)s : (uint32_t)-(int64_t)s;
+    n_ = b->pos ? -a : a;
+    dn = b->pos ? -sa : sa;
+    q = n_ / (int32_t)d;                                 /* (C's quotient toward zero, made the floor's) */
+    if (q * (int32_t)d > n_) q--;
+    dq = dn / (int32_t)d;
+    if (dq * (int32_t)d > dn) dq--;
+    b->d = d; b->q = q; b->r = (uint32_t)(n_ - q * (int32_t)d); b->dq = dq; b->dr = (uint32_t)(dn - dq * (int32_t)d);
+    b->k = (lim - 1) / (int32_t)d; b->kr = (uint32_t)(lim - 1 - b->k * (int32_t)d);
+}
+static inline __attribute__((always_inline)) void rcols_next(RowCols *b) {
+    if (b->zero) { b->a += b->sa; return; }
+    b->q += b->dq;
+    b->r += b->dr;
+    if (b->r >= b->d) { b->r -= b->d; b->q++; }
+}
+/* this row's columns for the coordinate, narrowed into [*lo, *hi]; 0: none */
+static inline __attribute__((always_inline)) int rcols_get(const RowCols *b, int n, int *lo, int *hi) {
+    int l, h;
+    if (b->zero) return (uint32_t)b->a < (uint32_t)b->lim;
+    if (b->pos) {
+        if (b->q >= n) return 0;
+        l = b->q + (b->r != 0);
+        h = b->q + b->k + (b->r + b->kr >= b->d);
+    } else {
+        if (b->q < 0) return 0;
+        h = b->q;
+        l = b->q - b->k + (b->r > b->kr);
+    }
+    if (l > *lo) *lo = l;
+    if (h < *hi) *hi = h;
+    return 1;
+}
 #ifdef ROT_CHECK
 /* test build: the walk's decision for a pixel (in: inside the source rectangle, iu/iv relative to u0/v0)
  * against the double code's */
@@ -2174,25 +2250,24 @@ static void __attribute__((destructor)) rot_check_report(void) {
  * ~11000 pixels a frame) */
 typedef struct { int32_t su, sv; uint32_t mask; unsigned F; const uint8_t *map; const uint8_t *jt; } RotWalk;
 static const uint8_t *rw_rowp[2048];          /* src + iv * w for the rows the walk can reach (a fixed address: no register) */
+/* (round 13: the loops twice, for F 24 - nearly every blit - with the shifts' count a constant: a register more for the
+ * 386, ~2 instructions a pixel; the same pixels) */
+#define RW24_LOOP(FF, STORE)                                                                                \
+    for (; dp < de; dp++, uu += (uint32_t)k->su, vv += (uint32_t)k->sv) {                                   \
+        uint8_t p;                                                                                          \
+        if (!(uu & mask) || !(vv & mask)) break;                                                            \
+        p = rw_rowp[vv >> (FF)][uu >> (FF)];                                                                \
+        if (p) STORE;                                                                                       \
+    }
 static __attribute__((noinline)) uint8_t *rot_walk24(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalk *k) {
     uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv;
     const uint32_t mask = k->mask;
     const unsigned F = k->F;
-    if (!k->map) {
-        /* (round 12: the identity - an unblended blit in its own colours - without the map's two reads a pixel) */
-        for (; dp < de; dp++, uu += (uint32_t)k->su, vv += (uint32_t)k->sv) {
-            uint8_t p;
-            if (!(uu & mask) || !(vv & mask)) break;
-            p = rw_rowp[vv >> F][uu >> F];
-            if (p) *dp = p;
-        }
-    } else
-        for (; dp < de; dp++, uu += (uint32_t)k->su, vv += (uint32_t)k->sv) {
-            uint8_t p;
-            if (!(uu & mask) || !(vv & mask)) break;
-            p = rw_rowp[vv >> F][uu >> F];
-            if (p) *dp = k->map[p];
-        }
+    const uint8_t *const map = k->map;
+    /* (round 12: the identity - an unblended blit in its own colours - without the map's two reads a pixel) */
+    if (!map) { if (F == 24) RW24_LOOP(24, *dp = p) else RW24_LOOP(F, *dp = p) }
+    else if (F == 24) RW24_LOOP(24, *dp = map[p])
+    else RW24_LOOP(F, *dp = map[p])
     *pu = (int32_t)uu;
     *pv = (int32_t)vv;
     return dp;
@@ -2216,15 +2291,13 @@ static __attribute__((noinline)) uint8_t *rot_walk24a(uint8_t *dp, uint8_t *de, 
     const unsigned F = k->F;
     const uint8_t *const lt = k->lt, *const inv = G.inv565;
     const uint32_t *const bs = k->bs, *const bd = k->bd;
-    for (; dp < de; dp++, uu += (uint32_t)k->su, vv += (uint32_t)k->sv) {
-        uint8_t p;
-        if (!(uu & mask) || !(vv & mask)) break;
-        p = rw_rowp[vv >> F][uu >> F];
-        if (p) {
-            const uint32_t v_ = bs[lt[p]] + bd[*dp];
-            *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
-        }
+#define RW24A_STORE {                                                                                       \
+        const uint32_t v_ = bs[lt[p]] + bd[*dp];                                                            \
+        *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];                        \
     }
+    if (F == 24) RW24_LOOP(24, RW24A_STORE)
+    else RW24_LOOP(F, RW24A_STORE)
+#undef RW24A_STORE
     *pu = (int32_t)uu;
     *pv = (int32_t)vv;
     return dp;
@@ -2238,24 +2311,105 @@ static __attribute__((noinline)) uint8_t *rot_walk24am(uint8_t *dp, uint8_t *de,
     const uint8_t *const lt = k->lt, *const inv = G.inv565, *const m = k->am->m;
     const uint32_t *const bs = k->bs, *const bd = k->bd;
     AMap *const am = k->am;
-    for (; dp < de; dp++, uu += (uint32_t)k->su, vv += (uint32_t)k->sv) {
+#define RW24AM_STORE {                                                                                      \
+        const unsigned s2 = lt[p];                                                                          \
+        if (am->ok[s2]) *dp = m[(s2 << 8) | *dp];                                                           \
+        else {                                                                                              \
+            const uint32_t v_ = bs[s2] + bd[*dp];                                                           \
+            *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];                    \
+            if (++am->miss[s2] >= 64) am_row(am, (int)s2);                                                  \
+        }                                                                                                   \
+    }
+    if (F == 24) RW24_LOOP(24, RW24AM_STORE)
+    else RW24_LOOP(F, RW24AM_STORE)
+#undef RW24AM_STORE
+    *pu = (int32_t)uu;
+    *pv = (int32_t)vv;
+    return dp;
+}
+/* (round 13) A magnified turned blit - three target pixels or more a source pixel along its rows (Glyde's big shot: a 12 x
+ * 12 image at 10 and 13.5 times its size, ~10000 pixels a frame) - walked by spans.  From a pixel whose values are not
+ * near a whole number, the next pixels keep both integer parts and stay out of that band while each fraction, moved by
+ * its step, neither passes the next whole number (a positive step) nor reaches the band from above (a negative one):
+ * floor((2^F - 1 - f) / s) more pixels, or floor((f - band) / -s).  They read the same source pixel, so the span is
+ * drawn (or passed, a pixel 0) at once.  The same pixels with the same values as rot_walk24 (rot_walk24a, rot_walk24am,
+ * the counts of the alpha map's misses with them); it stops where they stop, at a pixel near a whole number or at de. */
+#define RW_SPAN() do {                                                                                         \
+        n = (uint32_t)(de - dp) - 1;                                                                            \
+        if (su > 0) { t = (fm - (uu & fm)) / (uint32_t)su; if (t < n) n = t; }                                 \
+        else if (su < 0) { t = ((uu & fm) - band) / (0u - (uint32_t)su); if (t < n) n = t; }                   \
+        if (sv > 0) { t = (fm - (vv & fm)) / (uint32_t)sv; if (t < n) n = t; }                                 \
+        else if (sv < 0) { t = ((vv & fm) - band) / (0u - (uint32_t)sv); if (t < n) n = t; }                   \
+        n++;                                                                                                    \
+    } while (0)
+static __attribute__((noinline)) uint8_t *rot_walk24s(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalk *k) {
+    uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv, n, t;
+    const uint32_t mask = k->mask, fm = (1u << k->F) - 1, band = mask & (0u - mask);
+    const unsigned F = k->F;
+    const int32_t su = k->su, sv = k->sv;
+    const uint8_t *const map = k->map;
+    while (dp < de) {
         uint8_t p;
         if (!(uu & mask) || !(vv & mask)) break;
+        RW_SPAN();
         p = rw_rowp[vv >> F][uu >> F];
         if (p) {
-            const unsigned s2 = lt[p];
-            if (am->ok[s2]) *dp = m[(s2 << 8) | *dp];
-            else {
-                const uint32_t v_ = bs[s2] + bd[*dp];
-                *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
-                if (++am->miss[s2] >= 64) am_row(am, (int)s2);
-            }
+            const uint8_t c = map ? map[p] : p;
+            uint8_t *q = dp, *const qe = dp + n;
+            do *q++ = c; while (q < qe);
         }
+        dp += n;
+        uu += n * (uint32_t)su;
+        vv += n * (uint32_t)sv;
     }
     *pu = (int32_t)uu;
     *pv = (int32_t)vv;
     return dp;
 }
+static __attribute__((noinline)) uint8_t *rot_walk24as(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalkA *k) {
+    uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv, n, t;
+    const uint32_t mask = k->mask, fm = (1u << k->F) - 1, band = mask & (0u - mask);
+    const unsigned F = k->F;
+    const int32_t su = k->su, sv = k->sv;
+    const uint8_t *const lt = k->lt, *const inv = G.inv565;
+    const uint32_t *const bs = k->bs, *const bd = k->bd;
+    AMap *const am = k->am;
+    while (dp < de) {
+        uint8_t p;
+        if (!(uu & mask) || !(vv & mask)) break;
+        RW_SPAN();
+        p = rw_rowp[vv >> F][uu >> F];
+        if (p) {
+            const unsigned s2 = lt[p];
+            const uint32_t b2 = bs[s2];
+            uint8_t *q = dp, *const qe = dp + n;
+            if (am) {
+                /* (as rot_walk24am: the long way, counted, until the colour's row is made) */
+                for (; q < qe && !am->ok[s2]; q++) {
+                    const uint32_t v_ = b2 + bd[*q];
+                    *q = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+                    if (++am->miss[s2] >= 64) am_row(am, (int)s2);
+                }
+                if (q < qe) {
+                    const uint8_t *const mr = am->m + (s2 << 8);
+                    do { *q = mr[*q]; q++; } while (q < qe);
+                }
+            } else
+                for (; q < qe; q++) {
+                    const uint32_t v_ = b2 + bd[*q];
+                    *q = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+                }
+        }
+        dp += n;
+        uu += n * (uint32_t)su;
+        vv += n * (uint32_t)sv;
+    }
+    *pu = (int32_t)uu;
+    *pv = (int32_t)vv;
+    return dp;
+}
+#undef RW_SPAN
+int g_no_rotspan;                             /* test switch -norotspan: magnified turned blits pixel by pixel */
 static const uint16_t *rw_crow[2048];         /* the rows of the image's pixels with their distances (rot_walk24j) */
 static uint8_t rj_jt[64], rj_map[256];        /* this blit's jumps by distance, its colour map (fixed addresses) */
 static uint32_t rj_tsu[RJ_MAX + 1], rj_tsv[RJ_MAX + 1];     /* j steps; [1]: one */
@@ -2605,7 +2759,8 @@ static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, in
              * a margin m24 >= rows + columns + 12 keeps a factor of 1.99 or more.  The walk is kept m24 above
              * the value: then floor is its integer part, and "within m24 of a whole number" is (uu & mask24) == 0. */
             uint32_t m24 = 64, mask24;
-            int32_t ur, vr, U1, V1, ua, va, ue, ve;
+            int32_t ur, vr, U1, V1, ua, va;
+            RowCols rcu, rcv;
             /* (the steps rounded to 2^-F from the 32.32 ones: for F = 24 the e.. of the memo, the same numbers) */
             const int32_t su = F == 24 ? q->e00 : (int32_t)((q->d00 + ((int64_t)1 << (31 - F))) >> (32 - F));
             const int32_t sv = F == 24 ? q->e10 : (int32_t)((q->d10 + ((int64_t)1 << (31 - F))) >> (32 - F));
@@ -2620,7 +2775,7 @@ static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, in
              * near a whole number has 0 <= uu >> 24 < nu (above nu << 24 it would be in the band), so no bounds
              * test is needed.  The values are linear in the column (the walk adds exactly su), so the set is
              * one interval, found from the last row's ends; the same pixels with the same values as before. */
-            int ca = 0, ce = 0, k;
+            int ca = 0, ce = 0, k, span = 0;
             const uint8_t *lt = lut ? lut : idmap;
             const uint32_t *bs = bl_s, *bd = bl_d;
             const uint8_t *inv = G.inv565;
@@ -2663,7 +2818,14 @@ static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, in
             WA.jt = 0;
             if (!opq && mode != MODE_ALPHA) { memset(maskmap, fixed, sizeof maskmap); WA.lt = maskmap; }
 #ifndef ROT_CHECK
-            if (g_blit_gid >= 0 && g_blit_gid < gfx_static && n * nrow >= 4096 && !g_no_rotjump) {
+            {
+                /* (round 13: three target pixels or more a source pixel along the rows - a magnified blit - by spans) */
+                const uint32_t au_ = su < 0 ? 0u - (uint32_t)su : (uint32_t)su, av_ = sv < 0 ? 0u - (uint32_t)sv : (uint32_t)sv;
+                span = !g_no_rotspan && (uint64_t)3 * (au_ > av_ ? au_ : av_) <= ((uint64_t)1 << F);
+            }
+#endif
+#ifndef ROT_CHECK
+            if (g_blit_gid >= 0 && g_blit_gid < gfx_static && n * nrow >= 4096 && !g_no_rotjump && !span) {
                 /* (rot_walk24j: the image's distance field, the jumps' table for these steps) */
                 const uint16_t *df = rot_dist_field(g_blit_gid, pix, w, h);
                 if (df) {
@@ -2690,8 +2852,8 @@ static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, in
 #endif
             ur = (int32_t)(ru >> (32 - F)) + (int32_t)m24;
             vr = (int32_t)(rv >> (32 - F)) + (int32_t)m24;
-            ua = ue = ur;
-            va = ve = vr;
+            rcols_init(&rcu, ur, su, sur, U1);
+            rcols_init(&rcv, vr, sv, svr, V1);
 #ifndef ROT_CHECK
             /* (a quarter or half turn: lines; ax 1: u by row, v by column; 2: v by row, u by column) */
             ax = 0;
@@ -2732,47 +2894,31 @@ static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, in
             }
 #endif
 #define RIN(a, b) ((uint32_t)(a) < (uint32_t)U1 && (uint32_t)(b) < (uint32_t)V1)
-            /* (ua, va): the walk's values at column ca of this row, (ue, ve) at column ce; both columns stay in
-             * [0, n) (every value there is in range) */
-            for (r = r0; r < r1; r++, ur += sur, vr += svr, ua += sur, va += svr, ue += sur, ve += svr) {
-                uint8_t *dst = rk_canvas ? rk_canvas + (r - r0) * rk_cw : T.pix + r * T.w + c0, *dp, *de;
+            /* (ua, va): the walk's values at column ca of this row, (ue, ve) at column ce; the columns [ca, ce] where
+             * both lie in [0, U1) x [0, V1) (rcols_get: the values are linear in the column, so the set is one interval) */
+            uint8_t *dstr = rk_canvas ? rk_canvas : T.pix + r0 * T.w + c0;
+            const int dsts = rk_canvas ? rk_cw : T.w;
+            for (r = r0; r < r1; r++, ur += sur, vr += svr, dstr += dsts, rcols_next(&rcu), rcols_next(&rcv)) {
+                uint8_t *const dst = dstr, *dp, *de;
                 int32_t uu, vv;
-                int found = 0, dir = 0;
 #ifndef ROT_CHECK
                 if (ax) for (k = ax_head[r - r0]; k >= 0; k = ax_next[k]) ax_set(k, axc[k].vb, ax == 1, src, nu, nv);
 #endif
-                /* ca: a column inside, by the side each value is out on (both monotonic in the column): from an
-                 * outside column the interval lies on the side the first violated bound points to, and a bound
-                 * pointing back later means there is none */
-                for (;;) {
-                    int du = 0, dv = 0, d;
-                    if (ua < 0) du = su > 0 ? 1 : su < 0 ? -1 : 2;
-                    else if (ua >= U1) du = su > 0 ? -1 : su < 0 ? 1 : 2;
-                    if (va < 0) dv = sv > 0 ? 1 : sv < 0 ? -1 : 2;
-                    else if (va >= V1) dv = sv > 0 ? -1 : sv < 0 ? 1 : 2;
-                    if (!du && !dv) { found = 1; break; }
-                    if (du == 2 || dv == 2 || (du && dv && du != dv)) break;
-                    d = du ? du : dv;
-                    if (dir && d != dir) break;
-                    dir = d;
-                    if (d > 0) { if (ca + 1 >= n) break; ca++; ua += su; va += sv; }
-                    else { if (ca == 0) break; ca--; ua -= su; va -= sv; }
-                }
-                if (!found) {                                  /* nothing of this row inside */
+                ca = 0; ce = n - 1;
+                if (!rcols_get(&rcu, n, &ca, &ce) || !rcols_get(&rcv, n, &ca, &ce) || ca > ce) {
 #ifdef ROT_CHECK
-                    for (c = 0; c < n; c++) ROTCHK(c0 + c, r, 0, 0, 0);
+                    for (c = 0; c < n; c++) ROTCHK(c0 + c, r, 0, 0, 0);   /* nothing of this row inside */
 #endif
                     continue;
                 }
-                while (ca > 0 && RIN(ua - su, va - sv)) { ca--; ua -= su; va -= sv; }
-                /* ce: the last column inside */
-                if (ce < ca) { ce = ca; ue = ua; ve = va; }
-                if (RIN(ue, ve)) { while (ce + 1 < n && RIN(ue + su, ve + sv)) { ce++; ue += su; ve += sv; } }
-                else { do { ce--; ue -= su; ve -= sv; } while (!RIN(ue, ve)); }
+                ua = ur + ca * su; va = vr + ca * sv;
 #ifdef ROT_CHECK
-                for (c = 0; c < n; c++) if (c < ca || c > ce) ROTCHK(c0 + c, r, 0, 0, 0);   /* the doubles reject them */
-                if (ua != ur + ca * su || va != vr + ca * sv || ue != ur + ce * su || ve != vr + ce * sv)
-                    fprintf(stderr, "ROT MISMATCH edge values\n");
+                {
+                    const int32_t ue = ur + ce * su, ve = vr + ce * sv;
+                    for (c = 0; c < n; c++) if (c < ca || c > ce) ROTCHK(c0 + c, r, 0, 0, 0);   /* the doubles reject them */
+                    if (!RIN(ua, va) || !RIN(ue, ve) || (ca > 0 && RIN(ua - su, va - sv)) || (ce + 1 < n && RIN(ue + su, ve + sv)))
+                        fprintf(stderr, "ROT MISMATCH edge values\n");
+                }
 #endif
                 uu = ua;
                 vv = va;
@@ -2866,7 +3012,8 @@ static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, in
                         unsigned iu, iv;
                         int a_, b_;
                         uint8_t p;
-                        dp = W.jt ? rot_walk24j(dp, de, &uu, &vv, &W) : rot_walk24(dp, de, &uu, &vv, &W);
+                        dp = span ? rot_walk24s(dp, de, &uu, &vv, &W) : W.jt ? rot_walk24j(dp, de, &uu, &vv, &W)
+                                                                         : rot_walk24(dp, de, &uu, &vv, &W);
                         if (dp >= de) break;
                         g_st_rotslow++;
                         if (!have_c) { cxo = x * g_xs + g_xo; cyo = y * g_ys + g_yo; have_c = 1; }
@@ -2889,8 +3036,8 @@ static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, in
                         unsigned iu, iv;
                         int a_, b_;
                         uint8_t p;
-                        dp = WA.jt ? rot_walk24ja(dp, de, &uu, &vv, &WA) : WA.am ? rot_walk24am(dp, de, &uu, &vv, &WA)
-                                                                         : rot_walk24a(dp, de, &uu, &vv, &WA);
+                        dp = span ? rot_walk24as(dp, de, &uu, &vv, &WA) : WA.jt ? rot_walk24ja(dp, de, &uu, &vv, &WA)
+                           : WA.am ? rot_walk24am(dp, de, &uu, &vv, &WA) : rot_walk24a(dp, de, &uu, &vv, &WA);
                         if (dp >= de) break;
                         g_st_rotslow++;
                         if (!have_c) { cxo = x * g_xs + g_xo; cyo = y * g_ys + g_yo; have_c = 1; }
@@ -3051,9 +3198,12 @@ static RotKeep *rkeep;                  /* [RK_N], made at the first use */
 static long rk_bytes;
 static unsigned rk_clock, rk_seen_n;
 static uint32_t rk_seen_h[16];          /* the last blits not kept (rk_qhash) */
+static uint32_t rk_big_h[8];            /* the last numbers whose picture was too big to keep: walked at once */
+static unsigned rk_big_n;
+static int rk_big;                      /* (rk_store: the picture was too big) */
 int g_no_rotkeep;                       /* test switch -norotkeep */
 int g_no_rotshift;                      /* test switch -norotshift: kept pictures not moved (the exact numbers only) */
-unsigned long g_st_rk_hit, g_st_rk_rec; /* (statistics) blits drawn from a kept picture, pictures kept */
+unsigned long g_st_rk_hit, g_st_rk_rec, g_st_rk_big; /* (statistics) blits drawn from a kept picture, pictures kept, too big */
 static void rk_drop(RotKeep *e) {
     rk_bytes -= (long)e->nrun * 6 + e->npx;
     free(e->run);
@@ -3148,7 +3298,7 @@ static RotKeep *rk_store(const uint64_t *k, uint32_t h) {
             }
         }
     need = (long)nrun * 6 + npx;
-    if (need > RK_BYTES / 2) return NULL;
+    if (need > RK_BYTES / 2) { rk_big = 1; return NULL; }
     for (;;) {
         RotKeep *o = NULL;
         for (i = 0; i < RK_N; i++) {
@@ -3280,12 +3430,17 @@ static int blit_rot_dda(const uint8_t *pix, int w, int h, int tx, int ty, const 
         rk_draw(e, dx, dy, mode, lut, fixed);
         return 1;
     }
+    /* (numbers whose picture was too big to keep are walked at once: recorded again, it would be walked twice every
+     * other time they come) */
+    for (i = 0; i < 8; i++) if (rk_big_h[i] == hh) return blit_rot_walk(pix, w, h, tx, ty, uv, ba, mode, lut, fixed, a256);
     if (!rk_seen(hh)) return blit_rot_walk(pix, w, h, tx, ty, uv, ba, mode, lut, fixed, a256);
     if (!e) rk_key(k, pix, w, h, tx, ty, uv, ba, tr, fx, fy);
     rk_rec = 1; rk_fail = 0; rk_clipped = 0; rk_canvas = NULL;
     r = blit_rot_walk(pix, w, h, tx, ty, uv, ba, MODE_DIRECT, NULL, 0, 256);
     rk_rec = 0;
+    rk_big = 0;
     e = r && !rk_fail ? rk_store(k, hh) : NULL;
+    if (rk_big) { rk_big_h[rk_big_n++ & 7] = hh; g_st_rk_big++; }
     free(rk_canvas);
     rk_canvas = NULL;
     if (!r) return 0;                   /* (declined: the double code, as without the picture) */
