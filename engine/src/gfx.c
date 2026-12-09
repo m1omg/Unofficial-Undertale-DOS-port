@@ -337,33 +337,77 @@ static void am_run(AMap *am, uint8_t *dst, const uint8_t *sp, int n, const uint8
 
 /* tint lookup tables (cache) */
 #define NTINT 64
-static struct { uint32_t col; uint32_t use; uint8_t lut[256]; } tints[NTINT];
+/* (have: the entries made so far - a table is made entry by entry as blits need them: a tinted blit of a sprite reads
+ * only the indices its image holds (gfx_used), and Asriel's stars change their colour every frame, ~21 tables of 255
+ * nearest-colour searches a frame for images of ~20 colours.  Each entry is made by the same formula, so an entry has
+ * the same value whenever it is made) */
+static struct { uint32_t col; uint32_t use; uint32_t have[8]; uint8_t lut[256]; } tints[NTINT];
 /* (a colour's table by a hash of the colour, checked: Asriel's battle tints ~25 colours a frame - a rainbow trail and the
  * walls - and 16 kept tables were made anew ~24 times a frame, ~5 K instructions each) */
 static uint8_t tint_hash[256];
 static uint32_t tint_clock;
-static const uint8_t *tint_lut(uint32_t col) {
+static const uint32_t tint_all[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+static int tint_entry(uint32_t col) {
     int i, best = 0;
     const unsigned h = (col * 2654435761u) >> 24;
     i = tint_hash[h];
-    if (tints[i].use && tints[i].col == col) { tints[i].use = ++tint_clock; return tints[i].lut; }
+    if (tints[i].use && tints[i].col == col) { tints[i].use = ++tint_clock; return i; }
     for (i = 0; i < NTINT; i++)
-        if (tints[i].use && tints[i].col == col) { tints[i].use = ++tint_clock; tint_hash[h] = (uint8_t)i; return tints[i].lut; }
+        if (tints[i].use && tints[i].col == col) { tints[i].use = ++tint_clock; tint_hash[h] = (uint8_t)i; return i; }
     for (i = 1; i < NTINT; i++)
         if (tints[i].use < tints[best].use) best = i;
     tint_hash[h] = (uint8_t)best;
-    {
-        int cr = col & 0xFF, cg = (col >> 8) & 0xFF, cb = (col >> 16) & 0xFF;
-        tints[best].col = col;
-        tints[best].use = ++tint_clock;
-        tints[best].lut[0] = 0;
-        for (i = 1; i < 256; i++) {
-            int r = pal_r[i] * cr / 255, g = pal_g[i] * cg / 255, b = pal_b[i] * cb / 255;
-            uint8_t k = rgb_index(r, g, b);
-            tints[best].lut[i] = k ? k : 1;
-        }
+    tints[best].col = col;
+    tints[best].use = ++tint_clock;
+    memset(tints[best].have, 0, sizeof tints[best].have);
+    tints[best].lut[0] = 0;
+    tints[best].have[0] = 1;
+    return best;
+}
+/* the entries of mask made in table t */
+static void tint_fill(int t, const uint32_t *mask) {
+    const uint32_t col = tints[t].col;
+    const int cr = col & 0xFF, cg = (col >> 8) & 0xFF, cb = (col >> 16) & 0xFF;
+    int w;
+    for (w = 0; w < 8; w++) {
+        uint32_t miss = mask[w] & ~tints[t].have[w];
+        int i;
+        tints[t].have[w] |= miss;
+        if (miss == ~0u)                                /* (a whole word: straight through) */
+            for (i = w * 32; i < w * 32 + 32; i++) {
+                const int r = pal_r[i] * cr / 255, g = pal_g[i] * cg / 255, b = pal_b[i] * cb / 255;
+                const uint8_t k = rgb_index(r, g, b);
+                tints[t].lut[i] = k ? k : 1;
+            }
+        else
+            while (miss) {
+                const int r0 = (i = w * 32 + __builtin_ctz(miss), pal_r[i] * cr / 255), g = pal_g[i] * cg / 255,
+                          b = pal_b[i] * cb / 255;
+                const uint8_t k = rgb_index(r0, g, b);
+                tints[t].lut[i] = k ? k : 1;
+                miss &= miss - 1;
+            }
     }
-    return tints[best].lut;
+}
+static const uint8_t *tint_lut_m(uint32_t col, const uint32_t *mask) {
+    const int t = tint_entry(col);
+    tint_fill(t, mask);
+    return tints[t].lut;
+}
+static const uint8_t *tint_lut(uint32_t col) { return tint_lut_m(col, tint_all); }
+/* the palette indices an image holds (a static one: GFX.DAT's), kept by its id in 1024 slots */
+static struct { int gid1; uint32_t m[8]; } gused[1024];
+static const uint32_t *gfx_used(int gid, const uint8_t *pix, int w, int h) {
+    typeof(&gused[0]) e;
+    int n;
+    if (gid < 0 || gid >= gfx_static || !pix) return tint_all;
+    e = &gused[gid & 1023];
+    if (e->gid1 != gid + 1) {
+        memset(e->m, 0, sizeof e->m);
+        for (n = 0; n < w * h; n++) e->m[pix[n] >> 5] |= 1u << (pix[n] & 31);
+        e->gid1 = gid + 1;
+    }
+    return e->m;
 }
 
 /* ----------------------------------------------------------- gfx cache */
@@ -785,6 +829,24 @@ static const uint32_t *g_srow;   /* opaque runs of the source, set by callers (m
 static const uint16_t *g_runs;
 int g_dither_alpha;              /* screen-door transparency instead of blending (slow CPUs) */
 static const uint8_t bayer4[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+/* the screen door's dots by threshold (a256 >> 4) and row mod 4: dd_mask bit c set when column c mod 4 is a dot
+ * (bayer4 below thr), dd_next[c] the columns from c to the next dot (4 when the row has none: never used).  A dithered
+ * loop steps from dot to dot instead of testing every pixel: the same pixels (Asriel's afterimages at alpha 0.06 ..
+ * 0.48 write one pixel in 16 .. 7 in 16) */
+static uint8_t dd_mask[17][4], dd_next[17][4][4], dd_ok;
+static void dd_init(void) {
+    int t, r, c, d;
+    for (t = 0; t <= 16; t++)
+        for (r = 0; r < 4; r++) {
+            dd_mask[t][r] = 0;
+            for (c = 0; c < 4; c++) {
+                if (bayer4[r][c] < t) dd_mask[t][r] |= (uint8_t)(1 << c);
+                for (d = 1; d <= 4 && !(bayer4[r][(c + d) & 3] < t); d++) {}
+                dd_next[t][r][c] = (uint8_t)(d > 4 ? 4 : d);
+            }
+        }
+    dd_ok = 1;
+}
 
 /* pixels x0..x1-1 of row d (absolute row y) whose 4x4 dither threshold is below thr become ci.
  * Within a row the pattern repeats every 4 pixels, so the middle is done a word at a time with a
@@ -1374,6 +1436,18 @@ static int far_outside(int tx, int ty, int w, int h, double rl, double rt, doubl
  *   P = (x,y) + Rot(rot) * ((u-ox)*xs, (v-oy)*ys).
  */
 static __attribute__((noinline)) void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const BlitArgs *restrict ba);
+/* spec 082 (revised): an axis-aligned blit's sampling captured instead of drawn - blit_image_q fills it and returns where
+ * g_blit_cap is set: the box on the target (cut to it, not to dr.c's clip), the source column of a target column
+ * (contig: colbase + c; else ((uf0 + (c - c0) duf) >> 16) - 8192 within [iu0, iu1]) and the source row of a target row
+ * alike (vf0, dvf), all as the blit computes them, and the mode, tint table and alpha */
+typedef struct {
+    int ok;
+    const uint8_t *pix;
+    int w, tx, ty, c0, c1, r0, r1, contig, colbase, iu0, iu1, iv0, iv1, mode, a256, dith;
+    int32_t uf0, duf, vf0, dvf;
+    const uint8_t *lut;
+} BlitCap;
+static BlitCap *g_blit_cap;
 void blit_image(const uint8_t *pix, int w, int h, int tx, int ty,
                 double rl, double rt, double rw, double rh,
                 double x, double y, double ox, double oy, double xs, double ys, double rot,
@@ -2069,7 +2143,7 @@ static __attribute__((noinline)) uint8_t *rot_walk24(uint8_t *dp, uint8_t *de, i
 /* the blended modes' walk (alpha, and the fixed colour at alpha: lt all that colour): as rot_walk24, each pixel that is
  * not 0 blended as ROT_PX24 does it - bl_s of lt[p] plus bl_d of the target, through inv565.  (Glyde's shots at alpha:
  * ~30000 pixels a frame, ~30 instructions each inside blit_rot_dda on a 386) */
-typedef struct { int32_t su, sv; uint32_t mask; unsigned F; const uint8_t *lt; const uint32_t *bs, *bd; } RotWalkA;
+typedef struct { int32_t su, sv; uint32_t mask; unsigned F; const uint8_t *lt; const uint32_t *bs, *bd; AMap *am; int jt; } RotWalkA;
 static __attribute__((noinline)) uint8_t *rot_walk24a(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalkA *k) {
     uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv;
     const uint32_t mask = k->mask;
@@ -2083,6 +2157,33 @@ static __attribute__((noinline)) uint8_t *rot_walk24a(uint8_t *dp, uint8_t *de, 
         if (p) {
             const uint32_t v_ = bs[lt[p]] + bd[*dp];
             *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+        }
+    }
+    *pu = (int32_t)uu;
+    *pv = (int32_t)vv;
+    return dp;
+}
+/* the same through the alpha's map (alpha maps above: a blended pixel from one table read once its source colour's row
+ * is made; a row made when 64 pixels of that colour went the long way): the same values */
+static __attribute__((noinline)) uint8_t *rot_walk24am(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalkA *k) {
+    uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv;
+    const uint32_t mask = k->mask;
+    const unsigned F = k->F;
+    const uint8_t *const lt = k->lt, *const inv = G.inv565, *const m = k->am->m;
+    const uint32_t *const bs = k->bs, *const bd = k->bd;
+    AMap *const am = k->am;
+    for (; dp < de; dp++, uu += (uint32_t)k->su, vv += (uint32_t)k->sv) {
+        uint8_t p;
+        if (!(uu & mask) || !(vv & mask)) break;
+        p = rw_rowp[vv >> F][uu >> F];
+        if (p) {
+            const unsigned s2 = lt[p];
+            if (am->ok[s2]) *dp = m[(s2 << 8) | *dp];
+            else {
+                const uint32_t v_ = bs[s2] + bd[*dp];
+                *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+                if (++am->miss[s2] >= 64) am_row(am, (int)s2);
+            }
         }
     }
     *pu = (int32_t)uu;
@@ -2117,10 +2218,50 @@ static __attribute__((noinline)) uint8_t *rot_walk24j(uint8_t *dp, uint8_t *de, 
     *pv = (int32_t)vv;
     return dp;
 }
+/* the blended modes' walk with the jumps of rot_walk24j (the same pixels: a jump passes only pixels whose source
+ * pixels are 0), each pixel that is not 0 blended as rot_walk24a / rot_walk24am do it (rj_map: lt).  (Mettaton NEO's
+ * wings: two turned blits a frame of a 100 x 80 image at twice its size, alpha ~0.5, 32000 pixels in each box) */
+static __attribute__((noinline)) uint8_t *rot_walk24ja(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalkA *k) {
+    uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv;
+    const uint32_t mask = k->mask;
+    const unsigned F = k->F;
+    const uint8_t *const inv = G.inv565;
+    const uint32_t *const bs = k->bs, *const bd = k->bd;
+    AMap *const am = k->am;
+    while (dp < de) {
+        unsigned w;
+        if (!(uu & mask) || !(vv & mask)) break;
+        w = rw_crow[vv >> F][uu >> F];
+        if (w >= 3u << 8) {
+            const unsigned j = rj_jt[w >> 8];
+            if (j >= (unsigned)(de - dp)) { dp = de; break; }
+            dp += j;
+            uu += rj_tsu[j];
+            vv += rj_tsv[j];
+            continue;
+        }
+        if (w & 0xFF) {
+            const unsigned s2 = rj_map[w];
+            if (am && am->ok[s2]) *dp = am->m[(s2 << 8) | *dp];
+            else {
+                const uint32_t v_ = bs[s2] + bd[*dp];
+                *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+                if (am && ++am->miss[s2] >= 64) am_row(am, (int)s2);
+            }
+        }
+        dp++;
+        uu += rj_tsu[1];
+        vv += rj_tsv[1];
+    }
+    *pu = (int32_t)uu;
+    *pv = (int32_t)vv;
+    return dp;
+}
 /* the fields of the last few static images walked so (gid, its pixels' address: a reloaded image is made anew): w x h
  * entries, pixel | min(63, the chessboard distance to the nearest pixel that is not 0) << 8 - two passes */
 #define RDF_N 4
-static struct { int gid; const uint8_t *pix; int w, h; uint16_t *d; unsigned use; } rdf[RDF_N];
+static struct { int gid; const uint8_t *pix; int w, h; uint16_t *d; unsigned use; int deep; } rdf[RDF_N];
+static int rdf_deep;                   /* the last field's pixels at distance 3 or more (rot_dist_field) */
 static unsigned rdf_clock;
 static const uint16_t *rot_dist_field(int gid, const uint8_t *pix, int w, int h) {
     int i, x, y, best = 0;
@@ -2129,6 +2270,7 @@ static const uint16_t *rot_dist_field(int gid, const uint8_t *pix, int w, int h)
     for (i = 0; i < RDF_N; i++)
         if (rdf[i].d && rdf[i].gid == gid && rdf[i].pix == pix && rdf[i].w == w && rdf[i].h == h) {
             rdf[i].use = ++rdf_clock;
+            rdf_deep = rdf[i].deep;
             return rdf[i].d;
         }
     for (i = 1; i < RDF_N; i++) if (rdf[i].use < rdf[best].use) best = i;
@@ -2167,9 +2309,11 @@ static const uint16_t *rot_dist_field(int gid, const uint8_t *pix, int w, int h)
             }
             *q = (uint8_t)m;
         }
-    for (i = 0; i < w * h; i++) c[i] = (uint16_t)(pix[i] | d[i] << 8);
+    rdf_deep = 0;
+    for (i = 0; i < w * h; i++) { c[i] = (uint16_t)(pix[i] | d[i] << 8); rdf_deep += d[i] >= 3; }
     free(d);
     rdf[best].d = c;
+    rdf[best].deep = rdf_deep;
     rdf[best].gid = gid; rdf[best].pix = pix; rdf[best].w = w; rdf[best].h = h; rdf[best].use = ++rdf_clock;
     return c;
 }
@@ -2414,9 +2558,21 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
             for (k = 0; k < (int)(nv < cap ? nv : cap); k++) rw_rowp[k] = src + rowo[k];
             W.su = su; W.sv = sv; W.mask = mask24; W.F = (unsigned)F; W.map = map; W.jt = NULL;
             WA.su = su; WA.sv = sv; WA.mask = mask24; WA.F = (unsigned)F; WA.bs = bs; WA.bd = bd; WA.lt = lt;
+            /* (the alpha's map - the fixed colour's too: m[fixed << 8 | d] - for a blit with ~512 pixels or more of each
+             * colour its image holds: a row costs 256 blends after 64 pixels went the long way, and turned sprites at
+             * alpha mostly fade, a new alpha each frame - Glyde's glow, a 12 x 12 image at ~10 times its size, made
+             * rows for ~150 pixels each) */
+            WA.am = NULL;
+            if (!opq && (long)n * nrow >= AM_MIN_AREA) {
+                const uint32_t *um = gfx_used(g_blit_gid, pix, w, h);
+                int nc = 0, q2;
+                for (q2 = 0; q2 < 8; q2++) nc += __builtin_popcount(um[q2]);
+                if ((long)n * nrow >= 512L * nc) WA.am = am_get(a256, (long)n * nrow);
+            }
+            WA.jt = 0;
             if (!opq && mode != MODE_ALPHA) { memset(maskmap, fixed, sizeof maskmap); WA.lt = maskmap; }
 #ifndef ROT_CHECK
-            if (opq && g_blit_gid >= 0 && g_blit_gid < gfx_static && n * nrow >= 4096 && !g_no_rotjump) {
+            if (g_blit_gid >= 0 && g_blit_gid < gfx_static && n * nrow >= 4096 && !g_no_rotjump) {
                 /* (rot_walk24j: the image's distance field, the jumps' table for these steps) */
                 const uint16_t *df = rot_dist_field(g_blit_gid, pix, w, h);
                 if (df) {
@@ -2434,8 +2590,10 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
                     }
                     for (j = 0; j <= RJ_MAX; j++) { rj_tsu[j] = (uint32_t)su * j; rj_tsv[j] = (uint32_t)sv * j; }
                     for (k = 0; k < (int)(nv < cap ? nv : cap); k++) rw_crow[k] = dsrc + rowo[k];
-                    memcpy(rj_map, map, sizeof rj_map);
-                    W.jt = jt;
+                    if (opq) { memcpy(rj_map, map, sizeof rj_map); W.jt = jt; }
+                    else if (rdf_deep * 4 >= w * h) { memcpy(rj_map, WA.lt, sizeof rj_map); WA.jt = 1; }
+                    /* (rot_walk24ja: for an image a quarter of whose pixels or more are 3 or more from one that is not 0 -
+                     * Mettaton NEO's wings; a dense one, Glyde's glow, gains nothing by it) */
                 }
             }
 #endif
@@ -2640,7 +2798,8 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
                         unsigned iu, iv;
                         int a_, b_;
                         uint8_t p;
-                        dp = rot_walk24a(dp, de, &uu, &vv, &WA);
+                        dp = WA.jt ? rot_walk24ja(dp, de, &uu, &vv, &WA) : WA.am ? rot_walk24am(dp, de, &uu, &vv, &WA)
+                                                                         : rot_walk24a(dp, de, &uu, &vv, &WA);
                         if (dp >= de) break;
                         g_st_rotslow++;
                         if (!have_c) { cxo = x * g_xs + g_xo; cyo = y * g_ys + g_yo; have_c = 1; }
@@ -2796,6 +2955,10 @@ static int turnkeep_wants(int obj) {
         int o;
         g_lite_turnkeep = (uint8_t *)xcalloc((size_t)G.nobj + 1, 1);
         if ((o = find_object("obj_asgorespear")) >= 0) g_lite_turnkeep[o] = 1;
+        /* (spec 089 c: Undyne the Undying's body - pictures only, decoration: its hair, torso and trousers turn by a few
+         * degrees that hold for frames at a quarter degree.  Muffet's and Mettaton EX's bodies were slower so: their
+         * angles move on every frame) */
+        if ((o = find_object("obj_undynex_body")) >= 0) g_lite_turnkeep[o] = 1;
     }
     return (unsigned)obj < (unsigned)G.nobj && g_lite_turnkeep[obj];
 }
@@ -2868,7 +3031,11 @@ static int turnkeep_draw(const uint8_t *pix, int w, int h, int tx, int ty, const
             {
                 /* one canvas when no drawn pixel can be 0 (the map gives none: then 0 is "not drawn") */
                 int z = mode == MODE_MASK ? fixed == 0 : 0;
-                if (mode == MODE_LUT) for (j = 1; j < 256 && !z; j++) z = lut[j] == 0;
+                if (mode == MODE_LUT) {
+                    /* (the indices the image holds: a tint table is made only there, the rest may be 0 - tint_fill) */
+                    const uint32_t *um = gfx_used(g_blit_gid, pix, w, h);
+                    for (j = 1; j < 256 && !z; j++) if ((um[j >> 5] >> (j & 31)) & 1) z = lut[j] == 0;
+                }
                 one = !z;
             }
             ca_ = (uint8_t *)malloc((size_t)bw * bh * (one ? 1 : 2));
@@ -2990,7 +3157,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
     Geo geo;
     int wrect = 0, wu0 = 0, wv0 = 0, wu1 = 0, wv1 = 0;     /* (the rectangle from whole numbers, below) */
     if (g_null_render || !pix || dzero(xs) || dzero(ys)) return;
-    gfx_flush();
+    if (__builtin_expect(!g_blit_cap, 1)) gfx_flush();
     if (done(alpha)) a256 = 256;      /* (int)(1.0 * 256 + 0.5); its bits, read from memory */
     else {
         if (alpha <= 1.0 / 64) return;
@@ -3091,7 +3258,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
         if (!fixed) fixed = 1;
         mode = a256 < 256 ? MODE_MASK_ALPHA : MODE_MASK;
     } else {
-        if (col != 0xFFFFFF) lut = tint_lut(col);
+        if (col != 0xFFFFFF) lut = tint_lut_m(col, gfx_used(g_blit_gid, pix, w, h));
         mode = a256 < 256 ? MODE_ALPHA : (lut ? MODE_LUT : MODE_DIRECT);
     }
     if (fast || dzero(rot) || fmod(rot, 360.0) == 0) {
@@ -3146,6 +3313,30 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
         /* (dr.c draws a blit within a rectangle: its columns and rows are walked from the whole blit's first ones, c0n
          * and r0n, as the whole blit walks them - every pixel gets the source pixel it gets there, at any scale) */
         c0n = c0; r0n = r0; r1n = r1;
+        if (__builtin_expect(g_blit_cap != NULL, 0)) {
+            BlitCap *k = g_blit_cap;
+            k->pix = pix; k->w = w; k->tx = tx; k->ty = ty;
+            k->c0 = c0; k->c1 = c1; k->r0 = r0; k->r1 = r1;
+            k->contig = contiguous; k->colbase = colbase;
+            k->iu0 = iu0; k->iu1 = iu1; k->iv0 = iv0; k->iv1 = iv1;
+            k->mode = mode; k->a256 = a256; k->lut = lut; k->dith = mode == MODE_ALPHA && DITHER_ALPHA;
+            if (!contiguous) {
+                /* (the expressions of the loops below) */
+                if (fast) { k->uf0 = geo_fq(&geo, 0, c0n, ba); k->duf = geo_step(geo.kx, geo.nx); }
+                else {
+                    double uu = (c0n + 0.5 - bx) / ax, du = 1.0 / ax;
+                    k->uf0 = (int32_t)((uu + 8192.0) * 65536.0);
+                    k->duf = (int32_t)(du * 65536.0);
+                }
+            }
+            if (fast) { k->vf0 = geo_fq(&geo, 1, r0n, ba); k->dvf = geo_step(geo.ky, geo.ny); }
+            else {
+                k->vf0 = (int32_t)(((r0n + 0.5 - by) / ay + 8192.0) * 65536.0);
+                k->dvf = (int32_t)(65536.0 / ay);
+            }
+            k->ok = 1;
+            return;
+        }
         if (gc_on) {
             if (c0 < gc_x0) c0 = gc_x0;
             if (r0 < gc_y0) r0 = gc_y0;
@@ -3386,8 +3577,8 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                 g_st_rowsw++;
                 k0 = first_run_after(k0, k1, sa);
                 uint8_t *drow = T.pix + r * T.w - colbase;
-                const uint8_t *brow = bayer4[r & 3];
-                int thr = a256 >> 4;
+                const int thr = a256 >> 4;
+                if (__builtin_expect(!dd_ok, 0)) dd_init();
                 if (mode == MODE_DIRECT) {
                     /* the common case on its own: runs after k0 all end right of sa, so only the
                      * clamped length decides whether anything is copied */
@@ -3420,9 +3611,18 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                     case MODE_MASK: memset(d2, fixed, m); break;
                     case MODE_ALPHA:
                         if (DITHER_ALPHA) {
-                            int dx = x0 - colbase;
-                            for (q = 0; q < m; q++)
-                                if (brow[(dx + q) & 3] < thr) d2[q] = lut ? lut[s2[q]] : s2[q];
+                            /* (the dots only, dd_next: target column t = x - colbase) */
+                            const unsigned m4 = dd_mask[thr][r & 3];
+                            if (m4) {
+                                const uint8_t *const nd = dd_next[thr][r & 3];
+                                int t = x0 - colbase;
+                                const int te = t + m;
+                                if (!((m4 >> (t & 3)) & 1)) t += nd[t & 3];
+                                s2 -= x0 - colbase;
+                                d2 -= x0 - colbase;
+                                if (lut) for (; t < te; t += nd[t & 3]) d2[t] = lut[s2[t]];
+                                else for (; t < te; t += nd[t & 3]) d2[t] = s2[t];
+                            }
                         } else if (am) am_run_opaque(am, d2, s2, m, lut);
                         else {
                             const uint32_t *bs, *bd;
@@ -3437,9 +3637,15 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                         break;
                     case MODE_MASK_ALPHA:
                         if (DITHER_ALPHA) {
-                            int dx = x0 - colbase;
-                            for (q = 0; q < m; q++)
-                                if (brow[(dx + q) & 3] < thr) d2[q] = fixed;
+                            const unsigned m4 = dd_mask[thr][r & 3];
+                            if (m4) {
+                                const uint8_t *const nd = dd_next[thr][r & 3];
+                                int t = x0 - colbase;
+                                const int te = t + m;
+                                if (!((m4 >> (t & 3)) & 1)) t += nd[t & 3];
+                                d2 -= x0 - colbase;
+                                for (; t < te; t += nd[t & 3]) d2[t] = fixed;
+                            }
                         } else {
                             uint32_t fs;
                             blend_need();
@@ -3551,11 +3757,18 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                 const uint8_t *inv = G.inv565;
                 const int *cm = colmap;
                 if (DITHER_ALPHA) {
-                    const uint8_t *brow = bayer4[r & 3];
-                    int thr = a256 >> 4;
-                    for (k = 0; k < n; k++) {
-                        uint8_t p = src[cm[k]];
-                        if (p && brow[(c0 + k) & 3] < thr) dst[k] = lut ? lut[p] : p;
+                    /* (the dots only, dd_next: target column c0 + k) */
+                    const int thr = a256 >> 4;
+                    unsigned m4;
+                    if (__builtin_expect(!dd_ok, 0)) dd_init();
+                    m4 = dd_mask[thr][r & 3];
+                    if (m4) {
+                        const uint8_t *const nd = dd_next[thr][r & 3];
+                        k = (m4 >> (c0 & 3)) & 1 ? 0 : nd[c0 & 3];
+                        for (; k < n; k += nd[(c0 + k) & 3]) {
+                            uint8_t p = src[cm[k]];
+                            if (p) dst[k] = lut ? lut[p] : p;
+                        }
                     }
                     break;
                 }
@@ -3853,7 +4066,7 @@ void draw_sprite_general(int spr, double sub, double rl, double rt, double rw, d
     b.iw = (UT_FIXED_PATHS || g_geo_int) &&
            dwhole21(&b.rl, &b.irl) && dwhole21(&b.rt, &b.irt) && dwhole21(&b.rw, &b.irw) && dwhole21(&b.rh, &b.irh) &&
            dwhole21(&b.ox, &b.iox) && dwhole21(&b.oy, &b.ioy);
-    if (__builtin_expect(g_lite != 0, 0) && (spr == aw_spr || aw_spr == -2) && g_draw_inst) {
+    if (__builtin_expect(g_lite != 0 || g_dither_alpha != 0, 0) && (spr == aw_spr || aw_spr == -2) && g_draw_inst) {
         /* (a copy: b's address does not leave this function on the usual way, so its fields can stay in registers) */
         BlitArgs bw = b;
         if (asriel_wall(spr, sub, &bw)) return;
@@ -4094,7 +4307,7 @@ static void draw_sprite_frame(int spr, int f, const BlitArgs *restrict b) {
     if (g_lcell_on && T.pix == g_screen.pix) lcell_sprite(spr, b->rl, b->rt, b->rw, b->rh, b->x, b->y, b->ox, b->oy, b->xs, b->ys, b->rot);
     {
         const uint8_t *px = gfx_pixels(gid);
-        if (draw_solid(g, px, b)) return;
+        if (__builtin_expect(!g_blit_cap, 1) && draw_solid(g, px, b)) return;
         g_blit_opaque = (g->flags & 2) != 0;
         g_srow = g->srow;
         g_runs = g->runs;
@@ -4182,11 +4395,27 @@ static int afterimage_skip(double alpha) {
     }
     return ai_tab[slot].draw != 1;
 }
+/* Scenery: Reduced, spec 089 b: Mettaton NEO's wings (obj_mneo_body's two blits of spr_mneo_burst, tilted at most 2
+ * degrees, alpha 0.4 .. 0.9) are decoration: drawn unturned - the axis-aligned blit, with the screen door in the 386
+ * quality - instead of two turned blended walks of 32000 pixels a frame.  (Decided where the call is made, so a frame
+ * dr.c records keeps it too.) */
+static int lw_obj = -2, lw_spr = -2;
+static int __attribute__((noinline)) lite_unturn(int spr) {
+    if (lw_obj == -2) {
+        int n;
+        lw_obj = find_object("obj_mneo_body");
+        lw_spr = -1;
+        for (n = 0; n < G.nspr; n++)
+            if (G.spr[n].name && !strcmp(G.spr[n].name->s, "spr_mneo_burst")) { lw_spr = n; break; }
+    }
+    return spr == lw_spr && lw_spr >= 0 && g_draw_inst->obj == lw_obj;
+}
 void draw_sprite_ext(int spr, double sub, double x, double y, double xs, double ys, double rot, uint32_t col, double alpha) {
     BlitArgs b;
     extern uint8_t *g_lite_alpha;
     if (g_null_render || spr < 0 || spr >= G.nspr) return;
     if (__builtin_expect(g_lite_alpha != NULL, 0)) alpha = lite_alpha_override(alpha);
+    if (__builtin_expect(g_lite != 0, 0) && g_draw_inst && lite_unturn(spr)) rot = 0;
     if (dr_rec && T.pix == g_screen.pix) {
         DrSprX a;
         a.spr = spr;
@@ -4696,33 +4925,184 @@ static void __attribute__((noinline)) pc_down(void) {
     pc_fn();
     T = sv;
 }
-/* ---- Scenery: Reduced (g_lite), spec 082: Asriel's rainbow tunnel walls.  obj_roundedge (the first fight) draws 78
- * stretched strips of spr_asrielbg a frame at alpha 0.5, each over the ones before - up to 13 layers blended, ~1.8 M pixels
- * a frame at 640x480 (800-1050 ms of a 386's frame).  With -lite each strip is drawn opaque (still tinted) and only on
- * the columns the next strip on its side does not cover - the right strip on room columns [x, x + wp), the left one on
- * [x - wp, x), wp = the part's width / |xscale| - so every wall pixel is written once, by the strip on top there, with
- * the pixel that strip gives it (the blit clipped to those columns: dr.c's clip, the whole blit's sampling).  Calls that
- * do not fit the pattern (|xscale| = |yscale| not 0, the part from row 0 and at least the sprite's height, wp > 0,
- * unturned, alpha above 0) are drawn as before.  Only the picture of these decorating walls changes. */
 static __attribute__((noinline)) void draw_sprite_general_qw(int spr, double sub, const BlitArgs *restrict b) { draw_sprite_general_q(spr, sub, b); }
 static struct { int init, spr, edge, fin; } aw;
+/* ---- Asriel's rainbow tunnel walls (spec 082).  obj_roundedge (the first fight) draws 78 stretched strips of
+ * spr_asrielbg a frame at alpha 0.5, each over the ones before - up to 13 layers, ~1.8 M pixels a frame at 640x480
+ * (~800 ms of a 386's frame); obj_afinal_body (the final form) three strips a side with one destination.
+ * - The default game with dithered alpha (the 386 profiles), exactly: each wall pixel is written once, as the strip's
+ *   own blit writes it there - only on the screen door's dots - by the topmost strip whose texel there is not
+ *   transparent: in strip i's band of columns - the right strip on room columns [x, x + wp), the left one on
+ *   [x - wp, x), wp = the part's width / |xscale|, where no later strip of its side reaches - strip i, else i - 1, and
+ *   so on down (the strips that cover the pixel, in the original's order reversed); the final form's third strip, else
+ *   the second, else the first.  That is the original's picture: each dot gets the last strip drawn with a texel there,
+ *   off the dots the black stays.  Each strip's texel is the one its own blit samples there (blit_image_q's sampling
+ *   captured: BlitCap).  Strips at blended alpha (the other profiles), or that do not fit the pattern (|xscale| =
+ *   |yscale| a whole number below 64, the part from row 0 and at least the sprite's height, wp > 0, unturned, alpha
+ *   above 0, one alpha, mode and tint), are drawn as before.
+ * - Scenery: Reduced (g_lite): spec 082's opaque walls - each strip opaque on its band, the final form's third strip
+ *   opaque (asriel_edge_lite, asriel_final_wall_lite) - a step coarser, as the spec allows: each even target row's
+ *   texels on the odd row below as well (wall_lite2). */
 static int asriel_final_wall(int spr, double sub, BlitArgs *b);
-static int asriel_wall(int spr, double sub, BlitArgs *b) {
+static int asriel_final_wall_lite(int spr, double sub, BlitArgs *b);
+static int wall_lite2(int spr, double sub, const BlitArgs *b, int c0, int c1);
+/* blit b of spr captured (1), or 0 (it lands nowhere, or not by the axis-aligned path) */
+static int wall_cap(int spr, double sub, const BlitArgs *b, BlitCap *k) {
+    k->ok = 0;
+    g_blit_cap = k;
+    draw_sprite_general_qw(spr, sub, b);
+    g_blit_cap = NULL;
+    return k->ok;
+}
+/* the source offset of target column c (u - tx), and the source row of target row r */
+static inline int cap_cu(const BlitCap *k, int c) {
+    int u;
+    if (k->contig) return k->colbase + c;
+    u = (int)((int32_t)((uint32_t)k->uf0 + (uint32_t)(c - k->c0) * (uint32_t)k->duf) >> 16) - 8192;
+    if (u < k->iu0) u = k->iu0;
+    if (u > k->iu1) u = k->iu1;
+    return u - k->tx;
+}
+static inline const uint8_t *cap_row(const BlitCap *k, int r) {
+    int v = (int)((int32_t)((uint32_t)k->vf0 + (uint32_t)(r - k->r0) * (uint32_t)k->dvf) >> 16) - 8192;
+    if (v < k->iv0) v = k->iv0;
+    if (v > k->iv1) v = k->iv1;
+    return k->pix + (v - k->ty) * k->w;
+}
+/* the target pixels [c0, c1) x [r0, r1), each from the first of ks[0..nk) (the topmost first) whose blit covers it, has
+ * a texel there that is not 0 and writes it there (a dot of the screen door when dithered), as that blit writes it.
+ * The strips are alpha blits of one alpha or opaque ones (wall_ok) */
+static int16_t wc_cu[3][2048];
+static void wall_comp(BlitCap *const *ks, int nk, int c0, int c1, int r0, int r1) {
+    const BlitCap *k0 = ks[0];
+    const int dith = k0->dith, thr = dith ? k0->a256 >> 4 : 16;
+    const uint32_t *bs = NULL, *bd = NULL;
+    const uint8_t *inv = G.inv565, *lut = k0->lut;
+    int r, c, j, d1;
+    uint8_t nd[4][4];
+    if (nk > 3) nk = 3;
+    if (c1 - c0 > 2048) c1 = c0 + 2048;
+    if (c0 >= c1 || r0 >= r1) return;
+    if (k0->mode == MODE_ALPHA && !dith) { blend_later(k0->a256); blend_need(); bs = bl_s; bd = bl_d; }
+    for (j = 0; j < nk; j++)
+        for (c = c0; c < c1; c++) wc_cu[j][c - c0] = (int16_t)(c >= ks[j]->c0 && c < ks[j]->c1 ? cap_cu(ks[j], c) : -1);
+    for (r = 0; r < 4; r++)
+        for (c = 0; c < 4; c++) {
+            for (d1 = 1; d1 <= 4 && !(bayer4[r][(c + d1) & 3] < thr); d1++) {}
+            nd[r][c] = (uint8_t)(d1 > 4 ? 4 : d1);
+        }
+    for (r = r0; r < r1; r++) {
+        uint8_t *d = T.pix + r * T.w;
+        const uint8_t *brow = bayer4[r & 3], *n4 = nd[r & 3];
+        const uint8_t *rp[3] = {NULL, NULL, NULL};
+        int cs = c0;
+        if (!(brow[0] < thr || brow[1] < thr || brow[2] < thr || brow[3] < thr)) continue;
+        for (j = 0; j < nk; j++) if (r >= ks[j]->r0 && r < ks[j]->r1) rp[j] = cap_row(ks[j], r);
+        if (!(brow[cs & 3] < thr)) cs += n4[cs & 3];
+        {
+            /* the top strip's texels first (most dots: a loop with few values live - the 386's registers), the holes after */
+            static int16_t holes[2048];
+            const int16_t *cu = wc_cu[0] - c0;
+            const uint8_t *const s0 = rp[0];
+            int nh = 0;
+            if (!s0) for (c = cs; c < c1; c += n4[c & 3]) holes[nh++] = (int16_t)c;
+            else if (!bs && lut)
+                for (c = cs; c < c1; c += n4[c & 3]) {
+                    const int u = cu[c];
+                    uint8_t p;
+                    if (u < 0 || !(p = s0[u])) holes[nh++] = (int16_t)c;
+                    else d[c] = lut[p];
+                }
+            else
+                for (c = cs; c < c1; c += n4[c & 3]) {
+                    const int u = cu[c];
+                    uint8_t p;
+                    if (u < 0 || !(p = s0[u])) { holes[nh++] = (int16_t)c; continue; }
+                    if (lut) p = lut[p];
+                    if (bs) {
+                        const uint32_t v = bs[p] + bd[d[c]];
+                        d[c] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                    } else d[c] = p;
+                }
+            while (nh > 0) {
+                const int k = (c = holes[--nh]) - c0;
+                int u;
+                uint8_t p = 0;
+                if (nk > 1 && rp[1] && (u = wc_cu[1][k]) >= 0) p = rp[1][u];
+                if (!p && nk > 2 && rp[2] && (u = wc_cu[2][k]) >= 0) p = rp[2][u];
+                if (!p) continue;
+                if (lut) p = lut[p];
+                if (bs) {
+                    const uint32_t v = bs[p] + bd[d[c]];
+                    d[c] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                } else d[c] = p;
+            }
+        }
+    }
+}
+/* the strips can be put together so - exactly: each opaque, or each a dithered alpha blit of the first's alpha (blended
+ * alpha is not put together: it is drawn as before) */
+static int wall_ok(BlitCap *const *ks, int nk) {
+    int j;
+    for (j = 0; j < nk; j++) {
+        const BlitCap *k = ks[j];
+        if (k->lut != ks[0]->lut) return 0;
+        if (k->mode == MODE_ALPHA ? !(k->dith && k->a256 == ks[0]->a256 && ks[0]->mode == MODE_ALPHA)
+                                  : !((k->mode == MODE_LUT || k->mode == MODE_DIRECT) && ks[0]->mode != MODE_ALPHA))
+            return 0;
+    }
+    return 1;
+}
+/* Scenery: Reduced, spec 082's cheaper variant ("at a coarser step"): strip b (opaque now) on target columns [c0, c1)
+ * of its band from its blit's sampling captured (wall_cap), each even target row's texels written on the odd row below
+ * it as well - one texel read and one tint for two pixels, and the odd rows without a blit's row set-up (78 narrow
+ * blits a frame in the first fight).  The even rows are the opaque copy's pixels; an odd row shows the row above it
+ * (where a strip's texels are two or more rows tall, a texel's edge at most a row off); a texel 0 leaves both as they
+ * were.  1: drawn; 0: not by this path (drawn as before) */
+static int16_t wl_cu[2048];
+static int wall_lite2(int spr, double sub, const BlitArgs *b, int c0, int c1) {
+    static BlitCap k;
+    int r0, r1, r, c;
+    const uint8_t *lut;
+    if (!wall_cap(spr, sub, b, &k) || (k.mode != MODE_LUT && k.mode != MODE_DIRECT)) return 0;
+    lut = k.mode == MODE_LUT ? k.lut : NULL;
+    if (c0 < k.c0) c0 = k.c0;
+    if (c1 > k.c1) c1 = k.c1;
+    r0 = k.r0; r1 = k.r1;
+    if (gc_on) {
+        if (c0 < gc_x0) c0 = gc_x0;
+        if (c1 > gc_x1) c1 = gc_x1;
+        if (r0 < gc_y0) r0 = gc_y0;
+        if (r1 > gc_y1) r1 = gc_y1;
+    }
+    if (c1 > 2048) c1 = 2048;
+    if (c0 >= c1 || r0 >= r1) return 1;
+    for (c = c0; c < c1; c++) wl_cu[c] = (int16_t)cap_cu(&k, c);
+    gfx_flush();
+    PROF_PUSH(P_BLIT);
+    for (r = r0; r < r1; ) {
+        const uint8_t *rp = cap_row(&k, r);
+        uint8_t *d = T.pix + r * T.w;
+        if (!(r & 1) && r + 1 < r1) {
+            uint8_t *d2 = d + T.w;
+            if (lut) { for (c = c0; c < c1; c++) { uint8_t p = rp[wl_cu[c]]; if (p) d[c] = d2[c] = lut[p]; } }
+            else for (c = c0; c < c1; c++) { uint8_t p = rp[wl_cu[c]]; if (p) d[c] = d2[c] = p; }
+            r += 2;
+        } else {
+            if (lut) { for (c = c0; c < c1; c++) { uint8_t p = rp[wl_cu[c]]; if (p) d[c] = lut[p]; } }
+            else for (c = c0; c < c1; c++) { uint8_t p = rp[wl_cu[c]]; if (p) d[c] = p; }
+            r++;
+        }
+    }
+    PROF_POP();
+    return 1;
+}
+/* Scenery: Reduced (spec 082 as written): obj_roundedge's strip opaque (still tinted) and only on its band of columns
+ * (the blit clipped to them: dr.c's clip, the whole blit's sampling) - one opaque copy, cheaper on a 386 than the
+ * composition below (6621042) */
+static int asriel_edge_lite(int spr, double sub, BlitArgs *b) {
     double ax, wp, lo, hi;
     int c0, c1, sg, sx0, sy0, sx1, sy1;
-    if (!aw.init) {
-        int i;
-        aw.init = 1;
-        aw.spr = -1;
-        for (i = 0; i < G.nspr; i++)
-            if (G.spr[i].name && !strcmp(G.spr[i].name->s, "spr_asrielbg")) { aw.spr = i; break; }
-        aw_spr = aw.spr;                         /* (draw_sprite_general calls this only for that sprite from now on) */
-        aw.edge = find_object("obj_roundedge");
-        aw.fin = find_object("obj_afinal_body");
-    }
-    if (spr != aw.spr || spr < 0 || (unsigned)g_draw_inst->obj >= (unsigned)G.nobj) return 0;
-    if (g_draw_inst->obj == aw.fin) return asriel_final_wall(spr, sub, b);
-    if (g_draw_inst->obj != aw.edge) return 0;
     if (!(b->alpha > 0) || !dzero(b->rot) || !(b->rt == 0) || !(b->rh >= G.spr[spr].h) || !(b->rw > 0)) return 0;
     ax = fabs(b->xs);
     if (!(ax > 0) || !(ax == fabs(b->ys)) || !(g_xs > 0)) return 0;
@@ -4737,6 +5117,7 @@ static int asriel_wall(int spr, double sub, BlitArgs *b) {
         c1 = iceil(X1);
     }
     b->alpha = 1;
+    if (wall_lite2(spr, sub, b, c0, c1)) return 1;
     sg = gc_on; sx0 = gc_x0; sy0 = gc_y0; sx1 = gc_x1; sy1 = gc_y1;
     if (!gc_on) { gc_x0 = 0; gc_y0 = 0; gc_x1 = T.w; gc_y1 = T.h; }
     if (c0 > gc_x0) gc_x0 = c0;
@@ -4750,11 +5131,211 @@ static int asriel_wall(int spr, double sub, BlitArgs *b) {
     gc_on = sg; gc_x0 = sx0; gc_y0 = sy0; gc_x1 = sx1; gc_y1 = sy1;
     return 1;
 }
+/* obj_roundedge's strips of this frame by side and index (stamp: the frame they were captured in) */
+static struct { uint32_t stamp; BlitCap k; } ws[2][64];
+/* The bands of a frame are held (the held copy's place: pc_on, wall_down) and put together at once, row by row over
+ * each side - a band is ~10 columns at 320x240, and row by row each pays its rows' set-up once a side's row instead of
+ * once a band's row.  Each column's band and the source columns of its top strip and the one under it are tabled, each
+ * band's source rows stepped as the blits step theirs; deeper strips (under two transparent texels) by the captures. */
+#define WH_MAX 128
+#define WH_LV 6                                  /* strips tabled for a band: its own and the five under it */
+static struct { int n; uint32_t stamp; uint8_t side[WH_MAX], idx[WH_MAX]; int16_t c0[WH_MAX], c1[WH_MAX], r0[WH_MAX], r1[WH_MAX]; } wh;
+static int16_t wh_cu[WH_LV][2048];               /* by column: the source offset of its band's strip at each level, -1: none */
+static uint8_t wh_nd[4][4];                      /* by row and column mod 4: the columns to the next dot of the screen door */
+static void wall_side(int s) {
+    struct WB { const BlitCap *k[WH_LV]; int nl, r0, r1, c0, c1, lo, rs[WH_LV]; const uint8_t *rp[WH_LV]; } bb[WH_MAX], *q;
+    int nb = 0, h, c, r, rmin = 1 << 30, rmax = -1, thr = 0, dith = 0, j, l;
+    const uint32_t *bs = NULL, *bd = NULL;
+    const uint8_t *inv = G.inv565, *lut = NULL;
+    for (h = 0; h < wh.n; h++) {
+        int i = wh.idx[h];
+        if (wh.side[h] != s || wh.c0[h] >= wh.c1[h] || wh.r0[h] >= wh.r1[h]) continue;
+        q = &bb[nb];
+        /* the strips that may show in this band: this one and those under it, the latest first */
+        for (q->nl = 0, j = i; j >= 1 && q->nl < WH_LV; j--)
+            if (ws[s][j].stamp == wh.stamp) q->k[q->nl++] = &ws[s][j].k;
+        q->lo = j;                                       /* (deeper ones: from j down, by the captures) */
+        q->r0 = wh.r0[h]; q->r1 = wh.r1[h]; q->c0 = wh.c0[h]; q->c1 = wh.c1[h];
+        for (l = 0; l < q->nl; l++) {
+            const BlitCap *k = q->k[l];
+            for (c = q->c0; c < q->c1; c++) wh_cu[l][c] = (int16_t)(c >= k->c0 && c < k->c1 ? cap_cu(k, c) : -1);
+            q->rs[l] = -1;
+        }
+        if (q->r0 < rmin) rmin = q->r0;
+        if (q->r1 > rmax) rmax = q->r1;
+        nb++;
+    }
+    if (!nb) return;
+    {
+        const BlitCap *k0 = bb[0].k[0];
+        dith = k0->dith;
+        thr = dith ? k0->a256 >> 4 : 16;
+        lut = k0->lut;
+        if (k0->mode == MODE_ALPHA && !dith) { blend_later(k0->a256); blend_need(); bs = bl_s; bd = bl_d; }
+    }
+    /* the screen door: from column c of row r the next column at a dot (4 when the row has none: never used) */
+    for (r = 0; r < 4; r++)
+        for (c = 0; c < 4; c++) {
+            int d;
+            for (d = 1; d <= 4 && !(bayer4[r][(c + d) & 3] < thr); d++) {}
+            wh_nd[r][c] = (uint8_t)(d > 4 ? 4 : d);
+        }
+    for (r = rmin; r < rmax; r++) {
+        uint8_t *d = T.pix + r * T.w;
+        const uint8_t *brow = bayer4[r & 3], *nd = wh_nd[r & 3];
+        static int16_t holes[2048];
+        int c1st, nh;
+        if (!(brow[0] < thr || brow[1] < thr || brow[2] < thr || brow[3] < thr)) continue;
+        for (h = 0; h < nb; h++) {
+            const int ce = (q = &bb[h])->c1;
+            const uint8_t *rp0;
+            const int16_t *cu = wh_cu[0];
+            if (r < q->r0 || r >= q->r1) continue;
+            c1st = q->c0;
+            if (!(brow[c1st & 3] < thr)) c1st += nd[c1st & 3];
+            /* its own strip first (most dots), the holes after */
+            {
+                const BlitCap *k = q->k[0];
+                q->rs[0] = r;
+                rp0 = q->rp[0] = r >= k->r0 && r < k->r1 ? cap_row(k, r) : NULL;
+            }
+            nh = 0;
+            if (rp0) {
+                if (bs) {
+                    for (c = c1st; c < ce; c += nd[c & 3]) {
+                        const int u = cu[c];
+                        uint8_t p;
+                        if (u < 0 || !(p = rp0[u])) { holes[nh++] = (int16_t)c; continue; }
+                        if (lut) p = lut[p];
+                        {
+                            const uint32_t v = bs[p] + bd[d[c]];
+                            d[c] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                        }
+                    }
+                } else if (lut) {
+                    for (c = c1st; c < ce; c += nd[c & 3]) {
+                        const int u = cu[c];
+                        uint8_t p;
+                        if (u < 0 || !(p = rp0[u])) { holes[nh++] = (int16_t)c; continue; }
+                        d[c] = lut[p];
+                    }
+                } else {
+                    for (c = c1st; c < ce; c += nd[c & 3]) {
+                        const int u = cu[c];
+                        uint8_t p;
+                        if (u < 0 || !(p = rp0[u])) { holes[nh++] = (int16_t)c; continue; }
+                        d[c] = p;
+                    }
+                }
+            } else for (c = c1st; c < ce; c += nd[c & 3]) holes[nh++] = (int16_t)c;
+            while (nh > 0) {
+                uint8_t p = 0;
+                c = holes[--nh];
+                for (l = 1; l < q->nl; l++) {
+                    const int u = wh_cu[l][c];
+                    if (u < 0) continue;
+                    if (q->rs[l] != r) {
+                        const BlitCap *k = q->k[l];
+                        q->rs[l] = r;
+                        q->rp[l] = r >= k->r0 && r < k->r1 ? cap_row(k, r) : NULL;
+                    }
+                    if (q->rp[l] && (p = q->rp[l][u]) != 0) break;
+                }
+                if (!p && q->nl == WH_LV)
+                    for (j = q->lo; j >= 1 && !p; j--) {
+                        const BlitCap *k = &ws[s][j].k;
+                        if (ws[s][j].stamp == wh.stamp && c >= k->c0 && c < k->c1 && r >= k->r0 && r < k->r1)
+                            p = cap_row(k, r)[cap_cu(k, c)];
+                    }
+                if (!p) continue;
+                if (lut) p = lut[p];
+                if (bs) {
+                    const uint32_t v = bs[p] + bd[d[c]];
+                    d[c] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                } else d[c] = p;
+            }
+        }
+    }
+}
+static void wall_down(void) {
+    PROF_PUSH(P_BLIT);
+    wall_side(0);
+    wall_side(1);
+    PROF_POP();
+    wh.n = 0;
+}
+static int asriel_wall(int spr, double sub, BlitArgs *b) {
+    double ax, wp, lo, hi;
+    int c0, c1, r0, r1, i, side, nk, j;
+    BlitCap *ks[64];
+    extern uint32_t g_frame;
+    if (!aw.init) {
+        int n;
+        aw.init = 1;
+        aw.spr = -1;
+        for (n = 0; n < G.nspr; n++)
+            if (G.spr[n].name && !strcmp(G.spr[n].name->s, "spr_asrielbg")) { aw.spr = n; break; }
+        aw_spr = aw.spr;                         /* (draw_sprite_general calls this only for that sprite from now on) */
+        aw.edge = find_object("obj_roundedge");
+        aw.fin = find_object("obj_afinal_body");
+    }
+    if (spr != aw.spr || spr < 0 || (unsigned)g_draw_inst->obj >= (unsigned)G.nobj) return 0;
+    if (g_draw_inst->obj == aw.fin) return g_lite ? asriel_final_wall_lite(spr, sub, b) : asriel_final_wall(spr, sub, b);
+    if (g_draw_inst->obj != aw.edge) return 0;
+    if (g_lite) return asriel_edge_lite(spr, sub, b);
+    if (!(b->alpha > 0) || !dzero(b->rot) || !(b->rt == 0) || !(b->rh >= G.spr[spr].h) || !(b->rw > 0)) return 0;
+    ax = fabs(b->xs);
+    if (!(ax > 0) || !(ax == fabs(b->ys)) || !(g_xs > 0) || !dbl_get_int(&ax, &i) || i < 1 || i >= 64) return 0;
+    wp = b->rw / ax;
+    if (!(wp > 0)) return 0;
+    side = b->xs < 0;
+    if (b->xs > 0) { lo = b->x; hi = b->x + wp; } else { lo = b->x - wp; hi = b->x; }
+    /* the band's target columns, as the blit rounds its own box: ceil(X - 0.5) */
+    {
+        const double X0 = lo * g_xs + g_xo - 0.5, X1 = hi * g_xs + g_xo - 0.5;
+        if (!(X0 > -30000 && X1 < 30000)) return 0;
+        c0 = iceil(X0);
+        c1 = iceil(X1);
+    }
+    ws[side][i].stamp = 0;
+    if (!wall_cap(spr, sub, b, &ws[side][i].k)) return 0;          /* (drawn as before) */
+    ws[side][i].stamp = g_frame + 1;
+    /* the strips under this one: this frame's of the same side, the latest first */
+    for (nk = 0, j = i; j >= 1; j--)
+        if (ws[side][j].stamp == g_frame + 1) ks[nk++] = &ws[side][j].k;
+    if (!wall_ok(ks, nk)) {
+        ws[side][i].stamp = 0;
+        return 0;
+    }
+    r0 = 0; r1 = T.h;
+    if (c0 < 0) c0 = 0;
+    if (c1 > T.w) c1 = T.w;
+    if (c1 > 2048) c1 = 2048;
+    if (gc_on) {
+        if (c0 < gc_x0) c0 = gc_x0;
+        if (c1 > gc_x1) c1 = gc_x1;
+        if (r0 < gc_y0) r0 = gc_y0;
+        if (r1 > gc_y1) r1 = gc_y1;
+    }
+    /* held with this frame's others (anything held before goes down first: the order of the calls) */
+    if (!(pc_on && pc_fn == wall_down && pc_t.pix == T.pix && pc_t.w == T.w && wh.stamp == g_frame + 1 && wh.n < WH_MAX)) {
+        gfx_flush();
+        wh.n = 0;
+        wh.stamp = g_frame + 1;
+        pc_t = T;
+        pc_fn = wall_down;
+        pc_on = 1;
+    }
+    wh.side[wh.n] = (uint8_t)side; wh.idx[wh.n] = (uint8_t)i;
+    wh.c0[wh.n] = (int16_t)c0; wh.c1[wh.n] = (int16_t)c1; wh.r0[wh.n] = (int16_t)r0; wh.r1[wh.n] = (int16_t)r1;
+    wh.n++;
+    return 1;
+}
 /* obj_afinal_body (the final form) draws each side's wall as three strips with the same destination, size and scale
- * (texture offsets side, side + 60, side + 120) at alpha 0.5: with -lite only the third is drawn, opaque.  A strip is
- * held back (the held copy's place: pc_on, drawn as before by gfx_flush when anything else draws or reads, or the frame
- * ends) until the third with its destination comes; then the two held are dropped.  Calls that do not come so are drawn
- * as before, in their order. */
+ * (texture offsets side, side + 60, side + 120) at alpha 0.5: with -lite each pixel once, by the third, else the second,
+ * else the first (the topmost with a texel there), as above.  A strip is held back (the held copy's place: pc_on, drawn
+ * as before by gfx_flush when anything else draws or reads, or the frame ends) until the third with its destination
+ * comes.  Calls that do not come so are drawn as before, in their order. */
 static struct { int n, spr; double sub; BlitArgs b[2]; uint64_t key[9]; double gxs, gys, gxo, gyo; } awp;
 static void awp_down(void) {
     /* (pc_down: T is the target the strips were held for; the view transform theirs too) */
@@ -4771,7 +5352,8 @@ static void awp_down(void) {
     }
     if (tr) gfx_set_transform(sxs, sys, sxo, syo);
 }
-static int asriel_final_wall(int spr, double sub, BlitArgs *b) {
+/* Scenery: Reduced (spec 082 as written): of each side's three strips only the third, opaque; the two held dropped */
+static int asriel_final_wall_lite(int spr, double sub, BlitArgs *b) {
     uint64_t key[9];
     if (!(b->alpha > 0) || !dzero(b->rot)) return 0;
     key[0] = dbits(b->x); key[1] = dbits(b->y); key[2] = dbits(b->xs); key[3] = dbits(b->ys); key[4] = dbits(b->rw);
@@ -4783,10 +5365,69 @@ static int asriel_final_wall(int spr, double sub, BlitArgs *b) {
         pc_on = 0;
         awp.n = 0;
         b->alpha = 1;
+        if (wall_lite2(spr, sub, b, -32768, 32767)) return 1;
         PROF_PUSH(P_SPRSETUP);
         draw_sprite_general_qw(spr, sub, b);
         PROF_POP();
         return 1;
+    }
+    gfx_flush();                                /* (whatever is held goes down first: the order of the calls) */
+    awp.n = 1;
+    awp.spr = spr;
+    awp.sub = sub;
+    awp.b[0] = *b;
+    memcpy(awp.key, key, sizeof key);
+    awp.gxs = g_xs; awp.gys = g_ys; awp.gxo = g_xo; awp.gyo = g_yo;
+    pc_t = T;
+    pc_fn = awp_down;
+    pc_on = 1;
+    return 1;
+}
+static int asriel_final_wall(int spr, double sub, BlitArgs *b) {
+    uint64_t key[9];
+    if (!(b->alpha > 0) || !dzero(b->rot)) return 0;
+    key[0] = dbits(b->x); key[1] = dbits(b->y); key[2] = dbits(b->xs); key[3] = dbits(b->ys); key[4] = dbits(b->rw);
+    key[5] = dbits(b->rh); key[6] = dbits(b->rt); key[7] = dbits(b->alpha); key[8] = (uint64_t)b->col << 32 | (uint32_t)spr;
+    if (pc_on && pc_fn == awp_down && awp.n && pc_t.pix == T.pix && !memcmp(awp.key, key, sizeof key) &&
+        dbits(sub) == dbits(awp.sub)) {
+        if (awp.n == 1) { awp.b[1] = *b; awp.n = 2; return 1; }
+        /* the third: the three put together (the held two captured with their transform, the current one) */
+        if (dbits(g_xs) == dbits(awp.gxs) && dbits(g_ys) == dbits(awp.gys) && dbits(g_xo) == dbits(awp.gxo) &&
+            dbits(g_yo) == dbits(awp.gyo)) {
+            static BlitCap kc[3];
+            BlitCap *ks[3];
+            int c0, c1, r0, r1;
+            if (wall_cap(spr, sub, b, &kc[0]) && wall_cap(awp.spr, awp.sub, &awp.b[1], &kc[1]) &&
+                wall_cap(awp.spr, awp.sub, &awp.b[0], &kc[2])) {
+                ks[0] = &kc[0]; ks[1] = &kc[1]; ks[2] = &kc[2];
+                if (wall_ok(ks, 3)) {
+                    pc_on = 0;                       /* (the two held: put together here) */
+                    awp.n = 0;
+                    c0 = kc[0].c0; c1 = kc[0].c1; r0 = kc[0].r0; r1 = kc[0].r1;
+                    if (kc[1].c0 < c0) c0 = kc[1].c0;
+                    if (kc[2].c0 < c0) c0 = kc[2].c0;
+                    if (kc[1].c1 > c1) c1 = kc[1].c1;
+                    if (kc[2].c1 > c1) c1 = kc[2].c1;
+                    if (kc[1].r0 < r0) r0 = kc[1].r0;
+                    if (kc[2].r0 < r0) r0 = kc[2].r0;
+                    if (kc[1].r1 > r1) r1 = kc[1].r1;
+                    if (kc[2].r1 > r1) r1 = kc[2].r1;
+                    if (gc_on) {
+                        if (c0 < gc_x0) c0 = gc_x0;
+                        if (c1 > gc_x1) c1 = gc_x1;
+                        if (r0 < gc_y0) r0 = gc_y0;
+                        if (r1 > gc_y1) r1 = gc_y1;
+                    }
+                    gfx_flush();
+                    PROF_PUSH(P_BLIT);
+                    wall_comp(ks, 3, c0, c1, r0, r1);
+                    PROF_POP();
+                    return 1;
+                }
+            }
+        }
+        gfx_flush();                                /* (the two held down as before; this one too) */
+        return 0;
     }
     gfx_flush();                                /* (whatever is held goes down first: the order of the calls) */
     awp.n = 1;
@@ -4968,9 +5609,69 @@ static void fill_fb_rect_body(double X0, double Y0, double X1, double Y1, uint8_
     fill_fb_box(iceil(X0 - 0.5), iceil(X1 - 0.5), iceil(Y0 - 0.5), iceil(Y1 - 0.5), ci, a256);
 }
 /* the pixel box [c0,c1) x [r0,r1) of a fill, in target pixels */
+/* Scenery: Reduced, spec 089 a: the two full-screen shadings - obj_mettattackgen's black rectangle (Mettaton's attacks)
+ * and the darkener of Undyne's fights (an obj_npc_marker with sprite 1084 over the whole screen) - are decoration:
+ * about the same share of the pixels is blackened in whole rows (those whose ls_rowpat is below the screen door's
+ * threshold: every other row at alpha 0.5, fewer while it fades in) instead of the screen door's checkerboard, a plain
+ * fill of the rows instead of masked words.  Only above the target row that shows room y 395: from there down (the HP
+ * line at room y ~400-420, the buttons at ~430-475, under the shading too) the exact screen door, in rows their digits
+ * break up.  Not while obj_upbox_pl or obj_upbox_new_pl exists (they can hurt and are drawn at the generator's
+ * depth); the darkener while obj_undyne_ex, obj_undyneboss or obj_ripoff_undyne exists (session A checked what is
+ * drawn under both in battle groups 40-100: nothing that can hurt; Sans's short obj_npc_marker with sprite 1084 is
+ * left alone).  Drawn at once only (an op drawn from dr.c's record: as before). */
+static const uint8_t ls_rowpat[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+/* obj_mettattackgen, obj_npc_marker, the two upboxes, obj_undyne_ex, obj_undyneboss, obj_ripoff_undyne */
+static int ls_obj[7] = {-2, -2, -2, -2, -2, -2, -2};
+static int __attribute__((noinline)) lite_shade(void) {
+    extern int dr_replaying;
+    const Instance *in = g_draw_inst;
+    if (dr_replaying) return 0;
+    if (ls_obj[0] == -2) {
+        ls_obj[0] = find_object("obj_mettattackgen");
+        ls_obj[1] = find_object("obj_npc_marker");
+        ls_obj[2] = find_object("obj_upbox_pl");
+        ls_obj[3] = find_object("obj_upbox_new_pl");
+        ls_obj[4] = find_object("obj_undyne_ex");
+        ls_obj[5] = find_object("obj_undyneboss");
+        ls_obj[6] = find_object("obj_ripoff_undyne");
+    }
+    if (in->obj < 0) return 0;
+    if (in->obj == ls_obj[0])
+        return !(ls_obj[2] >= 0 && inst_resolve_first(ls_obj[2])) && !(ls_obj[3] >= 0 && inst_resolve_first(ls_obj[3]));
+    if (in->obj == ls_obj[1] && in->sprite_index == 1084)
+        return (ls_obj[4] >= 0 && inst_resolve_first(ls_obj[4])) || (ls_obj[5] >= 0 && inst_resolve_first(ls_obj[5])) ||
+               (ls_obj[6] >= 0 && inst_resolve_first(ls_obj[6]));
+    return 0;
+}
 static void fill_fb_box(int c0, int c1, int r0, int r1, uint8_t ci, int a256) {
     int r, row_step = flowey_row_step();
     if (dr_dry) return;
+    if (__builtin_expect(g_lite != 0, 0) && a256 < 256 && g_draw_inst && lite_shade()) {
+        const int t = a256 >> 4;
+        if (g_null_render) return;
+        if (g_w200_xcov && !gc_on && c0 <= 0 && r0 <= 0 && c1 >= T.w && r1 >= T.h) w200_cover(c0, c1, r0, r1);
+        if (gc_on) {
+            if (r0 < gc_y0) r0 = gc_y0;
+            if (r1 > gc_y1) r1 = gc_y1;
+            if (c0 < gc_x0) c0 = gc_x0;
+            if (c1 > gc_x1) c1 = gc_x1;
+        }
+        if (r0 < 0) r0 = 0;
+        if (r1 > T.h) r1 = T.h;
+        if (c0 < 0) c0 = 0;
+        if (c1 > T.w) c1 = T.w;
+        if (r0 >= r1 || c0 >= c1) return;
+        gfx_flush();
+        {
+            /* the rows above the one that shows room y 395 (the HP line and the buttons below: hspan, the screen door
+             * or the blend as the whole-target layer gives them) */
+            const double yd = 395 * g_ys + g_yo;
+            const int rs = yd < (double)r0 ? r0 : yd >= (double)r1 ? r1 : (int)floor(yd);
+            for (r = r0; r < rs; r++) if (ls_rowpat[r & 15] < t) fill_run(T.pix + r * T.w + c0, ci, c1 - c0);
+            for (r = rs; r < r1; r++) hspan(r, c0, c1, ci, a256);
+        }
+        return;
+    }
     if (gc_on) {
         /* (dr.c) the fill restricted to the clip, every row drawn as it goes: the same pixels as the whole-target
          * remap / dither layer would give them there */

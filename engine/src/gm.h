@@ -806,7 +806,7 @@ static inline int inst_parked(const Instance *in) { return in->obj == g_park_obj
 /* ---- a handler family's variables, kept per instance (natives.c).  nv_v holds the entries of up to four variables
  * (NULL: the instance has none of that name) for the family `who`.  A table never loses an entry, and one that has
  * gained an entry, or been made anew, has another count or address: the entries are good while both are the same. */
-enum { NV_KNIFE = 1, NV_SHOT = 2, NV_HELIX = 3, NV_EMBER = 4 };
+enum { NV_KNIFE = 1, NV_SHOT = 2, NV_HELIX = 3, NV_EMBER = 4, NV_CFIRE = 5 };
 #define NV_TAG(who, in) ((who) << 20 | (in)->vars.n)
 static inline int nv_ok(const Instance *in, int who) { return in->nv_e0 == in->vars.e && in->nv_tag == NV_TAG(who, in); }
 /* the eye shots' (NV_SHOT): memorymode, size, active */
