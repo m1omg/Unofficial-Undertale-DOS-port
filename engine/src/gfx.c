@@ -125,7 +125,11 @@ uint32_t index_col(uint8_t i) { return pal_r[i] | (pal_g[i] << 8) | (pal_b[i] <<
  * depends on the alpha alone (the palette is fixed), so how many are kept changes no pixel; fading
  * bullets (the True Lab's) use 20+ alphas a frame, which made 4 kept tables rebuild every few blits */
 #define NBLEND 32
-static struct { int a; uint32_t use; uint32_t s[256], d[256]; } btab[NBLEND];
+/* (the tables made at the first blend - 64 KB the game's start keeps for an 8 MB PC: the 386 quality dithers most of
+ * its alphas; without the memory, one table made again for each alpha) */
+typedef struct { int a; uint32_t use; uint32_t s[256], d[256]; } BlendTab;
+static BlendTab *btab, btab1;
+static int nblend;
 static uint8_t bslot[257];        /* alpha -> its table + 1 (0: none; checked against btab[].a) */
 static uint32_t bclock;
 static const uint32_t *bl_s, *bl_d;
@@ -139,14 +143,18 @@ static inline void blend_later(int a) { bl_pend = a; }
 static inline void blend_need(void) { if (__builtin_expect(bl_pend >= 0, 0)) { int a = bl_pend; bl_pend = -1; blend_make(a); } }
 static void blend_make(int a) {
     int i, best = 0;
+    if (!btab) {
+        nblend = NBLEND;
+        if (!(btab = (BlendTab *)calloc(NBLEND, sizeof *btab))) { btab = &btab1; nblend = 1; }
+    }
     if ((unsigned)a <= 256 && bslot[a] && btab[bslot[a] - 1].a == a && btab[bslot[a] - 1].use) {
         i = bslot[a] - 1;
         btab[i].use = ++bclock; bl_s = btab[i].s; bl_d = btab[i].d;
         return;
     }
-    for (i = 0; i < NBLEND; i++)
+    for (i = 0; i < nblend; i++)
         if (btab[i].use && btab[i].a == a) { btab[i].use = ++bclock; bl_s = btab[i].s; bl_d = btab[i].d; return; }
-    for (i = 1; i < NBLEND; i++) if (btab[i].use < btab[best].use) best = i;
+    for (i = 1; i < nblend; i++) if (btab[i].use < btab[best].use) best = i;
     if ((unsigned)a <= 256) bslot[a] = (uint8_t)(best + 1);
     btab[best].a = a;
     btab[best].use = ++bclock;

@@ -45,37 +45,39 @@ static const char *const vnames[] = {
     "a", "aa", "ac", "acon", "active", "aligncon", "alpha", "amt", "ang", "angspeed", "anim", "animchoice",
     "animspeed", "animtimer", "ano", "answer", "answered", "ar_shake", "arf", "arm", "arm1", "arm2", "arm_v", "arml",
     "armlsprite", "armory", "armr", "armrot", "armrsprite", "arms", "armx", "army", "atext", "atext2", "b", "bb",
-    "bcon", "beam", "blend2", "blend3", "blk", "bmenuno", "boastmode", "bodyfader", "bodyimg", "bodyopen", "bodypic",
-    "boff", "booky", "booky2", "c", "canquit", "cc", "centerx", "centery", "charname", "checkhp", "cntr", "coff",
-    "col", "color", "con", "control_new_state", "control_pressed", "control_state", "correct", "counter", "cry",
-    "curgr", "curtype", "curx", "d", "darker", "darker_x", "darkmode", "dcon", "dd", "debug", "debug_r", "desperate",
-    "disappear", "dn", "dodraw", "down", "dr", "drawbinfo", "drawhp", "drawrect", "ds1", "ds2", "dsf", "edge",
-    "endface", "eye", "eyetimer", "face", "face_set", "facechange", "facechoice", "faceemotion", "faceno", "facetype",
-    "factor", "fade", "fadewhite", "fakeanim", "fall", "falpha", "finishedreading", "flag", "flash", "fog_alpha",
-    "fog_r", "frozen", "ftimer", "gen", "gg", "glove", "gloveang", "goalsize", "gold", "graze", "grchange", "grgr",
-    "growth", "growth2", "growth3", "h", "h0", "hairrot", "halt", "hand", "hand1pic", "hand2pic", "headpic", "heady",
-    "heartdead", "heel", "hh", "hp", "hpwrite", "ht_a", "ht_b", "ht_c", "htextscale", "hue", "huer", "hurt",
-    "hurtface", "i", "idealborder", "idle", "idle_time", "image", "inita", "introcon", "ioff", "j", "j_ch", "jt", "l",
+    "bbsiner", "bcon", "beam", "blend2", "blend3", "blk", "bmenuno", "boastmode", "bodyfader", "bodyimg", "bodyopen",
+    "bodypic", "boff", "booky", "booky2", "bt", "btimer", "burston", "c", "canquit", "cc", "centerx", "centery",
+    "charname", "checkhp", "cl", "cntr", "coff", "col", "col_o", "color", "con", "control_new_state",
+    "control_pressed", "control_state", "correct", "counter", "cry", "curgr", "curtype", "curx", "d", "dark",
+    "darkamt", "darker", "darker_x", "darkmode", "dcon", "dd", "debug", "debug_r", "desperate", "disappear", "dn",
+    "dodraw", "down", "dr", "drawbinfo", "drawhp", "drawrect", "ds1", "ds2", "dsf", "edge", "endface", "eye",
+    "eyetimer", "face", "face_set", "facechange", "facechoice", "faceemotion", "faceno", "facetype", "factor", "fade",
+    "fadewhite", "fakeanim", "fall", "falpha", "finishedreading", "flag", "flash", "fog_alpha", "fog_r", "frozen",
+    "ftimer", "gen", "gg", "glove", "gloveang", "goalsize", "gold", "graze", "grchange", "grgr", "growth", "growth2",
+    "growth3", "h", "h0", "hairrot", "halt", "hand", "hand1pic", "hand2pic", "headpic", "heady", "heartdead", "heel",
+    "hh", "hp", "hpwrite", "ht_a", "ht_b", "ht_c", "htextscale", "hue", "huer", "hurt", "hurtface", "i", "idealborder",
+    "idealrot", "idealx", "idealy", "idle", "idle_time", "image", "inita", "introcon", "ioff", "j", "j_ch", "jt", "l",
     "language", "lastx", "laugh", "laughtimer", "left", "legh", "legl", "leglh", "leglsprite", "legmode", "legr",
     "legrh", "legrsprite", "line", "ll", "loadtimer", "lside", "lsin", "lv", "magicfactor", "magicfactor2",
     "magicfactor3", "maxhp", "maximum", "maxnum", "md", "mega", "memorymode", "mettamt", "mnfight", "mode", "moveme",
     "movetype", "moving", "msg", "msin", "msin2", "msin3", "my_hp", "my_inv", "myalpha", "myblend", "mychar",
     "mycolor", "mydata", "myfight", "myfont", "myinteract", "myread", "myvapor", "myx", "myy", "noarm", "noleg",
-    "novel_armor", "nowy", "num", "o_o", "o_ob", "offangle", "offs", "offs2", "offv", "offv2", "offx", "offx2", "offy",
-    "offy2", "on", "onoff", "oo", "op", "originalstring", "osflavor", "ourang", "overnoiser", "pantsy", "parent",
-    "part", "partx", "party", "pause", "paused", "pauser", "pd", "phase", "plot", "pour", "prevgr", "ps", "psfx",
-    "purple", "purple2", "purpletime", "qno", "quit", "r", "r_al", "r_break", "r_siner", "radi", "radi_s", "radius",
-    "ratings", "ratingsy", "relx", "rely", "right", "rot", "rotbonus", "rotspeed", "rotto", "rotx", "roty", "rp",
-    "rpy", "rq", "rq_s", "rq_v", "rr", "rside", "rsin", "rspeed", "rx", "ry", "s", "s_f", "s_f2", "s_f3", "savetimer",
-    "sf", "shake", "shakeboy", "shaker", "shakify", "shoesy", "shudder", "side", "siner", "siner2", "sinerfactor",
-    "sineron", "sinert", "sinvalue", "size", "sizefactor", "slower", "snowx", "snowy", "soul_rescue", "spacing",
-    "spec", "spec_rtimer", "specialnormal", "ss", "ssx", "ssx2", "ssx3", "ssy", "started", "starx", "stary",
-    "stringpos", "stsp", "sv", "t", "target", "text_data_en", "text_data_ja", "textspeed", "thiscolor", "thisv",
-    "time", "timeloss", "trail", "try_down", "try_left", "try_right", "try_up", "tt", "turns", "turntimer", "turnturn",
-    "tvmode", "txtsize", "type", "typer", "u_gen", "ucon", "up", "vspacing", "vtext", "vtextscale", "vv", "w", "w0",
-    "wd", "width", "word", "wp", "writingx", "writingxend", "writingy", "ww", "x1", "x2", "x_color", "xbonus", "xoffl",
-    "xoffr", "xox", "xprev", "xr", "xx", "y1", "y2", "ybonus", "yoff", "yoff2", "yoffl", "yoffr", "yoy", "yprev",
-    "ysin", "ysin2", "ysin3", "yy",
+    "novel_armor", "nowy", "num", "nx_factor", "ny_factor", "o_o", "o_ob", "offangle", "offs", "offs2", "offv",
+    "offv2", "offx", "offx2", "offy", "offy2", "on", "onoff", "oo", "op", "originalstring", "osflavor", "ourang",
+    "overnoiser", "pantsy", "parent", "part", "partx", "party", "pause", "paused", "pauser", "pd", "phase", "plot",
+    "pour", "prevgr", "ps", "psfx", "purple", "purple2", "purpletime", "qno", "quit", "r", "r_al", "r_break",
+    "r_siner", "radi", "radi_s", "radius", "ratings", "ratingsy", "relx", "rely", "right", "rot", "rotbonus",
+    "rotspeed", "rotto", "rotx", "roty", "rp", "rpy", "rq", "rq_s", "rq_v", "rr", "rr2", "rside", "rsin", "rspeed",
+    "rx", "ry", "s", "s_f", "s_f2", "s_f3", "savetimer", "sf", "shake", "shakeboy", "shaker", "shakify", "shoesy",
+    "shudder", "side", "siner", "siner2", "sinerfactor", "sineron", "sinert", "sinvalue", "size", "sizefactor", "skip",
+    "slower", "snowx", "snowy", "soul_rescue", "spacing", "spec", "spec_rtimer", "specialnormal", "ss", "ssx", "ssx2",
+    "ssx3", "ssy", "started", "starx", "stary", "stringpos", "stsp", "sv", "t", "target", "terminal", "text_data_en",
+    "text_data_ja", "textspeed", "thiscolor", "thisv", "time", "timeloss", "trail", "try_down", "try_left",
+    "try_right", "try_up", "tt", "turns", "turntimer", "turnturn", "tvmode", "txtsize", "type", "typer", "u_gen",
+    "ucon", "up", "vspacing", "vtext", "vtextscale", "vv", "w", "w0", "wd", "width", "word", "wp", "writingx",
+    "writingxend", "writingy", "ww", "x1", "x2", "x_color", "xbonus", "xnow", "xoffl", "xoffr", "xox", "xprev", "xr",
+    "xx", "xxa", "xxb", "xxx", "y1", "y2", "ybonus", "ynow", "yoff", "yoff2", "yoffl", "yoffr", "yoy", "yprev", "ysin",
+    "ysin2", "ysin3", "yy", "yya", "yyb", "yyy",
 };
 #define NVNAMES ((int)(sizeof vnames / sizeof vnames[0]))
 static int vslots[NVNAMES][3];
@@ -5814,6 +5816,292 @@ static int native_answernodule_draw(Instance *self) {
     return 1;
 }
 
+/* ------------------------------------------------------------ spec 100: obj_gasterblaster, Draw (Sans's Gaster Blasters)
+ * The blaster's whole behaviour, as the VM does it: the skull, the approach (floor steps and nudges), the turn, the
+ * mouth, and while firing the speed, the beam's size and fade, its three lines, its four random numbers and its eight
+ * collision_line tests against the heart (each hit the parent's event_user(7)).  The first firing frame (btimer 0:
+ * obj_sansb's p_beam, the shaker made) is the VM's. */
+enum { GB_CON, GB_SKIP, GB_PAUSE, GB_IDEALX, GB_IDEALY, GB_IDEALROT, GB_BT, GB_BTIMER, GB_FADE, GB_TERMINAL, GB_BB, GB_BBSINER,
+       GB_COLO, GB_N };
+enum { GN_XX, GN_YY, GN_RR, GN_RR2, GN_XXX, GN_YYY, GN_XXA, GN_YYA, GN_XXB, GN_YYB, GN_NXF, GN_NYF, GN_CL, GN_N };
+static struct { int init, ok, k[GB_N], n[GN_N], o_heart; BuiltinFn ldx, ldy, cline; } gbl;
+static inline double gb_v(Instance *self, int i) { return ivar(self, gbl.k[i])->r; }
+static inline void gb_set(Instance *self, int i, double d) { ivar(self, gbl.k[i])->r = d; }
+/* image_angle toward idealrot: the third of the way (floored), a nudge, the snap */
+static void gb_turn(Instance *self) {
+    static const double d3 = 3;
+    const double ir = gb_v(self, GB_IDEALROT);
+    double a = self->image_angle;
+    a = a + floor((ir - a) / d3);
+    if (num_lt(&a, &ir)) a = a + 1;
+    if (num_gt(&a, &ir)) a = a - 1;
+    { const double d = fabs(a - ir); if (num_lt(&d, &d3)) a = ir; }
+    self->image_angle = a;
+}
+/* x and y toward idealx and idealy (2a-2c) */
+static void gb_approach(Instance *self) {
+    static const double d3 = 3;
+    const double ix = gb_v(self, GB_IDEALX), iy = gb_v(self, GB_IDEALY);
+    double x = self->x, y = self->y, d;
+    x = x + floor((ix - x) / d3);
+    y = y + floor((iy - y) / d3);
+    if (num_lt(&x, &ix)) x = x + 1;
+    if (num_lt(&y, &iy)) y = y + 1;
+    if (num_gt(&x, &ix)) x = x - 1;
+    if (num_gt(&y, &iy)) y = y - 1;
+    d = fabs(x - ix); if (num_lt(&d, &d3)) x = ix;
+    d = fabs(y - iy); if (num_lt(&d, &d3)) y = iy;
+    self->x = x; self->y = y;
+}
+static inline void gb_alarm4(Instance *self, double v) { RValue t = rv_real(v); bvar_set(self, BV_alarm, 4, &t); }
+static int native_gasterblaster_draw(Instance *self) {
+    static const char *const nm[GB_N] = {"con", "skip", "pause", "idealx", "idealy", "idealrot", "bt", "btimer", "fade",
+                                         "terminal", "bb", "bbsiner", "col_o"};
+    static const char *const nn[GN_N] = {"xx", "yy", "rr", "rr2", "xxx", "yyy", "xxa", "yya", "xxb", "yyb", "nx_factor",
+                                         "ny_factor", "cl"};
+    static const double d01 = 0.1, d001 = 0.01, d4 = 4, d5 = 5, d7 = 7, d2 = 2, d35 = 35, d08 = 0.8, d15 = 1.5, d125 = 1.25,
+                        d90 = 90, d70 = 70, d1000 = 1000, d50 = 50, d60 = 60, d6 = 6;
+    RValue *e;
+    double con;
+    int k;
+    if (!gbl.init) {
+        gbl.init = 1;
+        gbl.ok = 1;
+        for (k = 0; k < GB_N; k++) if ((gbl.k[k] = key_of(nm[k])) < 0) gbl.ok = 0;
+        for (k = 0; k < GN_N; k++) if ((gbl.n[k] = key_of(nn[k])) < 0) gbl.ok = 0;
+        gbl.o_heart = find_object("obj_heart");
+        gbl.ldx = builtin_lookup("lengthdir_x"); gbl.ldy = builtin_lookup("lengthdir_y"); gbl.cline = builtin_lookup("collision_line");
+        if (gbl.o_heart != 744 || !gbl.ldx || !gbl.ldy || !gbl.cline) gbl.ok = 0;
+    }
+    if (!gbl.ok) return 0;
+    for (k = 0; k < GB_N; k++) if (!real_var(self, gbl.k[k], &e)) return 0;
+    con = gb_v(self, GB_CON);
+    if (num_eq(&con, &d7) && num_is0(&ivar(self, gbl.k[GB_BTIMER])->r)) return 0;      /* (the first firing frame: the VM's) */
+    /* 1: the skull */
+    if (!g_null_render)
+        draw_sprite_ext(self->sprite_index, bi_sub(self, self->image_index), self->x, self->y, self->image_xscale,
+                        self->image_yscale, self->image_angle, (uint32_t)self->image_blend & 0xFFFFFF, self->image_alpha);
+    /* 2, 3: the approach (3: and the turn) */
+    if (num_is1(&con) && num_is0(&ivar(self, gbl.k[GB_SKIP])->r)) {
+        gb_approach(self);
+        {
+            const double dx = fabs(self->x - gb_v(self, GB_IDEALX)), dy = fabs(self->y - gb_v(self, GB_IDEALY));
+            if (num_lt(&dx, &d01) && num_lt(&dy, &d01)) { gb_set(self, GB_CON, 2); gb_alarm4(self, 2); }
+        }
+    }
+    con = gb_v(self, GB_CON);
+    if (num_is1(&con) && num_is1(&ivar(self, gbl.k[GB_SKIP])->r)) {
+        gb_approach(self);
+        gb_turn(self);
+        {
+            const double dx = fabs(self->x - gb_v(self, GB_IDEALX)), dy = fabs(self->y - gb_v(self, GB_IDEALY)),
+                         da = fabs(gb_v(self, GB_IDEALROT) - self->image_angle);
+            if (num_lt(&dx, &d01) && num_lt(&dy, &d01) && num_lt(&da, &d001)) { gb_set(self, GB_CON, 4); gb_alarm4(self, gb_v(self, GB_PAUSE)); }
+        }
+    }
+    /* 4 - 6 */
+    con = gb_v(self, GB_CON);
+    {
+        static const double d3 = 3;
+        if (num_eq(&con, &d3)) {
+            gb_turn(self);
+            { const double da = fabs(gb_v(self, GB_IDEALROT) - self->image_angle);
+              if (num_lt(&da, &d001)) { gb_set(self, GB_CON, 4); gb_alarm4(self, gb_v(self, GB_PAUSE)); } }
+        }
+    }
+    con = gb_v(self, GB_CON);
+    if (num_eq(&con, &d5)) { gb_set(self, GB_CON, 6); gb_alarm4(self, 4); }
+    con = gb_v(self, GB_CON);
+    if (num_eq(&con, &d6)) self->image_index = self->image_index + 1;
+    /* 7: firing */
+    con = gb_v(self, GB_CON);
+    if (num_eq(&con, &d7)) {
+        double bt, bb, xs2, a90, xx, yy, rr, rr2, xxx, yyy, xxa, yya, xxb, yyb, nxf, nyf, X, Y;
+        RValue t;
+        /* (the variables the event makes, in its order; cl where the tests make it) */
+        for (k = 0; k < GN_CL; k++) ivar_make(self, gbl.n[k]);
+        /* a */
+        if (num_eq(&self->image_index, &d4)) self->image_index = 5;
+        else if (num_eq(&self->image_index, &d5)) self->image_index = 4;
+        /* b */
+        inst_set_direction(self, gb_v(self, GB_IDEALROT) + d90);
+        /* c: btimer is not 0 here */
+        /* d */
+        gb_set(self, GB_BTIMER, gb_v(self, GB_BTIMER) + 1);
+        if (num_lt(&ivar(self, gbl.k[GB_BTIMER])->r, &d5)) {
+            inst_set_speed(self, *inst_speed(self) + 1);
+            gb_set(self, GB_BT, gb_v(self, GB_BT) + floor((d35 * self->image_xscale) / d4));
+        } else inst_set_speed(self, *inst_speed(self) + d4);
+        /* e */
+        {
+            const double lim = d5 + gb_v(self, GB_TERMINAL);
+            if (num_gt(&ivar(self, gbl.k[GB_BTIMER])->r, &lim)) {
+                static const double d2b = 2;
+                gb_set(self, GB_BT, gb_v(self, GB_BT) * d08);
+                gb_set(self, GB_FADE, gb_v(self, GB_FADE) - d01);
+                g_draw_alpha = gb_v(self, GB_FADE);
+                if (!num_gt(&ivar(self, gbl.k[GB_BT])->r, &d2b)) inst_destroy(self, 1);      /* (the event goes on) */
+            }
+        }
+        /* f */
+        {
+            RValue sw, sh;
+            double xv = self->x, yv = self->y, lim;
+            bvar_get(self, BV_sprite_width, -1, &sw);
+            bvar_get(self, BV_sprite_height, -1, &sh);
+            lim = -sw.r; if (num_lt(&xv, &lim)) inst_set_speed(self, 0);
+            lim = tx_dbl(R.w) + sw.r; if (num_gt(&xv, &lim)) inst_set_speed(self, 0);
+            lim = tx_dbl(R.h) + sh.r; if (num_gt(&yv, &lim)) inst_set_speed(self, 0);
+            lim = -sh.r; if (num_lt(&xv, &lim)) inst_set_speed(self, 0);
+        }
+        /* g */
+        gb_set(self, GB_BBSINER, gb_v(self, GB_BBSINER) + 1);
+        bt = gb_v(self, GB_BT);
+        bb = (gm_trig(0, gb_v(self, GB_BBSINER) / d15) * bt) / d4;
+        gb_set(self, GB_BB, bb);
+        /* h - j */
+        xs2 = self->image_xscale / d2;
+        a90 = self->image_angle - d90;
+        xx = af_bi2(gbl.ldx, d70, a90) * xs2; re_set(self, gbl.n[GN_XX], xx);
+        yy = af_bi2(gbl.ldy, d70, a90) * xs2; re_set(self, gbl.n[GN_YY], yy);
+        { const double r1 = gm_random(d2), r2 = gm_random(d2); rr = r1 - r2; }
+        re_set(self, gbl.n[GN_RR], rr);
+        { const double r3 = gm_random(d2), r4 = gm_random(d2); rr2 = r3 - r4; }
+        re_set(self, gbl.n[GN_RR2], rr2);
+        xxx = af_bi2(gbl.ldx, d1000, a90); re_set(self, gbl.n[GN_XXX], xxx);
+        yyy = af_bi2(gbl.ldy, d1000, a90); re_set(self, gbl.n[GN_YYY], yyy);
+        /* k */
+        g_draw_color = 0xFFFFFF;
+        X = self->x; Y = self->y;
+        prim_line_width((X + xx) + rr, (Y + yy) + rr2, (X + xxx) + rr, (Y + yyy) + rr2, bt + bb, g_draw_color, g_draw_alpha);
+        /* l, m */
+        xxa = af_bi2(gbl.ldx, d50, a90) * xs2; re_set(self, gbl.n[GN_XXA], xxa);
+        yya = af_bi2(gbl.ldy, d50, a90) * xs2; re_set(self, gbl.n[GN_YYA], yya);
+        xxb = af_bi2(gbl.ldx, d60, a90) * xs2; re_set(self, gbl.n[GN_XXB], xxb);
+        yyb = af_bi2(gbl.ldy, d60, a90) * xs2; re_set(self, gbl.n[GN_YYB], yyb);
+        prim_line_width((X + xx) + rr, (Y + yy) + rr2, (X + xxa) + rr, (Y + yya) + rr2, bt / d2 + bb, g_draw_color, g_draw_alpha);
+        prim_line_width((X + xx) + rr, (Y + yy) + rr2, (X + xxb) + rr, (Y + yyb) + rr2, bt / d125 + bb, g_draw_color, g_draw_alpha);
+        /* n */
+        nxf = af_bi2(gbl.ldx, 1, self->image_angle); re_set(self, gbl.n[GN_NXF], nxf);
+        nyf = af_bi2(gbl.ldy, 1, self->image_angle); re_set(self, gbl.n[GN_NYF], nyf);
+        /* o: the eight tests (the beam's sides, then the other side) */
+        {
+            static const double d08b = 0.8;
+            const double fd = gb_v(self, GB_FADE);
+            if (num_is1(&ivar(self, gbl.k[GB_COLO])->r) && !num_lt(&fd, &d08b)) {
+                int side;
+                ivar_make(self, gbl.n[GN_CL]);
+                for (side = 0; side < 2; side++) {
+                    double cl;
+                    for (cl = 0; num_lt(&cl, &d4); cl = cl + 1) {
+                        const double btn = gb_v(self, GB_BT);
+                        const double ox = ((nxf * btn) / d2) * (cl / d4), oy = ((nyf * btn) / d2) * (cl / d4);
+                        RValue a[7], r = rv_real(0);
+                        re_set(self, gbl.n[GN_CL], cl);
+                        if (side == 0) {
+                            a[0] = rv_real((self->x + xx) - ox); a[1] = rv_real((self->y + yy) - oy);
+                            a[2] = rv_real((self->x + xxx) - ox); a[3] = rv_real((self->y + yyy) - oy);
+                        } else {
+                            a[0] = rv_real((self->x + xx) + ox); a[1] = rv_real((self->y + yy) + oy);
+                            a[2] = rv_real((self->x + xxx) + ox); a[3] = rv_real((self->y + yyy) + oy);
+                        }
+                        a[4] = rv_real(744); a[5] = rv_real(0); a[6] = rv_real(1);
+                        gbl.cline(&r, 7, a);
+                        if (r.type == VT_REAL && dbl_gt_half(&r.r)) {
+                            Handler *h = obj_handler(self->obj, EV_OTHER(OTHER_USER0 + 7));
+                            if (h) event_perform_handler(self, g_other, h);
+                        }
+                        rv_release(&r);
+                    }
+                    re_set(self, gbl.n[GN_CL], cl);
+                }
+            }
+        }
+        /* p, q */
+        if (num_is0(&ivar(self, gbl.k[GB_COLO])->r)) gb_set(self, GB_COLO, 1);
+        g_draw_alpha = 1;
+        (void)t;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 101: Mettaton NEO's body and the shading of Mettaton's attacks
+ * obj_mneo_body's Draw (siner, the wings, legs, arms, body and face, the shake's four random numbers; the white fade's
+ * frames are the VM's) and obj_mettattackgen's Draw (darkamt toward dark, the black at alpha darkamt - not drawn at
+ * alpha 0, where it changes no pixel). */
+enum { MN_PAUSE, MN_SINER, MN_BURSTON, MN_FADEWHITE, MN_SHAKE, MN_N };
+static struct { int init, ok, k[MN_N], xnow, ynow, g_face; } mnb;
+static int native_mneo_body_draw(Instance *self) {
+    static const char *const nm[MN_N] = {"pause", "siner", "burston", "fadewhite", "shake"};
+    static const double d2 = 2, d3 = 3, d6 = 6, d03 = 0.3, d05 = 0.5, d04 = 0.4, d005 = 0.05;
+    RValue *v[MN_N], *xn = NULL, *yn = NULL;
+    double x, y, sn, s3, s6, wa;
+    int k;
+    if (!mnb.init) {
+        mnb.init = 1;
+        mnb.ok = G.nspr > 597;
+        for (k = 0; k < MN_N; k++) if ((mnb.k[k] = key_of(nm[k])) < 0) mnb.ok = 0;
+        mnb.xnow = key_of("xnow"); mnb.ynow = key_of("ynow"); mnb.g_face = global_slot("faceemotion");
+        if (mnb.xnow < 0 || mnb.ynow < 0 || mnb.g_face < 0) mnb.ok = 0;
+    }
+    if (!mnb.ok) return 0;
+    for (k = 0; k < MN_N; k++) if (!real_var(self, mnb.k[k], &v[k])) return 0;
+    if (num_is1(&v[MN_FADEWHITE]->r) || g_globals[mnb.g_face].type != VT_REAL) return 0;
+    if (num_is1(&v[MN_SHAKE]->r) && (!real_var(self, mnb.xnow, &xn) || !real_var(self, mnb.ynow, &yn))) return 0;
+    /* 1 */
+    if (num_is0(&v[MN_PAUSE]->r)) v[MN_SINER]->r = v[MN_SINER]->r + 1; else v[MN_SINER]->r = 0;
+    x = self->x; y = self->y; sn = v[MN_SINER]->r;
+    s3 = gm_trig(0, sn / d3); s6 = gm_trig(0, sn / d6);
+    if (!g_null_render) {
+        /* 2 - 7 */
+        if (num_is1(&v[MN_BURSTON]->r)) {
+            wa = fabs(gm_trig(0, sn * d03)) * d05 + d04;
+            draw_sprite_ext(596, 0, x - 24, (y + 18) + s3 * 1, -2, 2, s6 * d2, 0xFFFFFF, wa);
+            draw_sprite_ext(596, 0, x + 28, (y + 18) + s3 * 1, 2, 2, -s6 * d2, 0xFFFFFF, wa);
+        }
+        draw_sprite_ext(597, 0, x, (y + 84) + 112, 2, d2 - s3 * d005, 0, 0xFFFFFF, 1);
+        draw_sprite_ext(594, 0, (x + 40) + s3 * d2, y + 40, 2, 2, s6 * d2, 0xFFFFFF, 1);
+        draw_sprite_ext(595, 0, (x - 26) - s3 * d2, y + 40, 2, 2, -s6 * d2, 0xFFFFFF, 1);
+        draw_sprite_ext(593, 0, x + 4, (y + 36) + s3 * d2, 2, 2, 0, 0xFFFFFF, 1);
+        draw_sprite_ext(592, bi_sub(self, g_globals[mnb.g_face].r), x, y + s3 * d3, 2, 2, 0, 0xFFFFFF, 1);
+    }
+    /* 8: fadewhite 1 is the VM's; 9 */
+    if (num_is1(&v[MN_SHAKE]->r)) {
+        const double r1 = gm_random(d2), r2 = gm_random(d2);
+        double r3, r4;
+        self->x = (xn->r + r1) - r2;
+        r3 = gm_random(d2); r4 = gm_random(d2);
+        self->y = (yn->r + r3) - r4;
+    }
+    return 1;
+}
+static struct { int init, ok, dark, darkamt, g_turn, fill; } mag;
+static int native_mettattackgen_draw(Instance *self) {
+    static const double d9 = 9, d05 = 0.5, d005 = 0.05;
+    RValue *dk, *da;
+    if (!mag.init) {
+        mag.init = 1;
+        mag.dark = key_of("dark"); mag.darkamt = key_of("darkamt"); mag.g_turn = global_slot("turntimer");
+        mag.fill = script_is("ossafe_fill_rectangle", 0x35C38ABBu) ? script_code("ossafe_fill_rectangle") : -1;
+        mag.ok = mag.dark >= 0 && mag.darkamt >= 0 && mag.g_turn >= 0 && mag.fill >= 0;
+    }
+    if (!mag.ok || !real_var(self, mag.dark, &dk) || !real_var(self, mag.darkamt, &da) || g_globals[mag.g_turn].type != VT_REAL)
+        return 0;
+    if (!num_gt(&g_globals[mag.g_turn].r, &d9)) dk->r = 0;                         /* 1 */
+    if (num_is1(&dk->r) && num_lt(&da->r, &d05)) da->r = da->r + d005;          /* 2 */
+    if (num_is0(&dk->r) && num_gt(&da->r, &d_zero)) da->r = da->r - d005;
+    g_draw_alpha = da->r;                                                         /* 3 */
+    g_draw_color = 0;
+    if (dbits(da->r) << 1) {
+        RValue a[4], r = rv_real(0);
+        a[0] = rv_real(-20); a[1] = rv_real(-20); a[2] = rv_real(999); a[3] = rv_real(999);
+        vm_run(mag.fill, self, g_other, 4, a, &r);
+        rv_release(&r);
+    }
+    g_draw_alpha = 1;
+    return 1;
+}
+
 /* ------------------------------------------------------------ spec 065: the script textdata_ja, deferred until it is used
  * The Japanese text table (16,455 entries) is filled at start-up and read only in Japanese: its map is made lazy
  * instead (bi_ds.c fills it by running the script when the map is first used). */
@@ -5952,6 +6240,9 @@ void natives_init(void) {
         {"obj_asgoreb_body", EV_DRAW, 0xC47C50FBu, native_asgoreb_body_draw},
         {"obj_purplegradienter", EV_DRAW, 0x2BA52477u, native_purplegradienter_draw},
         {"obj_answernodule", EV_DRAW, 0x040D529Bu, native_answernodule_draw},
+        {"obj_gasterblaster", EV_DRAW, 0xC8BFBD2Cu, native_gasterblaster_draw},
+        {"obj_mneo_body", EV_DRAW, 0xC9FB9D0Bu, native_mneo_body_draw},
+        {"obj_mettattackgen", EV_DRAW, 0xF64B4960u, native_mettattackgen_draw},
         {"obj_afterimage_asriel", EV_DRAW, 0x75617A57u, native_afterimage_draw},
         {"obj_ultimatrail", EV_DRAW, 0x88F8E0BEu, native_ultimatrail_draw},
         {"obj_ultimabullet", EV_STEP, 0x4E59A8C1u, native_ultimabullet_step},

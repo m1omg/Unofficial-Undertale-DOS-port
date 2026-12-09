@@ -95,6 +95,7 @@ static uint8_t *dr_base;            /* the frame ops draw into (g_fb320; a scrat
 static int dr_rest;                 /* frames still drawn at once */
 static int dr_bad;                  /* frames in a row not worth it */
 static int dr_rests;                /* rests in a row (each one longer) */
+static int dr_heavy;                /* recorded frames in a row that drew more than whole (dr_frame_end) */
 static int rep_last, rep_ops;       /* the last compared frame's ops drawn again, and its ops */
 static int fr_unmatched;            /* compare(): this frame's ops without a match */
 #define DR_REST 30
@@ -2707,7 +2708,7 @@ static void lay_copy(const uint64_t *m, int y0, int y1) {
 }
 void dr_room_change(void) {
     int k;
-    PREV->valid = 0; CUR->valid = 0; dr_rest = 0; dr_rests = 0; dr_bad = 0;
+    PREV->valid = 0; CUR->valid = 0; dr_rest = 0; dr_rests = 0; dr_bad = 0; dr_heavy = 0;
     { extern void gfx_fb320_home(void); gfx_fb320_home(); }
     base_n = 0;
     if (base_pix) { free(base_pix); base_pix = NULL; }
@@ -3126,6 +3127,13 @@ void dr_frame_end(void) {
     st_replayed += (unsigned long)replayed;
     if (cmp) { rep_last = replayed; rep_ops = B->n; }
     else rep_last = rep_ops = 0;
+    /* (round 11) a battle whose recorded frames cost more op draws than drawing them whole - each op drawn again in
+     * several of the changed rectangles: Lost Souls' ring of ~120 fire bullets (rip90: 28 rectangles, 1.8 draws an op;
+     * the DOS harness drew that window 17 ms a frame faster at once, Undyne the Undying's 3 ms).  Three such frames in
+     * a row rest the recording as above (the pixels are the same either way). */
+    if (cmp && cells && g_dr_opt == 1 && !g_dr_relax && gfx_room_battle() && B->n > 32 && st_draws_frame * 2 > B->n * 3) {
+        if (++dr_heavy >= 3) { dr_rest = DR_REST << (2 * dr_rests); dr_heavy = 0; if (dr_rests < 3) dr_rests++; }
+    } else if (cmp) dr_heavy = 0;
     if (g_dr_check && !fr_full) {
         /* the same ops drawn whole over the last frame, as drawing at once would have: the same target pixels? */
         static unsigned long bad;
