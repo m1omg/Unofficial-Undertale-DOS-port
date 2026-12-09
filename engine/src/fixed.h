@@ -4,6 +4,7 @@
  * integer operations instead.  Every helper either gives the exact answer or says it cannot. */
 #ifndef FIXED_H
 #define FIXED_H
+#include <stdlib.h>
 /* UT_FIXED_PATHS: use the integer shortcuts.  They pay off without a co-processor (UTNOFPU.EXE)
  * and on real 387s, but DOSBox charges one cycle per x87 instruction, where they lose: the x87
  * build keeps its double code.  The Linux test build uses them, so the tours keep checking them
@@ -238,17 +239,18 @@ static inline int dint(double v, int *out) {
  * same values, and a negative angle the sine negated, as isc_sincos_deg does it.  0 for other angles.  (Glyde's shots
  * turn by whole degrees: ~140 new transforms a frame, each a Taylor series of ~20 128-bit products) */
 static int isc_sincos_whole(double rot, int64_t *s62, int64_t *c62) {
-    static int64_t ts[360], tc[360];
-    static uint8_t have[360];
+    /* (the table made at its first use: 6.39) */
+    static struct { int64_t ts[360], tc[360]; uint8_t have[360]; } *t;
     int d, a;
     if (!dint(rot, &d) || d <= -4096 || d >= 4096) return 0;
+    if (!t && !(t = calloc(1, sizeof *t))) return 0;
     a = (d < 0 ? -d : d) % 360;
-    if (!have[a]) {
-        if (!isc_sincos_deg((double)a, &ts[a], &tc[a])) return 0;
-        have[a] = 1;
+    if (!t->have[a]) {
+        if (!isc_sincos_deg((double)a, &t->ts[a], &t->tc[a])) return 0;
+        t->have[a] = 1;
     }
-    *s62 = d < 0 ? -ts[a] : ts[a];
-    *c62 = tc[a];
+    *s62 = d < 0 ? -t->ts[a] : t->ts[a];
+    *c62 = t->tc[a];
     return 1;
 }
 #endif

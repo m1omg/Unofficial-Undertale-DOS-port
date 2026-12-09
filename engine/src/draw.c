@@ -501,7 +501,11 @@ Instance *g_draw_inst;      /* the instance whose Draw event runs (ffast.c: what
  * decorate a room (glows, cogs, light strips, conveyor belts' moving stripes, drifting sparks, the fake water): each
  * instance's picture is made again only every `frames` game frames (255: once, while the view stands), and in between
  * its last one is kept (dr.c dr_reissue).  Their Draw events run every frame all the same, without drawing: the game's
- * state is identical to without -lite.  `alpha`: its sprites are drawn at that steady alpha (of 255). */
+ * state is identical to without -lite.  `alpha`: its sprites are drawn at that steady alpha (of 255).
+ * `frames` 254: never drawn (its Draw event runs without drawing); 253: one instance in two drawn, those of even
+ * instance id - the others' Draw events run without drawing.  (Round 8: Asriel's afterimages, obj_afterimage_asriel -
+ * one made a frame, each a copy of his body fading over 23 frames, translucent: ~1.3 ms each on a 386 with a 387,
+ * 30 ms a frame of asr255's 117; one in two: the trail as long, its copies two frames apart) */
 uint8_t *g_lite_hold, *g_lite_alpha;        /* by object; NULL without -lite */
 uint8_t *g_lite_plain;                      /* by object: its own sprite drawn upright and solid or not at all (below) */
 int g_lite_dust = 2;                        /* -litedust N: with -lite, one dust particle in 2^N drawn (build_list); 0 all */
@@ -527,6 +531,7 @@ static const struct { const char *name; uint8_t frames, alpha; } lite_hold_tab[]
     {"obj_fakewatershadowl", 15, 0}, {"obj_fakewatershadowm", 15, 0}, {"obj_fakewatershadowr", 15, 0},
     {"obj_elevatorgem", 15, 0}, {"obj_darktotem_anim", 15, 0}, {"obj_hearthflame", 6, 0},
     {"obj_kitchenforcefield", 15, 0}, {"obj_mttfountain", 10, 0}, {"obj_icecavewall", 15, 0},
+    {"obj_afterimage_asriel", 253, 0},
 };
 /* What -lite does with an object's own sprite (gfx.c draw_sprite_inst), g_lite_plain's bits:
  *   1 steam upright & solid when alpha >= 0.5, else dropped
@@ -644,7 +649,8 @@ static int lite_hold_draw(Instance *in) {
 }
 static void __attribute__((noinline)) draw_instance_lite(Instance *in) {
     if ((unsigned)in->obj < (unsigned)G.nobj && g_lite_hold[in->obj]) {
-        if (g_lite_hold[in->obj] == 254) {
+        const int p = g_lite_hold[in->obj];
+        if (p == 254 || (p == 253 && (in->id & 1))) {
             extern int g_null_render;
             int nr = g_null_render;
             g_null_render = 1;
@@ -652,7 +658,7 @@ static void __attribute__((noinline)) draw_instance_lite(Instance *in) {
             g_null_render = nr;
             return;
         }
-        if (lite_hold_draw(in)) return;
+        if (p != 253 && lite_hold_draw(in)) return;
     }
     draw_instance_body(in);
 }
@@ -663,8 +669,12 @@ static void draw_instance(Instance *in) {
     if (--g_pump_countdown < 0) audio_pump_mid();   /* main.c: feed the sound card in a slow frame */
     PROF_PUSH(P_INST);
     g_draw_inst = in;
-    if (__builtin_expect(g_lite_hold != NULL, 0)) draw_instance_lite(in);
-    else draw_instance_body(in);
+    if (__builtin_expect(g_lite_hold != NULL, 0)) {
+        extern int gfx_walls_obj(void);
+        extern void gfx_walls_done(void);
+        draw_instance_lite(in);
+        if (in->obj == gfx_walls_obj()) gfx_walls_done();          /* (gfx.c: Asriel's walls every other frame) */
+    } else draw_instance_body(in);
     g_draw_inst = NULL;
     PROF_POP();
 }

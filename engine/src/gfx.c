@@ -396,11 +396,14 @@ static const uint8_t *tint_lut_m(uint32_t col, const uint32_t *mask) {
 }
 static const uint8_t *tint_lut(uint32_t col) { return tint_lut_m(col, tint_all); }
 /* the palette indices an image holds (a static one: GFX.DAT's), kept by its id in 1024 slots */
-static struct { int gid1; uint32_t m[8]; } gused[1024];
+/* (6.39: the tables of round 7 made at their first use, as 6.24 did for the big ones - not in every room's memory on an
+ * 8 MB PC; if one cannot be made, the path drawn before it, the same pictures) */
+static struct GUsed { int gid1; uint32_t m[8]; } *gused;
 static const uint32_t *gfx_used(int gid, const uint8_t *pix, int w, int h) {
-    typeof(&gused[0]) e;
+    struct GUsed *e;
     int n;
     if (gid < 0 || gid >= gfx_static || !pix) return tint_all;
+    if (!gused && !(gused = (struct GUsed *)calloc(1024, sizeof *gused))) return tint_all;   /* (all entries: as before) */
     e = &gused[gid & 1023];
     if (e->gid1 != gid + 1) {
         memset(e->m, 0, sizeof e->m);
@@ -2547,13 +2550,14 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
             const uint8_t *lt = lut ? lut : idmap;
             const uint32_t *bs = bl_s, *bd = bl_d;
             const uint8_t *inv = G.inv565;
-            static int rowo[2048];                           /* iv * w for the rows the walk can reach */
+            static int *rowo;                                /* iv * w for the rows the walk can reach (made once) */
             RotWalk W;
             RotWalkA WA;
             while (m24 < (uint32_t)(n + nrow) + 12) m24 <<= 1;
             mask24 = ((1u << F) - 1) & ~(2 * m24 - 1);
             U1 = nu < cap ? (int32_t)(nu << F) + 2 * (int32_t)m24 : (int32_t)(cap << F);
             V1 = nv < cap ? (int32_t)(nv << F) + 2 * (int32_t)m24 : (int32_t)(cap << F);
+            if (!rowo && !(rowo = (int *)malloc(2048 * sizeof *rowo))) return 0;   /* (the double code's) */
             for (k = 0, c = 0; k < (int)(nv < cap ? nv : cap); k++, c += w) rowo[k] = c;
             for (k = 0; k < (int)(nv < cap ? nv : cap); k++) rw_rowp[k] = src + rowo[k];
             W.su = su; W.sv = sv; W.mask = mask24; W.F = (unsigned)F; W.map = map; W.jt = NULL;
@@ -2845,9 +2849,10 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
             const int64_t VLO = (int64_t)((uint64_t)(int64_t)iv0 << 32) - RMRG, VHI = (int64_t)((uint64_t)(int64_t)iv1 << 32) + RMRG;
             int64_t ua = U, va = V, ue = U, ve = V;
             int ca = 0, ce = 0;
-            static int rowo32[2048];                         /* iv * w (no multiplication a pixel: imul is 9-38 clocks) */
-            const int haverow = nv <= 2048;
-            if (haverow) for (c = 0; c < (int)nv; c++) rowo32[c] = c * w;
+            static int *rowo32;                              /* iv * w (no multiplication a pixel: imul is 9-38 clocks) */
+            const int haverow = nv <= 2048 && (rowo32 || (rowo32 = (int *)malloc(2048 * sizeof *rowo32)));
+            int *const ro32 = rowo32;                        /* (in a local: the loop below kept loading it) */
+            if (haverow) for (c = 0; c < (int)nv; c++) ro32[c] = c * w;
 #define RIN64(a, b) ((a) >= ULO && (a) < UHI && (b) >= VLO && (b) < VHI)
             for (r = r0; r < r1; r++, ua += sur, va += svr, ue += sur, ve += svr) {
                 uint8_t *dst = T.pix + r * T.w + c0;
@@ -2898,7 +2903,7 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
                         iv = (unsigned)((int32_t)(vv >> 32) - iv0);
                         ROTCHK(c0 + c, r, iu < nu && iv < nv, iu, iv);
                         if (iu >= nu || iv >= nv) continue;
-                        p = haverow ? src[rowo32[iv] + iu] : src[iv * w + iu];
+                        p = haverow ? src[ro32[iv] + iu] : src[iv * w + iu];
                     }
                     if (!p) continue;
                     if (opq) dst[c] = map[p];
@@ -4945,7 +4950,7 @@ static struct { int init, spr, edge, fin; } aw;
  *   texels on the odd row below as well (wall_lite2). */
 static int asriel_final_wall(int spr, double sub, BlitArgs *b);
 static int asriel_final_wall_lite(int spr, double sub, BlitArgs *b);
-static int wall_lite2(int spr, double sub, const BlitArgs *b, int c0, int c1);
+static int wall_lite2(int spr, double sub, const BlitArgs *b, int c0, int c1, int *box);
 /* blit b of spr captured (1), or 0 (it lands nowhere, or not by the axis-aligned path) */
 static int wall_cap(int spr, double sub, const BlitArgs *b, BlitCap *k) {
     k->ok = 0;
@@ -4972,7 +4977,10 @@ static inline const uint8_t *cap_row(const BlitCap *k, int r) {
 /* the target pixels [c0, c1) x [r0, r1), each from the first of ks[0..nk) (the topmost first) whose blit covers it, has
  * a texel there that is not 0 and writes it there (a dot of the screen door when dithered), as that blit writes it.
  * The strips are alpha blits of one alpha or opaque ones (wall_ok) */
-static int16_t wc_cu[3][2048];
+/* (the composition's tables sized for a target up to WALL_W wide - battles are 320 or 640 - and static: a fixed address
+ * in the innermost loops; made at the first use, through a pointer, they cost asr255d 7.7 ms, the default game's) */
+#define WALL_W 640
+static int16_t wc_cu[3][WALL_W];
 static void wall_comp(BlitCap *const *ks, int nk, int c0, int c1, int r0, int r1) {
     const BlitCap *k0 = ks[0];
     const int dith = k0->dith, thr = dith ? k0->a256 >> 4 : 16;
@@ -4981,7 +4989,7 @@ static void wall_comp(BlitCap *const *ks, int nk, int c0, int c1, int r0, int r1
     int r, c, j, d1;
     uint8_t nd[4][4];
     if (nk > 3) nk = 3;
-    if (c1 - c0 > 2048) c1 = c0 + 2048;
+    if (c1 - c0 > WALL_W) c1 = c0 + WALL_W;
     if (c0 >= c1 || r0 >= r1) return;
     if (k0->mode == MODE_ALPHA && !dith) { blend_later(k0->a256); blend_need(); bs = bl_s; bd = bl_d; }
     for (j = 0; j < nk; j++)
@@ -5001,7 +5009,7 @@ static void wall_comp(BlitCap *const *ks, int nk, int c0, int c1, int r0, int r1
         if (!(brow[cs & 3] < thr)) cs += n4[cs & 3];
         {
             /* the top strip's texels first (most dots: a loop with few values live - the 386's registers), the holes after */
-            static int16_t holes[2048];
+            static int16_t holes[WALL_W];
             const int16_t *cu = wc_cu[0] - c0;
             const uint8_t *const s0 = rp[0];
             int nh = 0;
@@ -5059,11 +5067,12 @@ static int wall_ok(BlitCap *const *ks, int nk) {
  * blits a frame in the first fight).  The even rows are the opaque copy's pixels; an odd row shows the row above it
  * (where a strip's texels are two or more rows tall, a texel's edge at most a row off); a texel 0 leaves both as they
  * were.  1: drawn; 0: not by this path (drawn as before) */
-static int16_t wl_cu[2048];
-static int wall_lite2(int spr, double sub, const BlitArgs *b, int c0, int c1) {
+static int16_t *wl_cu;                                  /* [2048], made at the first use */
+static int wall_lite2(int spr, double sub, const BlitArgs *b, int c0, int c1, int *box) {
     static BlitCap k;
     int r0, r1, r, c;
     const uint8_t *lut;
+    if (!wl_cu && !(wl_cu = (int16_t *)malloc(2048 * sizeof *wl_cu))) return 0;      /* (the opaque copy, as before) */
     if (!wall_cap(spr, sub, b, &k) || (k.mode != MODE_LUT && k.mode != MODE_DIRECT)) return 0;
     lut = k.mode == MODE_LUT ? k.lut : NULL;
     if (c0 < k.c0) c0 = k.c0;
@@ -5076,6 +5085,7 @@ static int wall_lite2(int spr, double sub, const BlitArgs *b, int c0, int c1) {
         if (r1 > gc_y1) r1 = gc_y1;
     }
     if (c1 > 2048) c1 = 2048;
+    if (box) { box[0] = c0; box[1] = c1; box[2] = r0; box[3] = r1; }
     if (c0 >= c1 || r0 >= r1) return 1;
     for (c = c0; c < c1; c++) wl_cu[c] = (int16_t)cap_cu(&k, c);
     gfx_flush();
@@ -5097,12 +5107,58 @@ static int wall_lite2(int spr, double sub, const BlitArgs *b, int c0, int c1) {
     PROF_POP();
     return 1;
 }
+/* Scenery: Reduced, spec 082's other cheaper variant ("drawn every other frame"), round 8: of two drawn frames, the
+ * first draws obj_roundedge's walls and keeps the frame as it stands after them (wk_pic: draw.c calls gfx_walls_done
+ * after the object's Draw); the second puts that picture back at its walls' first call, and its 80 calls draw nothing.
+ * The walls are behind everything in the battle (depth 1000): what they cover is the cleared frame.  Nothing kept when
+ * the object drew anything but its strips (the flash's white rectangle), when its frame was not drawn into the screen,
+ * across rooms, or after more than four frames.  The walls then move on and change colour every other drawn frame. */
+static uint8_t *wk_pic;            /* the frame after the walls, T.w x T.h (made at the first use) */
+static int wk_w, wk_h, wk_valid, wk_skip, wk_last_skip, wk_dirty;
+static uint32_t wk_frame1, wk_cur1, wk_room;
+extern uint32_t g_room_serial;
+static int wk_frame_start(void) {          /* at a call of obj_roundedge's Draw: 1 if this frame's walls were put back */
+    extern uint32_t g_frame;
+    if (wk_cur1 != g_frame + 1) {
+        wk_cur1 = g_frame + 1;
+        wk_dirty = 0;
+        wk_skip = 0;
+        if (g_null_render || T.pix != g_screen.pix || gc_on || wk_room != g_room_serial) { wk_valid = 0; wk_last_skip = 0; }
+        else if (wk_valid && !wk_last_skip && wk_pic && wk_w == T.w && wk_h == T.h && g_frame + 1 - wk_frame1 <= 4) {
+            gfx_flush();
+            memcpy(T.pix, wk_pic, (size_t)T.w * T.h);
+            wk_skip = 1;
+        }
+        wk_last_skip = wk_skip;
+    }
+    return wk_skip;
+}
+int gfx_walls_obj(void) { return aw.init ? aw.edge : -2; }   /* (draw.c: whose Draw ends the walls) */
+/* draw.c: after obj_roundedge's Draw (Scenery: Reduced) */
+void gfx_walls_done(void) {
+    extern uint32_t g_frame;
+    if (!g_lite || wk_cur1 != g_frame + 1 || wk_skip) return;
+    wk_valid = 0;
+    if (wk_dirty || g_null_render || T.pix != g_screen.pix || gc_on) return;
+    if (!wk_pic || wk_w != T.w || wk_h != T.h) {
+        free(wk_pic);
+        wk_pic = (uint8_t *)malloc((size_t)T.w * T.h);
+        if (!wk_pic) return;                   /* (the walls drawn every frame, as before) */
+        wk_w = T.w; wk_h = T.h;
+    }
+    gfx_flush();
+    memcpy(wk_pic, T.pix, (size_t)T.w * T.h);
+    wk_valid = 1;
+    wk_frame1 = g_frame + 1;
+    wk_room = g_room_serial;
+}
 /* Scenery: Reduced (spec 082 as written): obj_roundedge's strip opaque (still tinted) and only on its band of columns
  * (the blit clipped to them: dr.c's clip, the whole blit's sampling) - one opaque copy, cheaper on a 386 than the
  * composition below (6621042) */
 static int asriel_edge_lite(int spr, double sub, BlitArgs *b) {
     double ax, wp, lo, hi;
     int c0, c1, sg, sx0, sy0, sx1, sy1;
+    if (wk_frame_start()) return 1;            /* (the kept walls put back: this call draws nothing) */
     if (!(b->alpha > 0) || !dzero(b->rot) || !(b->rt == 0) || !(b->rh >= G.spr[spr].h) || !(b->rw > 0)) return 0;
     ax = fabs(b->xs);
     if (!(ax > 0) || !(ax == fabs(b->ys)) || !(g_xs > 0)) return 0;
@@ -5117,7 +5173,7 @@ static int asriel_edge_lite(int spr, double sub, BlitArgs *b) {
         c1 = iceil(X1);
     }
     b->alpha = 1;
-    if (wall_lite2(spr, sub, b, c0, c1)) return 1;
+    if (wall_lite2(spr, sub, b, c0, c1, NULL)) return 1;
     sg = gc_on; sx0 = gc_x0; sy0 = gc_y0; sx1 = gc_x1; sy1 = gc_y1;
     if (!gc_on) { gc_x0 = 0; gc_y0 = 0; gc_x1 = T.w; gc_y1 = T.h; }
     if (c0 > gc_x0) gc_x0 = c0;
@@ -5132,7 +5188,8 @@ static int asriel_edge_lite(int spr, double sub, BlitArgs *b) {
     return 1;
 }
 /* obj_roundedge's strips of this frame by side and index (stamp: the frame they were captured in) */
-static struct { uint32_t stamp; BlitCap k; } ws[2][64];
+typedef struct { uint32_t stamp; BlitCap k; } WallStrip;
+static WallStrip (*ws)[64];                             /* [2][64] (wall_mem) */
 /* The bands of a frame are held (the held copy's place: pc_on, wall_down) and put together at once, row by row over
  * each side - a band is ~10 columns at 320x240, and row by row each pays its rows' set-up once a side's row instead of
  * once a band's row.  Each column's band and the source columns of its top strip and the one under it are tabled, each
@@ -5140,9 +5197,21 @@ static struct { uint32_t stamp; BlitCap k; } ws[2][64];
 #define WH_MAX 128
 #define WH_LV 6                                  /* strips tabled for a band: its own and the five under it */
 static struct { int n; uint32_t stamp; uint8_t side[WH_MAX], idx[WH_MAX]; int16_t c0[WH_MAX], c1[WH_MAX], r0[WH_MAX], r1[WH_MAX]; } wh;
-static int16_t wh_cu[WH_LV][2048];               /* by column: the source offset of its band's strip at each level, -1: none */
+static int16_t wh_cu[WH_LV][WALL_W];             /* by column: the source offset of its band's strip at each level, -1: none */
+/* the strips' captures, made at the first use (0: none - the strips drawn as before, the same pixels) */
+static int wall_mem(void) {
+    static int failed;
+    char *m;
+    if (ws) return 1;
+    if (failed) return 0;
+    m = (char *)calloc(2 * 64, sizeof(WallStrip));
+    if (!m) { failed = 1; return 0; }
+    ws = (WallStrip (*)[64])m;
+    return 1;
+}
 static uint8_t wh_nd[4][4];                      /* by row and column mod 4: the columns to the next dot of the screen door */
 static void wall_side(int s) {
+    WallStrip (*const wss)[64] = ws;
     struct WB { const BlitCap *k[WH_LV]; int nl, r0, r1, c0, c1, lo, rs[WH_LV]; const uint8_t *rp[WH_LV]; } bb[WH_MAX], *q;
     int nb = 0, h, c, r, rmin = 1 << 30, rmax = -1, thr = 0, dith = 0, j, l;
     const uint32_t *bs = NULL, *bd = NULL;
@@ -5153,7 +5222,7 @@ static void wall_side(int s) {
         q = &bb[nb];
         /* the strips that may show in this band: this one and those under it, the latest first */
         for (q->nl = 0, j = i; j >= 1 && q->nl < WH_LV; j--)
-            if (ws[s][j].stamp == wh.stamp) q->k[q->nl++] = &ws[s][j].k;
+            if (wss[s][j].stamp == wh.stamp) q->k[q->nl++] = &wss[s][j].k;
         q->lo = j;                                       /* (deeper ones: from j down, by the captures) */
         q->r0 = wh.r0[h]; q->r1 = wh.r1[h]; q->c0 = wh.c0[h]; q->c1 = wh.c1[h];
         for (l = 0; l < q->nl; l++) {
@@ -5183,7 +5252,7 @@ static void wall_side(int s) {
     for (r = rmin; r < rmax; r++) {
         uint8_t *d = T.pix + r * T.w;
         const uint8_t *brow = bayer4[r & 3], *nd = wh_nd[r & 3];
-        static int16_t holes[2048];
+        static int16_t holes[WALL_W];
         int c1st, nh;
         if (!(brow[0] < thr || brow[1] < thr || brow[2] < thr || brow[3] < thr)) continue;
         for (h = 0; h < nb; h++) {
@@ -5243,8 +5312,8 @@ static void wall_side(int s) {
                 }
                 if (!p && q->nl == WH_LV)
                     for (j = q->lo; j >= 1 && !p; j--) {
-                        const BlitCap *k = &ws[s][j].k;
-                        if (ws[s][j].stamp == wh.stamp && c >= k->c0 && c < k->c1 && r >= k->r0 && r < k->r1)
+                        const BlitCap *k = &wss[s][j].k;
+                        if (wss[s][j].stamp == wh.stamp && c >= k->c0 && c < k->c1 && r >= k->r0 && r < k->r1)
                             p = cap_row(k, r)[cap_cu(k, c)];
                     }
                 if (!p) continue;
@@ -5283,6 +5352,7 @@ static int asriel_wall(int spr, double sub, BlitArgs *b) {
     if (g_draw_inst->obj == aw.fin) return g_lite ? asriel_final_wall_lite(spr, sub, b) : asriel_final_wall(spr, sub, b);
     if (g_draw_inst->obj != aw.edge) return 0;
     if (g_lite) return asriel_edge_lite(spr, sub, b);
+    if (T.w > WALL_W || !wall_mem()) return 0;
     if (!(b->alpha > 0) || !dzero(b->rot) || !(b->rt == 0) || !(b->rh >= G.spr[spr].h) || !(b->rw > 0)) return 0;
     ax = fabs(b->xs);
     if (!(ax > 0) || !(ax == fabs(b->ys)) || !(g_xs > 0) || !dbl_get_int(&ax, &i) || i < 1 || i >= 64) return 0;
@@ -5353,6 +5423,44 @@ static void awp_down(void) {
     if (tr) gfx_set_transform(sxs, sys, sxo, syo);
 }
 /* Scenery: Reduced (spec 082 as written): of each side's three strips only the third, opaque; the two held dropped */
+/* the final form's two walls (obj_afinal_body's third strips under Scenery: Reduced), kept per side: the frame they
+ * were drawn in (+1), their rectangle and pixels; put back on the next drawn frame instead of drawn (fw_skip) */
+static struct { uint8_t *pix; int box[4], valid; uint32_t frame1; } fw[2];
+static uint32_t fw_cur1;
+static int fw_skip, fw_last_skip;
+static int fw_frame(void) {                     /* at a third strip: decide this drawn frame once */
+    extern uint32_t g_frame;
+    if (fw_cur1 != g_frame + 1) {
+        fw_cur1 = g_frame + 1;
+        fw_skip = !g_null_render && T.pix == g_screen.pix && !gc_on && !fw_last_skip &&
+                  fw[0].valid && fw[1].valid && g_frame + 1 - fw[0].frame1 <= 4 && wk_room == g_room_serial;
+        fw_last_skip = fw_skip;
+        if (g_null_render || T.pix != g_screen.pix || gc_on) fw[0].valid = fw[1].valid = 0;
+    }
+    return fw_skip;
+}
+static int fw_put_back(int sd) {
+    const int *bx = fw[sd].box;
+    int r;
+    if (!fw_frame() || !fw[sd].valid) return 0;
+    gfx_flush();
+    for (r = bx[2]; r < bx[3]; r++)
+        memcpy(T.pix + r * T.w + bx[0], fw[sd].pix + (size_t)(r - bx[2]) * (bx[1] - bx[0]), (size_t)(bx[1] - bx[0]));
+    return 1;
+}
+static void fw_keep(int sd, const int *bx) {
+    extern uint32_t g_frame;
+    const int w = bx[1] - bx[0], h = bx[3] - bx[2];
+    int r;
+    fw[sd].valid = 0;
+    if (fw_skip || g_null_render || T.pix != g_screen.pix || gc_on || w <= 0 || h <= 0 || w > T.w || h > T.h) return;
+    if (!fw[sd].pix && !(fw[sd].pix = (uint8_t *)malloc((size_t)T.w * T.h))) return;   /* (drawn every frame) */
+    for (r = bx[2]; r < bx[3]; r++) memcpy(fw[sd].pix + (size_t)(r - bx[2]) * w, T.pix + r * T.w + bx[0], (size_t)w);
+    memcpy(fw[sd].box, bx, sizeof fw[sd].box);
+    fw[sd].valid = 1;
+    fw[sd].frame1 = g_frame + 1;
+    wk_room = g_room_serial;
+}
 static int asriel_final_wall_lite(int spr, double sub, BlitArgs *b) {
     uint64_t key[9];
     if (!(b->alpha > 0) || !dzero(b->rot)) return 0;
@@ -5365,7 +5473,15 @@ static int asriel_final_wall_lite(int spr, double sub, BlitArgs *b) {
         pc_on = 0;
         awp.n = 0;
         b->alpha = 1;
-        if (wall_lite2(spr, sub, b, -32768, 32767)) return 1;
+        {
+            /* (round 8, spec 082's "every other frame": of two drawn frames the second puts back the first's wall, its
+             * rectangle as wall_lite2 drew it - over the top half's black fill the event draws first) */
+            const int sd = b->xs < 0;
+            int box[4];
+            if (fw_put_back(sd)) return 1;
+            box[0] = box[1] = 0;
+            if (wall_lite2(spr, sub, b, -32768, 32767, box)) { fw_keep(sd, box); return 1; }
+        }
         PROF_PUSH(P_SPRSETUP);
         draw_sprite_general_qw(spr, sub, b);
         PROF_POP();
@@ -5385,6 +5501,7 @@ static int asriel_final_wall_lite(int spr, double sub, BlitArgs *b) {
 }
 static int asriel_final_wall(int spr, double sub, BlitArgs *b) {
     uint64_t key[9];
+    if (T.w > WALL_W || !wall_mem()) return 0;
     if (!(b->alpha > 0) || !dzero(b->rot)) return 0;
     key[0] = dbits(b->x); key[1] = dbits(b->y); key[2] = dbits(b->xs); key[3] = dbits(b->ys); key[4] = dbits(b->rw);
     key[5] = dbits(b->rh); key[6] = dbits(b->rt); key[7] = dbits(b->alpha); key[8] = (uint64_t)b->col << 32 | (uint32_t)spr;
@@ -5759,6 +5876,7 @@ static int rect_alpha(const double *alpha, int *a) {
     return 1;
 }
 void prim_rect(double x1, double y1, double x2, double y2, uint32_t col, double alpha, int outline) {
+    if (__builtin_expect(g_lite != 0, 0) && g_draw_inst && aw.init && g_draw_inst->obj == aw.edge && aw.edge >= 0) wk_dirty = 1;
     if (g_lcell_on && T.pix == g_screen.pix && !g_null_render) {
         extern int lcell_bigrect(double x1, double y1, double x2, double y2, uint32_t col, double alpha, int outline);
         double xx[4] = {x1, x2, x2, x1}, yy[4] = {y1, y1, y2, y2};
@@ -6461,23 +6579,77 @@ static int trail_line(double x1, double y1, double x2, double y2, double w, uint
     if (dx < 0) dx = -dx;
     if (dy < 0) dy = -dy;
     lo = -(t - 1) / 2; hi = lo + t;              /* (the run across: [lo, hi) about the line) */
-    if (dx >= dy) {                              /* along x: runs down the column */
-        for (n = 0, e = dx / 2, a = X0, b = Y0; n <= dx; n++, a += sx) {
-            if ((unsigned)a < (unsigned)T.w && (!gc_on || (a >= gc_x0 && a < gc_x1)))
-                for (i = b + lo; i < b + hi; i++)
-                    if ((unsigned)i < (unsigned)T.h && (!gc_on || (i >= gc_y0 && i < gc_y1))) T.pix[i * T.w + a] = ci;
-            if ((e -= dy) < 0) { e += dx; b += sy; }
+    {
+        /* (the pixels in the target and in gc's rectangle, as one box [cx0, cx1) x [cy0, cy1) taken once: the
+         * same pixels as testing each, without reloading the target and the rectangle for every one - a byte
+         * stored may be any of them to the compiler) */
+        uint8_t *const pix = T.pix, *q;
+        const int W = T.w;
+        int cx0 = 0, cx1 = T.w, cy0 = 0, cy1 = T.h, i0, i1;
+        if (gc_on) {
+            if (gc_x0 > cx0) cx0 = gc_x0;
+            if (gc_x1 < cx1) cx1 = gc_x1;
+            if (gc_y0 > cy0) cy0 = gc_y0;
+            if (gc_y1 < cy1) cy1 = gc_y1;
         }
-    } else {                                     /* along y: runs along the row */
-        for (n = 0, e = dy / 2, a = X0, b = Y0; n <= dy; n++, b += sy) {
-            if ((unsigned)b < (unsigned)T.h && (!gc_on || (b >= gc_y0 && b < gc_y1)))
-                for (i = a + lo; i < a + hi; i++)
-                    if ((unsigned)i < (unsigned)T.w && (!gc_on || (i >= gc_x0 && i < gc_x1))) T.pix[b * T.w + i] = ci;
-            if ((e -= dx) < 0) { e += dy; a += sx; }
+        /* A line wholly in the box (the rows it steps through are Y0 to Y1, the columns X0 to X1, and the run's [lo,
+         * hi) across): no test at each step, a pointer moved along it, the run's t pixels stored from there - the
+         * same pixels.  (asf256: ~90 lines a frame of 1 to 4 pixels across, the steps' tests the most of their cost) */
+        if ((dx >= dy ? (X0 < X1 ? X0 : X1) >= cx0 && (X0 > X1 ? X0 : X1) < cx1 &&
+                        (Y0 < Y1 ? Y0 : Y1) + lo >= cy0 && (Y0 > Y1 ? Y0 : Y1) + hi <= cy1
+                      : (X0 < X1 ? X0 : X1) + lo >= cx0 && (X0 > X1 ? X0 : X1) + hi <= cx1 &&
+                        (Y0 < Y1 ? Y0 : Y1) >= cy0 && (Y0 > Y1 ? Y0 : Y1) < cy1)) {
+            const int ws = sy < 0 ? -W : W;
+            if (dx >= dy) {                      /* along x: t pixels down from q, then a step right or left */
+                q = pix + (Y0 + lo) * W + X0;
+                if (t == 1)
+                    for (n = dx, e = dx / 2; n >= 0; n--) { *q = ci; q += sx; if ((e -= dy) < 0) { e += dx; q += ws; } }
+                else if (t == 2)
+                    for (n = dx, e = dx / 2; n >= 0; n--) {
+                        q[0] = ci; q[W] = ci;
+                        q += sx; if ((e -= dy) < 0) { e += dx; q += ws; }
+                    }
+                else
+                    for (n = dx, e = dx / 2; n >= 0; n--) {
+                        uint8_t *r = q;
+                        for (i = t; i > 0; i--, r += W) *r = ci;
+                        q += sx; if ((e -= dy) < 0) { e += dx; q += ws; }
+                    }
+            } else {                             /* along y: t pixels right from q, then a step down or up */
+                q = pix + Y0 * W + X0 + lo;
+                for (n = dy, e = dy / 2; n >= 0; n--) {
+                    for (i = 0; i < t; i++) q[i] = ci;
+                    q += ws; if ((e -= dx) < 0) { e += dy; q += sx; }
+                }
+            }
+        } else if (dx >= dy) {                   /* along x: runs down the column */
+            for (n = 0, e = dx / 2, a = X0, b = Y0; n <= dx; n++, a += sx) {
+                if (a >= cx0 && a < cx1) {
+                    i0 = b + lo < cy0 ? cy0 : b + lo;
+                    i1 = b + hi > cy1 ? cy1 : b + hi;
+                    if (i0 < i1) for (i = i0, q = pix + i0 * W + a; i < i1; i++, q += W) *q = ci;
+                }
+                if ((e -= dy) < 0) { e += dx; b += sy; }
+            }
+        } else {                                 /* along y: runs along the row */
+            for (n = 0, e = dy / 2, a = X0, b = Y0; n <= dy; n++, b += sy) {
+                if (b >= cy0 && b < cy1) {
+                    i0 = a + lo < cx0 ? cx0 : a + lo;
+                    i1 = a + hi > cx1 ? cx1 : a + hi;
+                    if (i0 < i1) for (i = i0, q = pix + b * W + i0; i < i1; i++) *q++ = ci;
+                }
+                if ((e -= dx) < 0) { e += dy; a += sx; }
+            }
         }
     }
     return 1;
 }
+/* (round 8) a wide line's kind (a point, a thin line, a polygon) and corners kept by its arguments' bits and the view's
+ * x scale (which decides a thin one): the same doubles, computed once.  Mettaton EX's ratings box draws the same 11
+ * lines for frames (its graph moves on every 6 frames): each a square root and two divisions of soft float without a
+ * 387 */
+#define LW_N 32
+static struct LwEnt { uint64_t k[6]; int kind; double px[4], py[4]; } *lw_cache;   /* [LW_N], made at the first use */
 void prim_line_width(double x1, double y1, double x2, double y2, double w, uint32_t col, double alpha) {
     double dx, dy, len, nx, ny;
     double px[4], py[4];
@@ -6489,15 +6661,35 @@ void prim_line_width(double x1, double y1, double x2, double y2, double w, uint3
         if (tr_obj == -2) tr_obj = find_object("obj_ultimatrail");
         if (g_draw_inst->obj == tr_obj && tr_obj >= 0 && trail_line(x1, y1, x2, y2, w, col, alpha)) return;
     }
-    dx = x2 - x1; dy = y2 - y1; len = sqrt(dx * dx + dy * dy);
-    if (len < 1e-9) { prim_rect(x1 - w / 2, y1 - w / 2, x1 + w / 2 - 1, y1 + w / 2 - 1, col, alpha, 0); return; }
-    if (w * g_xs <= 1.01) { prim_line(x1, y1, x2, y2, col, alpha); return; }
-    nx = -dy / len * w / 2;
-    ny = dx / len * w / 2;
-    px[0] = x1 + nx; py[0] = y1 + ny;
-    px[1] = x2 + nx; py[1] = y2 + ny;
-    px[2] = x2 - nx; py[2] = y2 - ny;
-    px[3] = x1 - nx; py[3] = y1 - ny;
+    {
+        /* (the kind and the corners kept by the arguments' bits and the view's x scale: lw_cache) */
+        const uint64_t k[6] = {dbits(x1), dbits(y1), dbits(x2), dbits(y2), dbits(w), dbits(g_xs)};
+        const uint64_t hh = k[0] ^ k[1] * 3 ^ k[2] * 5 ^ k[3] * 7 ^ k[4] * 11 ^ k[5] * 13;
+        static struct LwEnt one;                        /* (no table: every line computed, as before) */
+        struct LwEnt *e;
+        if (!lw_cache) lw_cache = (struct LwEnt *)calloc(LW_N, sizeof *lw_cache);
+        e = lw_cache ? &lw_cache[(unsigned)(hh ^ hh >> 29 ^ hh >> 43) & (LW_N - 1)] : &one;
+        if (!lw_cache) one.kind = 0;
+        if (!e->kind || memcmp(e->k, k, sizeof k)) {
+            memcpy(e->k, k, sizeof k);
+            dx = x2 - x1; dy = y2 - y1; len = sqrt(dx * dx + dy * dy);
+            if (len < 1e-9) e->kind = 1;
+            else if (w * g_xs <= 1.01) e->kind = 2;
+            else {
+                e->kind = 3;
+                nx = -dy / len * w / 2;
+                ny = dx / len * w / 2;
+                e->px[0] = x1 + nx; e->py[0] = y1 + ny;
+                e->px[1] = x2 + nx; e->py[1] = y2 + ny;
+                e->px[2] = x2 - nx; e->py[2] = y2 - ny;
+                e->px[3] = x1 - nx; e->py[3] = y1 - ny;
+            }
+        }
+        if (e->kind == 1) { prim_rect(x1 - w / 2, y1 - w / 2, x1 + w / 2 - 1, y1 + w / 2 - 1, col, alpha, 0); return; }
+        if (e->kind == 2) { prim_line(x1, y1, x2, y2, col, alpha); return; }
+        memcpy(px, e->px, sizeof px);
+        memcpy(py, e->py, sizeof py);
+    }
     prim_poly(px, py, 4, col, alpha);
 }
 
