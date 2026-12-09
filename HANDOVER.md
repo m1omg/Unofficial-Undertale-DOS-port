@@ -74,6 +74,67 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+
+## 6.42 in short
+B's round 11 (clean 440d89f..7c81228) on 72f4c17 (6.41). For round 12, B profiles the ten slowest windows again and
+works on turned blits (sans95's skulls: 27 / 44 ms), the soft-float hot spots without a 387 (mem85, rip90, mex81,
+sans95) and a cost-based rest rule for the frame recorder.
+- Exact (the default game and the 386 options): 440d89f, spec 100's obj_gasterblaster Draw in C (the skull, the
+  approach and turn, the mouth, and while firing the speed, the beam's size and fade - destroyed at bt <= 2 and still
+  drawn that frame -, the edge stops with the fourth test x against -sprite_height as written, the four random numbers,
+  the three lines and the eight collision_line tests, each hit the parent's event_user(7)); the first firing frame
+  (btimer 0) is the VM's. gfx.c's 32 blend tables (64 KB) are made at the first blend; without the memory, one table
+  is made again for each alpha (the same pixels: A forced that path and ran hc against the normal build). 7c81228, spec
+  101 in part: obj_mneo_body and obj_mettattackgen (not drawn at alpha 0) in C.
+- Exact pictures, a speed rule: 24d8a82, the frame recorder (dr.c) rests in a battle with more than 32 ops when three
+  recorded frames in a row draw more than 1.5 times their ops (rip90: ~120 fire bullets, ~28 changed rectangles a
+  frame). With the 386 options the frames drawn whole get -lite's at-once cuts, so those show on more frames: the
+  falchions and Pyrope's feet (whole-degree pictures), spec 089's shading rows (Mettaton EX, Undyne the Undying, battle
+  89's body), the final form's wings' walls (solid, every other frame). A looked at the changed frames: only that
+  decoration differs; the bullets, the soul and the box are the same.
+- Not done: the rest of spec 101 and spec 102 (little gain for ~2-5 KB of no-FPU code each); OBJ_NOMSCWRITER (Muffet's
+  writer has speed 2 and turns 20 degrees a frame: spec 101's shortcut does not apply; its whole-degree sines are
+  cached already).
+Harness, ms a frame (387 / no FPU), 6.41 -> 6.42:
+- 386 options: rip90 50 -> 36 / 82 -> 64, sans95 66 -> 62 / 106 -> 101, undx92 46 -> 45 / 59 -> 58, neo94 46 -> 46 / 53
+  -> 52; unchanged within ~1 ms: asr255 73 / 93, asf256 96 / 129, gly135 181 / 220, mem85 35 / 76, mex81 49 / 78, muf56
+  43 / 57, bara49 26 / 32, bara76 25 / 33, vul77 31 / 41, mtq48 24 / 30, pyr78 25 / 30, asg100 63 / 86, dust24 33 / 40,
+  tor22 28 / 33, nap20t 25 / 39, nap20b 23 / 28.
+- Default options: rip90d 49 -> 33 / 80 -> 60; unchanged: asr255d 324 / 362, asf256d 91 / 102, asg100d 67 / 142, dust24d
+  55 / 70, sans95d 33 / 43.
+Checks against 6.41's engine (run_642.sh, 7c81228 against 72f4c17):
+- hc: default and portable 592/592 identical; the natives against -nonative 592/592.
+- With the 386 options and the state switches: the states identical in all 592; the pictures differ only in battle49
+  (from frame 1037), battle76 (996), battle78 (1070) and battle89 (1270): the frames the recorder now draws whole.
+- The one-table blend path (gfx.c's calloc made to fail in a test build) against the normal build: hc 592/592 identical
+  in the default game and 592/592 with the 386 options.
+- 15 long battles (22, 20, 24, 100, 101, 255, 256, 95, 81, 56, 92, 90, 94, 77 and 48; 1400-2600 frames): default
+  identical; portable (the last ten) identical; with the 386 options the states identical in all 15, and the pictures
+  differ only in 256 (from frame 1041), 81 (from 2112) and 92 (from 2047): the frames the recorder draws whole.
+- The public tree's DOS programs are the timed build (dos642_7c81228); SAVECONV.EXE unchanged; its Linux build against
+  clean 7c81228: hc 592/592 identical.
+- No x87 in the no-FPU assembly (36 files); the image's 258 x87-looking bytes are data in .text (132 of them after
+  natives_init: natives.c's name table and constants); the same 213 library members as 6.41.
+- DOS frame hashes (test builds printing FH to stdout, both programs, 6.41 against 6.42, -fhash 1 over the whole run):
+  in the default game asr255d, asf256d, sans95d, gly135d, mex81d, muf56d, mem85d, undx92d, rip90d, neo94d, bara49d,
+  bara76d, mtq48d, pyr78d and vul77d identical in both programs, every frame; with the 386 options sans95, gly135,
+  mem85, rip90, neo94, muf56 and mex81 identical too; undx92 differs in frames 2047-2051 only, the same in both programs
+  (x92's frames drawn whole: the body in rows).
+- 8 MB (DOSBox memsize=8): at game start 1932 KB free with UTNOFPU (6.41: 1868) and 2252 KB with UNDERTAL (6.41: 2252);
+  after 3 frames 1804 / 2188 (6.41: 1804 / 2124). With UTNOFPU undx92, neo94, mex81, muf56, asr255, asf256, bara49,
+  bara76, mtq48, pyr78, vul77, sans95 and rip90 with the 386 options and asr255d, asf256d, sans95d and rip90d in the
+  default game run to the end within 0.4 ms of the 16 MB times (bara76 1.0 ms faster). With -debug (2-4 ms more step):
+  the memory guard gave back as much as in 6.41 (asf256 8 times, 508 KB, 6.41 528; asr255 3 times, 167 KB in both;
+  sans95 and rip90 none); free at the end asf256 12 KB (6.41: 8), asr255 220 (220), sans95 476 (412), rip90 384 (384).
+- bara49 +0.9, pyr78 +1.0 and nap20t +0.9 ms with a 387 and bara76 +0.8 without in the timing runs (a second run gives
+  the same): with -ftlog both builds give the same (bara49 25.32 / 25.25, pyr78 23.84 / 23.87, nap20t 24.36 / 24.32,
+  bara76 31.96 / 31.97 ms): the build-layout effect; mex81 and tor22 -1.1 without a 387 are 6.41's layout steps (+1.0,
+  +0.9) gone again.
+- Frame dumps (scratch only) of the 386 options' changed frames, 6.41 against 6.42: battle49 and battle76 the falchions
+  and battle78 Pyrope's feet (kept whole-degree pictures), battle89 and x92 the fading bodies in rows instead of
+  dithered, m81 a few shading pixels on the body, f256 the wings' pattern solid instead of dithered (1041-1070,
+  1073-1074, then from 1103 on: the recorder's rests); the bullets, the soul, the box and the text the same.
+
 ## 6.41 in short
 B's round 10 (clean 35a90f6..72f4c17) on 3c3fdea (6.40). For round 11, A's specs 100-102 (c28ce04, B's question 092:
 Sans's Gaster Blasters, the smaller Draws of seven battles, OBJ_NOMSCWRITER, rip90's default-drawn fire, the green
@@ -582,12 +643,15 @@ allocated at first use).
      bands, the guards' falchions and Pyrope's feet from kept whole-degree pictures, the answers still with still text.
      bara49 32 -> 25 / 39 -> 32, bara76 31 -> 25 / 39 -> 32, vul77 38 -> 31 / 49 -> 41, mtq48 27 -> 24 / 38 -> 30, pyr78
      27 -> 24 / 35 -> 30, asg100 65 -> 63 / 89 -> 86 ms.
-   - Next (B's round 11, from 2026-12-09): spec 100 in C (Sans's Gaster Blasters: sans95 66 / 106 ms with the 386
-     options, the largest event left), an exact fast path in the engine's default draw for small unscaled sprites
-     (rip90: ~119 fire bullets a frame), Muffet's waving bubble text (spec 072), specs 101-102 (NEO's body, the plus
-     bombs, Memoryhead's squares, the purple soul, Toriel's body, the green soul's shield); memory: UTNOFPU is 5.6 KB
-     below its next 64 KB step at 8 MB. Still slow: Glyde (gly135 181 / 220), Asriel (asr255 73 / 93, asf256 97 / 129,
-     asr255d 324 / 362).
+   - 6.42: spec 100 in C (obj_gasterblaster, exactly), the frame recorder rests in a battle whose recorded frames draw
+     more than whole ones (rip90), spec 101 in part (obj_mneo_body, obj_mettattackgen), the blend tables made at their
+     first use (8 MB: 1932 KB at game start). rip90 50 -> 36 / 82 -> 64, rip90d 49 -> 33 / 80 -> 60, sans95 66 -> 62 /
+     106 -> 101, undx92 46 -> 45 / 59 -> 58 ms.
+   - Next (B's round 12, from 2026-12-09): fresh DOS profiles of the ten slowest windows; exact faster turned blits
+     (sans95's skulls: 27 / 44 ms of 62 / 101), integer paths for the soft-float hot spots without a 387 (mem85 35 / 76,
+     rip90 36 / 64, mex81 49 / 78, sans95 62 / 101), a cost-based rest rule for the frame recorder (undx92, gly135,
+     tor22, dust24d); memory: the clean UTNOFPU at 1932 KB or more at 8 MB's game start. Still slow: Glyde (gly135 181 /
+     220), Asriel (asr255 73 / 93, asf256 96 / 129, asr255d 324 / 362).
    - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
      changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.

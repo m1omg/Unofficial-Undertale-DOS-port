@@ -979,6 +979,33 @@ What differs:
         steps; with Shaky text: still the quiz's answers no longer
         jitter.  The game is the same.
 
+  * Version 6.42 (2026-12-09):
+      - The Lost Souls' ring of fire, Sans's Gaster Blasters and
+        Undyne the Undying faster on a 386.  At about a 386DX-40's
+        speed, a frame (step, draw and show):
+                                        with a 387       without a 387
+          With the 386 options:
+          Lost Souls Toriel, Asgore    50 ->  36 ms    82 ->   64 ms
+          Sans's Gaster Blasters       66 ->  62 ms   106 ->  101 ms
+          Undyne the Undying           46 ->  45 ms    59 ->   58 ms
+          In the default game:
+          Lost Souls Toriel, Asgore    49 ->  33 ms    80 ->   60 ms
+      - In the default game the game and its pictures are the same as
+        6.41's.  Sans's Gaster Blasters, Mettaton NEO's body and the
+        shading of Mettaton's attacks run as native code.  In a
+        battle where drawing only the changed parts of the screen
+        costs more than drawing all of it (the Lost Souls' ~120 fire
+        bullets), the whole screen is drawn.  On an 8 MB PC 1932 KB
+        are free when the game starts (6.41: 1868): the tables for
+        see-through drawing are made when they are first needed.
+      - Scenery effects: Reduced: screens drawn whole have the Reduced
+        look, so it now shows on more frames of these battles: the
+        guards' falchions and Pyrope's feet turn in whole-degree
+        steps, the see-through shading of Mettaton EX's and Undyne
+        the Undying's bodies is drawn in rows, and the pattern in
+        the wings of Asriel's final form is solid.  The game is the
+        same.
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 
