@@ -864,6 +864,43 @@ What differs:
         and its pictures are the same (checked against 6.36 in every
         battle and room, frame by frame).
 
+  * Version 6.38 (2026-12-09):
+      - Asriel's first fight about three times faster on a 386 in the
+        default game, and his final form, Mettaton EX and NEO, Undyne
+        the Undying and the Lost Souls faster.  At about a 386DX-40's
+        speed, a frame (step, draw and show):
+                                        with a 387       without a 387
+          In the default game:
+          Asriel's first fight        984 -> 345 ms  1064 ->  408 ms
+          Asriel's final form         171 ->  96 ms   187 ->  107 ms
+          With the 386 options:
+          Asriel's first fight        184 -> 145 ms   232 ->  203 ms
+          Asriel's final form         173 -> 125 ms   214 ->  165 ms
+          Mettaton EX                  62 ->  51 ms    92 ->   81 ms
+          Mettaton NEO                 79 ->  46 ms    86 ->   53 ms
+          Undyne the Undying           54 ->  46 ms    68 ->   60 ms
+          Lost Souls Toriel, Asgore    59 ->  51 ms    93 ->   82 ms
+          Muffet                       44 ->  42 ms    59 ->   57 ms
+      - In the default game the game and its pictures are the same as
+        6.37's: where transparency is dithered (on a 386), Asriel's
+        tunnel walls are put together once a pixel from the topmost
+        of their up to 13 half-transparent layers, which gives the
+        same picture; the ring of fire of the Lost Souls and of
+        Asgore, the bodies of Muffet and Undyne the Undying and
+        Mettaton EX's ratings run as native code; colour tables are
+        made only for the colours a picture uses (Asriel's stars);
+        dithered and turned translucent sprites skip the pixels they
+        leave alone.
+      - Scenery effects: Reduced: Asriel's tunnel walls a step coarser
+        (each even row of their picture also on the row below); the
+        half-dark shading during the attacks of Mettaton (box form and
+        EX), Undyne, Undyne the Undying and the Lost Souls Undyne and
+        Alphys drawn in every other row instead of a checkerboard,
+        except over the HP line and the buttons, which stay as legible
+        as before; Mettaton NEO's wings drawn unturned; Undyne the
+        Undying's turned body parts from kept pictures.  The game is
+        the same.
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 

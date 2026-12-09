@@ -74,6 +74,56 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.38 in short
+B's round 7 (clean 7419d9a..6abb057) and its follow-up e6fae3f, on 6621042 (6.37). A's specs 085-089 (9e72c0e).
+- Exact (the default game and the 386 options): 7419d9a, Asriel's walls in the default game under dithered alpha put
+  together from f820fdb's composition (each pixel once, by the topmost strip with a texel there; with blended alpha
+  and under -lite unchanged); 94f9d5f, spec 084 (obj_cfire's Step) in C; 7b051a0 + c1c1c71, tint tables made entry by
+  entry for the indices an image uses (turnkeep reads only those); 79a2a67 + c1c1c71, a turned blit at alpha through
+  the alpha's map where its rows pay and with jumps over transparent runs for sparse images; d260967, dithered blits
+  visit only the screen door's dots; 7bb34cb, 45a10b0, 6abb057: specs 087, 086, 085 in C (obj_undynex_body's slash,
+  movetype 2, stays in the VM; the ratings' user events and scr_gettext run in the VM).
+- Lossy, -lite only: 1366da0, the walls a step coarser (each even row's texels on the odd row below, spec 082's
+  variant); 9eea10a + e6fae3f, spec 089: the two full-screen shadings (obj_mettattackgen's rectangle, the darkener
+  obj_npc_marker with sprite 1084) in rows (ls_rowpat below the screen door's threshold) above the target row showing
+  room y 395, the exact screen door from there down (the HP line and the buttons: in rows their digits broke up, A's
+  frame check); the generator's rows in any battle without obj_upbox_pl / obj_upbox_new_pl, the darkener's while
+  obj_undyne_ex, obj_undyneboss or obj_ripoff_undyne exists (A logged what is drawn under them in groups 40-100: 47,
+  80, 81, 87, 89, 92 have shadings, nothing that can hurt under them; 95 is Sans's 8-frame marker, left alone);
+  Mettaton NEO's wings unturned; obj_undynex_body's turned parts from kept pictures (Muffet's and Mettaton EX's were
+  slower that way).
+Harness, ms a frame (387 / no FPU), 6.37 -> 6.38:
+- 386 options: asr255 184 -> 145 / 232 -> 203, asf256 173 -> 125 / 214 -> 165, mex81 62 -> 51 / 92 -> 81, neo94 79 -> 46
+  / 86 -> 53, undx92 54 -> 46 / 68 -> 60, rip90 59 -> 51 / 93 -> 82, muf56 44 -> 42 / 59 -> 57; unchanged within ~1 ms:
+  gly135 180 / 219, sans95 65 / 105, mem85 34 / 75, asg100 65 / 89, dust24 33 / 40, tor22 28 / 33, nap20t 25 / 39,
+  nap20b 23 / 28.
+- Default options: asr255d 984 -> 345 / 1064 -> 408, asf256d 171 -> 96 / 187 -> 107; unchanged: asg100d 69 / 144,
+  dust24d 55 / 70, sans95d 34 / 43.
+Checks against 6.37's engine (run_638.sh, e6fae3f against 6621042):
+- hc: default and portable 592/592 identical; the natives against -nonative 592/592.
+- With the 386 options and the state switches: the states identical in all 592; the pictures differ only in battle89
+  and battle92 (the shadings), battle94 (NEO's wings) and walk_afinaltest (the coarser walls).
+- 13 long battles (22, 20, 24, 100, 101, 255, 256, 95, 81, 56, 92, 90, 94; 1400-2600 frames): default identical;
+  portable (the last eight) identical; with the 386 options the states identical in all 13, and the pictures differ
+  only in 255 (from frame 1631) and 256 (from 966): the walls, 81 (from 1154) and 92 (from 972): the shadings, and 94
+  (from 961): the wings.
+- The public tree's DOS programs are byte for byte the timed build (dos638_e6fae3f); SAVECONV.EXE unchanged; its
+  Linux build against clean e6fae3f: hc 592/592 identical.
+- DOS frame hashes (test builds printing FH to stdout, both programs, 6.37 against 6.38, -fhash 1 over the whole run):
+  in the default game asr255d, asf256d, sans95d, gly135d, mex81d, muf56d, mem85d, undx92d, rip90d and neo94d identical
+  in both programs, every frame (1020 to 2070 frames each); with the 386 options sans95, gly135, mem85, rip90 and muf56
+  identical, and mex81 (from frame 1152: the shading), undx92 (from 972: the darkener and the body) and neo94 (from 961:
+  the wings) differ, as meant.
+- 8 MB (DOSBox memsize=8, UTNOFPU): round 7's new static tables (~105 KB of bss, mostly the walls' buffers) leave 1932
+  KB free at game start (6.37: 2060 KB); undx92, neo94, mex81 and muf56 with the 386 options and asr255d and asf256d in
+  the default game run to the end in the same time as with 16 MB (within 0.7 ms). B allocates those tables at first use
+  in round 8.
+- No x87 in the no-FPU assembly (36 files); the image's 191 x87-looking bytes are data in .text.
+- Frame dumps (scratch only): groups 81, 92, 47, 80, 87 and 89 with the 386 options: the HP line and the buttons
+  identical to 6.37 (the screen door), the shadings in rows above them, the bullets the same.
+- nap20t and rip90: the step +0.9 ms with a 387 in the timing runs (6abb057 -> e6fae3f changed only gfx.c's
+  shadings); with -ftlog both builds give the same times (5.62 and 10.08 ms): the build-layout effect again.
+
 ## 6.37 in short
 B's round 6 (clean 1fa9dd5) without f820fdb, which A reverted (clean 6621042). Spec 084 (A, obj_cfire's Step) is in
 clean 3268628 for round 7.
@@ -378,10 +428,18 @@ allocated at first use).
      without a 387 turns by whole degrees from a table and fractional-height blits set up in fixed point. asr255 184 /
      232 ms, asf256 173 / 214, gly135 179 / 218, mem85 34 / 75; the walls stay opaque under Reduced (B's exact
      composition, f820fdb, was 287 / 345 in asr255, so A reverted it); the default game unchanged (asr255d 984 / 1064).
-   - Running (2026-12-09, B's round 7 on clean 6621042): f820fdb's composition as the default game's walls under
-     dithered alpha (exact; asr255d is ~1 s a frame); spec 084 (obj_cfire's Step: the Lost Souls' and Asgore's ring of
-     fire) in C; obj_ultimabullet's Draw (asf256's stars); the ratings graph and the bodies (Mettaton NEO, Muffet,
-     Undyne the Undying); cheaper decoration under Scenery: Reduced (the walls: the top strip's dots only?).
+   - 6.38: in the default game Asriel's walls put together once a pixel (exact under dithered alpha), spec 084 (the ring
+     of fire) and specs 085-087 (Mettaton EX's ratings, the bodies of Muffet and Undyne the Undying) in C, tint tables
+     by the colours used, translucent turned and dithered blits skipping untouched pixels; Scenery: Reduced: the walls a
+     step coarser, the shadings of Mettaton's and Undyne's attacks in rows (not over the HP line and buttons), NEO's
+     wings unturned, Undyne the Undying's body from kept pictures. asr255d 984 -> 345 / 1064 -> 408, asf256d 171 -> 96 /
+     187 -> 107, asr255 184 -> 145 / 232 -> 203, asf256 173 -> 125 / 214 -> 165, mex81 62 -> 51 / 92 -> 81, neo94 79 ->
+     46 / 86 -> 53, undx92 54 -> 46 / 68 -> 60, rip90 59 -> 51 / 93 -> 82 ms.
+   - Next (B's round 8, from 2026-12-09): spec 088 (Mettaton EX's body, obj_mettb_body's Draw) in C; the ratings'
+     numbers (string() of the same values) kept from frame to frame; Glyde (gly135 180 / 219 ms with the 386 options),
+     Sans's blasters (sans95 65 / 105), Memoryhead and Asgore without a 387 (mem85 75, asg100d 144), Asriel (asr255 145
+     / 203, asf256 125 / 165, asr255d 345 / 408); A: a new survey of the battles with 6.38 (Undyne's first fight, group
+     47, and the other bosses on the main route).
    - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
      changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.
