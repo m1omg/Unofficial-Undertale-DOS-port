@@ -1006,6 +1006,26 @@ What differs:
         the wings of Asriel's final form is solid.  The game is the
         same.
 
+  * Version 6.43 (2026-12-09):
+      - Sans's Gaster Blasters faster on a 386, and Memoryhead,
+        Undyne the Undying and Mettaton EX faster without a 387.
+        At about a 386DX-40's speed, a frame (step, draw and show):
+                                        with a 387       without a 387
+          With the 386 options:
+          Sans's Gaster Blasters       62 ->  57 ms   101 ->   88 ms
+          Memoryhead                   35 ->  35 ms    76 ->   69 ms
+          Undyne the Undying           45 ->  44 ms    58 ->   55 ms
+          Mettaton EX                  49 ->  49 ms    78 ->   76 ms
+          In the default game:
+          Sans's Gaster Blasters       33 ->  33 ms    43 ->   42 ms
+      - The game and its pictures are the same as 6.42's, with or
+        without the 386 options.  A turned picture drawn again with
+        the same numbers, or moved by whole pixels, is drawn from the
+        pixels it drew before, which helps Sans's Gaster Blasters
+        most, and Memoryhead's rows are worked out in whole numbers
+        where that gives the same values.  An 8 MB PC has as much
+        memory free as with 6.42 (1932 KB at the start of the game).
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 

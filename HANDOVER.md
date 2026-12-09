@@ -75,6 +75,64 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   opened (only `--cli` was run).
 
 
+## 6.43 in short
+B's round 12 (clean 7c81228..896d262) on 7c81228 (6.42). For round 13, B works on Glyde's shots (spec 103: two turned
+see-through blits a shot, ~140 a frame), the set-up of small turned blits (Glyde, Asriel's stars, Mettaton EX) and a
+rule for kept pictures too big to keep.
+- Exact (the default game and the 386 options): d38c998, kept turned pictures. A turned blit asked for again with the
+  same numbers is drawn from the pixels the walk drew before: recorded with the identity map on a cleared canvas, kept
+  as runs, each pixel stored through the mode's own store (map, blend or fixed colour). Moved by whole pixels where x, y
+  and the view's offset are multiples of 2^-20 below 2^20 and the view's scales powers of two from 1/4 to 4 (every dx,
+  dy exact), only if it was recorded whole and is at most 638 columns wide. 8 pictures, 48 KB, given back by the memory
+  guard; not for images below 1024 px; test switches -norotkeep, -norotshift. 5a35f32: the fractional geometry without
+  margins where x or y is a multiple of 2^-12 (the double code's samples and box are exact there). 3151ec9, spec 034:
+  Memoryhead's rows in whole numbers and exponent moves where the doubles give the same values. 896d262: the turned
+  walk's row tables kept while the image stays; an unblended turned sprite stored without the identity map's reads.
+- A read the code: the walk stores only through one pointer a row (the canvas while recording, else the target); rowo
+  and rw_rowp are written in one place each and keyed by the image's width and address; the walk's returns before the
+  clip flag are the same for any whole-pixel move (an empty picture moved stays empty); rk_draw's stores are the walk's
+  for every mode; the Memoryhead rows' values are the doubles' (powers of two only, normal values well inside the range,
+  zeros kept).
+- Memory: in clean's own build UNDERTAL.EXE crossed one 64 KB step with the kept pictures (8 MB game start 2316 -> 2252
+  KB); A kept them (sans95 about 5 ms with a 387). The public programs, which carry -checkdata, did not move: at 8 MB
+  1932 KB (UTNOFPU) and 2252 KB (UNDERTAL) free at game start, as in 6.42.
+- Not done: rip90's fire (new angles every frame), asf256's make_color_hsv and turned stars (below 1024 px, a new angle
+  each frame), asg100's helix step; the recorder's rest rule unchanged (rests kept long).
+Harness, ms a frame (387 / no FPU), 6.42 -> 6.43:
+- 386 options: sans95 62 -> 57 / 101 -> 88, mem85 35 -> 35 / 76 -> 69, undx92 45 -> 44 / 58 -> 55, mex81 49 -> 49 / 78
+  -> 76; unchanged within ~1 ms: asr255 73 / 93, asf256 97 / 130, gly135 181 / 220, rip90 36 / 64, neo94 46 / 52, muf56
+  43 / 57, bara49 25 / 32, bara76 25 / 32, vul77 31 / 41, mtq48 24 / 30, pyr78 24 / 30, asg100 62 / 86, dust24 33 / 40,
+  tor22 28 / 33, nap20t 24 / 39, nap20b 23 / 28.
+- Default options: sans95d 33 -> 33 / 43 -> 42; unchanged: asr255d 324 / 361, asf256d 91 / 102, asg100d 67 / 142,
+  dust24d 55 / 70, rip90d 33 / 60.
+Checks against 6.42's engine (run_643.sh, 896d262 against 7c81228):
+- hc: default and portable 592/592 identical; the natives against -nonative 592/592.
+- With the 386 options and the state switches: 592/592 identical, pictures and states (round 12 has no Reduced cut).
+- 15 long battles (22, 20, 24, 100, 101, 255, 256, 95, 81, 56, 92, 90, 94, 77 and 48; 1400-2600 frames): default
+  identical; portable (the last ten) identical; with the 386 options and the state switches identical too, pictures and
+  states.
+- The public tree's DOS programs are the timed build (dos643_896d262): gfx.c and natives.c as clean's, main.c clean's
+  two hunks over the public -checkdata lines; SAVECONV.EXE unchanged; its Linux build against clean 896d262: hc 592/592
+  identical.
+- No x87 in the no-FPU assembly (36 files); the image's 136 x87-looking bytes (6.42: 258) are data in .text (bvars.o 26,
+  natives_init's tables 24, pm_pow's constants 22, ...) and DJGPP's exception handler; the same 213 library members as
+  6.42.
+- DOS frame hashes (test builds printing FH to stdout, both programs, 6.42 against 6.43, -fhash 1 over the whole run):
+  all 23 windows identical in both programs, every frame: in the default game asr255d, asf256d, sans95d, gly135d,
+  mex81d, muf56d, mem85d, undx92d, rip90d, neo94d, bara49d, bara76d, mtq48d, pyr78d and vul77d; with the 386 options
+  sans95, gly135, mem85, rip90, neo94, muf56, mex81 and undx92.
+- 8 MB (DOSBox memsize=8): at game start 1932 KB free with UTNOFPU and 2252 KB with UNDERTAL, after 3 frames 1804 /
+  2188, all as in 6.42 (clean's own UNDERTAL build crossed a 64 KB step; the public one, with -checkdata, was past it
+  already). With UTNOFPU undx92, neo94, mex81, muf56, asr255, asf256, bara49, bara76, mtq48, pyr78, vul77, sans95 and
+  rip90 with the 386 options and asr255d, asf256d, sans95d and rip90d in the default game run to the end within 0.6 ms
+  of the 16 MB times (asr255 +0.55, the rest within 0.3). With -debug (2-4 ms more step): the memory guard gave back as
+  much as in 6.42 (asf256 8 times, 508 KB; asf256d 10 times, 408 KB, 6.42 442; asr255 3 times, 167 KB; asr255d twice,
+  180 KB; pyr78 once, 8 KB); free at the end sans95 412 KB (6.42: 476, the kept pictures), asf256 12 (12), asr255 220
+  (220), rip90 384 (384).
+- bara49 -0.8, pyr78 -1.1 and nap20t -1.0 ms with a 387 and bara76 -0.7 without in the timing runs, all of it step time:
+  with -ftlog both builds give the same within 0.2 ms (bara49 25.25 / 25.31, pyr78 23.87 / 23.80, nap20t 24.32 / 24.13,
+  bara76 31.97 / 32.08 ms): 6.42's layout steps there (+0.9, +1.0, +0.9, +0.8) gone again.
+
 ## 6.42 in short
 B's round 11 (clean 440d89f..7c81228) on 72f4c17 (6.41). For round 12, B profiles the ten slowest windows again and
 works on turned blits (sans95's skulls: 27 / 44 ms), the soft-float hot spots without a 387 (mem85, rip90, mex81,
@@ -647,11 +705,13 @@ allocated at first use).
      more than whole ones (rip90), spec 101 in part (obj_mneo_body, obj_mettattackgen), the blend tables made at their
      first use (8 MB: 1932 KB at game start). rip90 50 -> 36 / 82 -> 64, rip90d 49 -> 33 / 80 -> 60, sans95 66 -> 62 /
      106 -> 101, undx92 46 -> 45 / 59 -> 58 ms.
-   - Next (B's round 12, from 2026-12-09): fresh DOS profiles of the ten slowest windows; exact faster turned blits
-     (sans95's skulls: 27 / 44 ms of 62 / 101), integer paths for the soft-float hot spots without a 387 (mem85 35 / 76,
-     rip90 36 / 64, mex81 49 / 78, sans95 62 / 101), a cost-based rest rule for the frame recorder (undx92, gly135,
-     tor22, dust24d); memory: the clean UTNOFPU at 1932 KB or more at 8 MB's game start. Still slow: Glyde (gly135 181 /
-     220), Asriel (asr255 73 / 93, asf256 96 / 129, asr255d 324 / 362).
+   - 6.43: kept turned pictures (exact, moved by whole pixels where the numbers are exact), the fractional geometry
+     without margins on 2^-12 positions, spec 034 (Memoryhead's rows in whole numbers). sans95 62 -> 57 / 101 -> 88,
+     mem85 35 -> 35 / 76 -> 69, undx92 45 -> 44 / 58 -> 55, mex81 49 -> 49 / 78 -> 76 ms.
+   - Next (B's round 13, from 2026-12-09): Glyde's shots (spec 103, gly135 181 / 220: ~140 small turned see-through
+     blits a frame, bullets: exact in every mode), the set-up of small turned blits (Glyde, Asriel's stars in asf256,
+     mex81), kept pictures too big to keep not recorded again, and a DOS profile of asr255d for information. Still slow:
+     Glyde (gly135 181 / 220), Asriel (asr255 73 / 93, asf256 97 / 130, asr255d 324 / 361).
    - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
      changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.
