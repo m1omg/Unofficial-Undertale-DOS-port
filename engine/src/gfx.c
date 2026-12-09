@@ -4404,6 +4404,30 @@ static int afterimage_skip(double alpha) {
  * degrees, alpha 0.4 .. 0.9) are decoration: drawn unturned - the axis-aligned blit, with the screen door in the 386
  * quality - instead of two turned blended walks of 32000 pixels a frame.  (Decided where the call is made, so a frame
  * dr.c records keeps it too.) */
+/* Scenery: Reduced, round 9 (specs 094-096): the bodies of the everyday battles - the Royal Guards' (obj_barabody),
+ * Mettaton's box form (obj_mettatonb_body), Pyrope's (obj_pyropebody) - are decoration (no parent, nothing collides
+ * with them).  Their sprites turned by at most LITE_SMALL_TURN degrees either way (a box wobbling 2 degrees, a fist and
+ * a head 4) are drawn unturned: the axis-aligned blit instead of the turned walk, which was most of these battles'
+ * drawing on a 386 (all turns dropped: Mettaton's quiz -16 ms a frame, Pyrope -17, the guards -8).  Larger turns (a
+ * falchion at 30 degrees, Pyrope's swinging feet, Mettaton sliding) are drawn as before.  The guards' legs and shoes,
+ * stretched by 2 +- 0.05 .. 0.1 as they breathe, are drawn at 2 (the stretch's own blit path: -2.5 ms a frame). */
+#define LITE_SMALL_TURN 5
+static int st_obj[3] = {-2, -2, -2};
+static int __attribute__((noinline)) lite_small_turn(int obj, double rot) {
+    if (st_obj[0] == -2) {
+        st_obj[0] = find_object("obj_barabody"); st_obj[1] = find_object("obj_mettatonb_body");
+        st_obj[2] = find_object("obj_pyropebody");
+    }
+    if (obj < 0 || (obj != st_obj[0] && obj != st_obj[1] && obj != st_obj[2])) return 0;
+    return rot >= -LITE_SMALL_TURN && rot <= LITE_SMALL_TURN;
+}
+/* the guards' scales near 2 (obj_barabody: 2 +- 0.1 at most) made 2 */
+static void __attribute__((noinline)) lite_bara_scale(int obj, double *xs, double *ys) {
+    if (st_obj[0] == -2) lite_small_turn(-1, 0);
+    if (obj != st_obj[0] || obj < 0) return;
+    if (*xs > 1.89 && *xs < 2.11) *xs = 2;
+    if (*ys > 1.89 && *ys < 2.11) *ys = 2;
+}
 static int lw_obj = -2, lw_spr = -2;
 static int __attribute__((noinline)) lite_unturn(int spr) {
     if (lw_obj == -2) {
@@ -4420,7 +4444,10 @@ void draw_sprite_ext(int spr, double sub, double x, double y, double xs, double 
     extern uint8_t *g_lite_alpha;
     if (g_null_render || spr < 0 || spr >= G.nspr) return;
     if (__builtin_expect(g_lite_alpha != NULL, 0)) alpha = lite_alpha_override(alpha);
-    if (__builtin_expect(g_lite != 0, 0) && g_draw_inst && lite_unturn(spr)) rot = 0;
+    if (__builtin_expect(g_lite != 0, 0) && g_draw_inst) {
+        if (lite_unturn(spr) || (dbits(rot) << 1 && lite_small_turn(g_draw_inst->obj, rot))) rot = 0;
+        lite_bara_scale(g_draw_inst->obj, &xs, &ys);
+    }
     if (dr_rec && T.pix == g_screen.pix) {
         DrSprX a;
         a.spr = spr;
@@ -5134,6 +5161,16 @@ static int wk_frame_start(void) {          /* at a call of obj_roundedge's Draw:
     return wk_skip;
 }
 int gfx_walls_obj(void) { return aw.init ? aw.edge : -2; }   /* (draw.c: whose Draw ends the walls) */
+/* natives.c (spec 090): obj_roundedge's handler asks once, before its strips of sprite spr, what its first strip would
+ * have decided here: 1 if this drawn frame's walls are the kept ones put back (Scenery: Reduced) - every strip would
+ * draw nothing, so it makes none.  The question is the first strip's, asked where that strip would ask it (a frame not
+ * drawn forgets the kept walls; a recorded frame records its strips and never asks: draw_sprite_general) */
+int gfx_walls_kept(int spr) {
+    if (!g_lite || (dr_rec && T.pix == g_screen.pix) || !aw.init || aw.edge < 0 || spr != aw.spr || spr < 0 ||
+        !g_draw_inst || g_draw_inst->obj != aw.edge)
+        return 0;
+    return wk_frame_start();
+}
 /* draw.c: after obj_roundedge's Draw (Scenery: Reduced) */
 void gfx_walls_done(void) {
     extern uint32_t g_frame;
