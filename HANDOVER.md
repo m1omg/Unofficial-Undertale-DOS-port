@@ -74,6 +74,51 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.41 in short
+B's round 10 (clean 35a90f6..72f4c17) on 3c3fdea (6.40). For round 11, A's specs 100-102 (c28ce04, B's question 092:
+Sans's Gaster Blasters, the smaller Draws of seven battles, OBJ_NOMSCWRITER, rip90's default-drawn fire, the green
+soul's shield).
+- Exact (the default game and the 386 options): 35a90f6, specs 097 and 099 in C (obj_vulkincloud - destroyed below
+  0.05 alpha and still drawn that frame -, obj_vulkinbody, obj_tsunderplane_body with fall or hurt frames left to the
+  VM, obj_asgoreb_body with party[] written exactly for the spear, obj_purplegradienter's ten bands through
+  ossafe_fill_rectangle); "phase" has two slots too (key_in picks the slot the instance holds); f6c3984, spec 098's
+  obj_answernodule in C (drawn still with "Shaky text: still", its random numbers still made); obj_questionasker stays
+  in the VM (its Draw is the quiz's state machine).
+- Lossy, -lite only: 72f4c17, Vulkin's clouds unturned and his face at scale 2, the purple glow in five bands, the
+  guards' falchions and Pyrope's feet from kept pictures at whole degrees (their own table: 64 pictures, at most 96 KB,
+  given to the memory guard first, made at first use). Tsunderplane's blush and the question text cache not done.
+Harness, ms a frame (387 / no FPU), 6.40 -> 6.41:
+- 386 options: bara49 32 -> 25 / 39 -> 32, bara76 31 -> 25 / 39 -> 32, vul77 38 -> 31 / 49 -> 41, mtq48 27 -> 24 / 38 ->
+  30, pyr78 27 -> 24 / 35 -> 30, asg100 65 -> 63 / 89 -> 86; unchanged within ~1 ms: asr255 73 / 93, asf256 97 / 129,
+  gly135 181 / 220, sans95 66 / 106, mem85 35 / 76, mex81 49 / 79, neo94 46 / 53, undx92 46 / 59, rip90 50 / 82, muf56
+  43 / 57, dust24 33 / 40, tor22 28 / 34, nap20t 24 / 39, nap20b 23 / 28.
+- Default options: asg100d 69 -> 67 / 144 -> 142; unchanged: asr255d 324 / 362, asf256d 91 / 102, dust24d 55 / 70,
+  sans95d 33 / 43.
+Checks against 6.40's engine (run_641.sh, 72f4c17 against 3c3fdea):
+- hc: default and portable 592/592 identical; the natives against -nonative 592/592.
+- With the 386 options and the state switches: the states identical in all 592; the pictures differ only in battle49,
+  battle51, battle52, battle76, battle77, battle78, battle79, battle101 and walk_bringitinguys (round 10's cuts).
+- 15 long battles (22, 20, 24, 100, 101, 255, 256, 95, 81, 56, 92, 90, 94, and now 77 and 48; 1400-2600 frames):
+  default identical; portable (the last ten) identical; with the 386 options the states identical in all 15, and the
+  pictures differ only in 100 (from frame 1778) and 101 (from 961): the purple glow, 48 (from 1232): the still answers,
+  and 77 (from 961): the clouds and the face.
+- The public tree's DOS programs are the timed build (dos641_72f4c17); SAVECONV.EXE unchanged; its Linux build against
+  clean 72f4c17: hc 592/592 identical.
+- No x87 in the no-FPU assembly (36 files); the image's 118 x87-looking bytes are data in .text.
+- DOS frame hashes (test builds printing FH to stdout, both programs, 6.40 against 6.41, -fhash 1 over the whole run):
+  in the default game asr255d, asf256d, sans95d, gly135d, mex81d, muf56d, mem85d, undx92d, rip90d, neo94d, bara49d,
+  bara76d, mtq48d, pyr78d and the new vul77d identical in both programs, every frame; with the 386 options sans95,
+  gly135, mem85, rip90, neo94, muf56, mex81 and undx92 identical too (46 of 46).
+- 8 MB (DOSBox memsize=8): at game start 1868 KB free with UTNOFPU (6.40: 1932) and 2252 KB with UNDERTAL (6.40: 2252);
+  after 3 frames 1804 / 2124 (6.40: 1804 / 2188): the new handlers' code crossed one 64 KB step in the public build
+  (B's clean build stays at 1932). With UTNOFPU undx92, neo94, mex81, muf56, asr255, asf256, bara49, bara76, mtq48,
+  pyr78 and vul77 with the 386 options and asr255d and asf256d in the default game run to the end, within 0.7 ms of
+  the 16 MB times.
+- mex81 +1.0 and tor22 +0.9 ms without a 387 in the timing runs; with -ftlog both builds give the same (mex81 77.73 /
+  77.71, tor22 33.05 / 33.01 ms): the build-layout effect.
+- Frame dumps (scratch only): groups 77, 100 and 76 with the 386 options at frame 1780, 6.40 against 6.41: Vulkin's
+  puffs unturned, Asgore's purple glow in five bands, the guards' falchions as before; the text and bullets the same.
+
 ## 6.40 in short
 B's round 9 (clean 8c3bb0e..3c3fdea) on 847473b (6.39). For round 10, A's specs 097-099 (3a33383, B's question 091:
 Vulkin and Tsunderplane, Mettaton's quiz's answers and asker, Asgore's body and the purple glow).
@@ -532,12 +577,17 @@ allocated at first use).
      degrees or less drawn upright, the guards' legs and shoes at scale 2. mtq48 43 -> 27 / 55 -> 38, pyr78 41 -> 27 /
      50 -> 35, bara49 37 -> 32 / 46 -> 39, bara76 37 -> 31 / 47 -> 39, asr255 102 -> 73 / 147 -> 93, asf256 111 -> 97 /
      152 -> 130, asr255d 345 -> 324 / 408 -> 362 ms.
-   - Next (B's round 10, from 2026-12-09): specs 097-099 in C (Vulkin's cloud and body, Tsunderplane's body, Mettaton's
-     quiz's answers, Asgore's body, the purple glow) and a text cache for text redrawn at whole-pixel jitter (the quiz's
-     question and answers); Scenery: Reduced: Vulkin's clouds, Tsunderplane's blush and the purple glow cheaper, kept
-     whole-degree pictures for the guards' falchions and Pyrope's feet; then a new profile of undx92 (46 ms with a 387),
-     muf56 (42), mex81 (49), neo94 (46), mem85, rip90 and sans95 without a 387 (76, 82, 106). Still slow: Glyde (gly135
-     180 / 219), Asriel (asr255 73 / 93, asf256 96 / 130, asr255d 324 / 362).
+   - 6.41: specs 097-099 in C (Vulkin's cloud and body, Tsunderplane's body, Asgore's body, the purple glow) and spec
+     098's quiz answers; Scenery: Reduced: Vulkin's clouds unturned and his face at scale 2, the purple glow in five
+     bands, the guards' falchions and Pyrope's feet from kept whole-degree pictures, the answers still with still text.
+     bara49 32 -> 25 / 39 -> 32, bara76 31 -> 25 / 39 -> 32, vul77 38 -> 31 / 49 -> 41, mtq48 27 -> 24 / 38 -> 30, pyr78
+     27 -> 24 / 35 -> 30, asg100 65 -> 63 / 89 -> 86 ms.
+   - Next (B's round 11, from 2026-12-09): spec 100 in C (Sans's Gaster Blasters: sans95 66 / 106 ms with the 386
+     options, the largest event left), an exact fast path in the engine's default draw for small unscaled sprites
+     (rip90: ~119 fire bullets a frame), Muffet's waving bubble text (spec 072), specs 101-102 (NEO's body, the plus
+     bombs, Memoryhead's squares, the purple soul, Toriel's body, the green soul's shield); memory: UTNOFPU is 5.6 KB
+     below its next 64 KB step at 8 MB. Still slow: Glyde (gly135 181 / 220), Asriel (asr255 73 / 93, asf256 97 / 129,
+     asr255d 324 / 362).
    - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
      changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.

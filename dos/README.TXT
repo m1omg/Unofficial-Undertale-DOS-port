@@ -952,6 +952,33 @@ What differs:
         Asriel's check text is drawn still, as other text is with
         Shaky text: still.  The game is the same.
 
+  * Version 6.41 (2026-12-09):
+      - The Royal Guards, Vulkin and Tsunderplane, Mettaton's quiz,
+        Pyrope and Asgore faster on a 386.  At about a 386DX-40's
+        speed, a frame (step, draw and show):
+                                        with a 387       without a 387
+          With the 386 options:
+          Royal Guards 01 and 02       32 ->  25 ms    39 ->   32 ms
+          Royal Guards 03 and 04       31 ->  25 ms    39 ->   32 ms
+          Vulkin and Tsunderplane      38 ->  31 ms    49 ->   41 ms
+          Mettaton's quiz              27 ->  24 ms    38 ->   30 ms
+          Pyrope (two)                 27 ->  24 ms    35 ->   30 ms
+          Asgore                       65 ->  63 ms    89 ->   86 ms
+          In the default game:
+          Asgore                       69 ->  67 ms   144 ->  142 ms
+      - In the default game the game and its pictures are the same as
+        6.40's: Vulkin's clouds and body, Tsunderplane's body,
+        Asgore's body, the purple glow of his fight and the quiz's
+        answers run as native code.  The new code takes 64 KB: on an
+        8 MB PC 1868 KB are free when the game starts (as in 6.36),
+        and the battles run as fast as with 16 MB.
+      - Scenery effects: Reduced: Vulkin's smoke puffs no longer spin
+        and his face no longer stretches; the purple glow at the
+        bottom of Asgore's fight has five steps instead of ten; the
+        guards' falchions and Pyrope's feet turn in whole-degree
+        steps; with Shaky text: still the quiz's answers no longer
+        jitter.  The game is the same.
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 
