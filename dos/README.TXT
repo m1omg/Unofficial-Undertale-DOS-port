@@ -836,6 +836,34 @@ What differs:
         default game his first fight still takes about a second a frame.
         The game is the same.
 
+  * Version 6.37 (2026-12-09):
+      - Asriel's two fights faster on a 386 with Scenery effects:
+        Reduced, and Glyde and Memoryhead without a 387.  At about a
+        386DX-40's speed, a frame (step, draw and show) with the 386
+        options:
+                                        with a 387       without a 387
+          Asriel's first fight         278 -> 184 ms   336 ->  232 ms
+          Asriel's final form          183 -> 173 ms   258 ->  214 ms
+          Glyde                        179 -> 179 ms   232 ->  218 ms
+          Memoryhead                    34 ->  34 ms    95 ->   75 ms
+        In the default game (no Slow PC options) his fights take as
+        long as in 6.36 (his first fight about a second a frame): on a
+        386, turn Scenery effects to Reduced for them.
+      - Scenery effects: Reduced: Asriel's afterimages in his first
+        fight are drawn only while they are still bright (at least a
+        quarter opaque), and one in two of those; the star trails in
+        his final form are drawn as lines between whole pixels, up to
+        four pixels wide and still tapering.  His tunnel walls stay
+        solid, as in 6.36: drawn like the original's half-transparent
+        layers they cost about 100 ms more a frame.  The game is the
+        same.
+      - Without a 387, a sprite turned by a whole number of degrees
+        (Glyde's shots) takes its sine and cosine from a table, and a
+        part of a sprite whose height is not a whole number of pixels
+        (Memoryhead's slices) is placed with whole numbers.  The game
+        and its pictures are the same (checked against 6.36 in every
+        battle and room, frame by frame).
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 

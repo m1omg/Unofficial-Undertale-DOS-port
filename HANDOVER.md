@@ -74,6 +74,44 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.37 in short
+B's round 6 (clean 1fa9dd5) without f820fdb, which A reverted (clean 6621042). Spec 084 (A, obj_cfire's Step) is in
+clean 3268628 for round 7.
+- Lossy, -lite only (spec 083, f30dd18): obj_ultimatrail's four lines with integer arithmetic (whole-pixel ends, the
+  same colour, width 1-4 so the tail still tapers; opaque lines only); obj_afterimage_asriel drawn only at alpha 0.25
+  or more, and one in two of those (counted at each one's first Draw).
+- Exact, UT_FIXED_PATHS builds (the no-FPU program and Linux): d8ebbbe, a turned sprite's or turned collision box's
+  sine and cosine at a whole number of degrees from a 360-entry table (all whole angles -4100..4100 identical);
+  1fa9dd5, a blit's set-up in fixed point where the part's height is not a whole number (Memoryhead's ~147 one-row
+  slices a frame), with a margin on every rounding decision.
+- Dropped: f820fdb drew spec 082's walls at the call's own alpha, front to back. Under dithered alpha that is the
+  original picture exactly (B: the same pictures as 42f95d4), but under -lite it was 50 % slower than 6.36's opaque
+  walls: asr255 287.3 / 344.8 ms against 183.8 / 232.2, asf256 200.7 / 242.5 against 173.0 / 213.7. Under Scenery:
+  Reduced the faster look wins (the user's rule). It can come back as the default game's path under dithered alpha,
+  where the original's 13 layers cost ~1 s a frame (B's round 7, item 1).
+Harness, ms a frame (387 / no FPU), 6.36 -> 6.37:
+- 386 options: asr255 278 -> 184 / 336 -> 232, asf256 183 -> 173 / 258 -> 214, gly135 179 / 232 -> 218, mem85 34 / 95
+  -> 75; unchanged within ~1 ms: sans95 65 / 105, mex81 62 / 92, neo94 79 / 86, rip90 59 / 93, muf56 44 / 59, undx92
+  54 / 68, asg100 65 / 89, dust24 34 / 41, tor22 28 / 33, nap20t 24 / 38, nap20b 23 / 29.
+- Default options: asr255d 984 / 1071 -> 1064, asf256d 171 / 187, asg100d 69 / 144, dust24d 56 / 70; sans95d 33 ->
+  35 / 42 -> 43: the step 5.3 -> 7.1 ms in both programs without -prof, but 5.2-5.3 in both builds with -prof or
+  -ftlog (the per-frame logs agree): a build-layout effect, as B saw before.
+Checks against 6.36's engine (run_637.sh):
+- hc: default, portable and -nonative 592/592 identical.
+- With the 386 options and the state switches: the states and the pictures identical in all 592.
+- Eight long battles (22, 20, 24, 100, 101, 255, 256, 95): default identical; portable 255, 256 and 95 identical; with
+  the 386 options the states identical in all 8, and the pictures differ only in 255 (from frame 1632: the
+  afterimages) and 256 (from 1146: the trails).
+- The public tree's DOS programs are byte for byte the timed build (dos637_op); its Linux build against clean
+  6621042: hc 592/592 identical.
+- DOS frame hashes (test builds printing FH to stdout, both programs, 6.36 against 6.37, -fhash 1 over the whole run):
+  sans95, gly135, mem85, rip90 and neo94 with the 386 options, asr255d, asf256d, sans95d, gly135d, mex81d,
+  muf56d and mem85d in the default game: identical in both programs, every frame (1020 to 2040 frames each).
+- No x87 in the no-FPU assembly (36 files); the image's 126 x87-looking bytes are data in .text (bvar_set, pm_pow,
+  natives and others).
+- Frame dumps (scratch only): group 255 frame 1700 differs from 6.36 in 796 pixels (fewer afterimages), group 256
+  frame 1760 in 2526 (the trails' whole-pixel ends); the walls are the same.
+
 ## 6.36 in short
 B's round 5 (clean 2e10c3b, from A's spec 082). Lossy, -lite only: Asriel's walls (obj_roundedge's 78 stretched
 spr_asrielbg strips, obj_afinal_body's six) drawn once a pixel, opaque and tinted, through the hook asriel_wall, called
@@ -336,11 +374,14 @@ allocated at first use).
      stretched rows copied. asr255 278 / 336 ms, asf256 183 / 258, sans95 65 / 105, mex81 62 / 92, neo94 79 / 86, muf56
      44 / 59, undx92 54 / 68; unchanged: gly135 179 / 232, mem85 34 / 95, rip90 59 / 93; default game: asr255d 984 /
      1071, asf256d 171 / 187.
-   - Running (2026-12-08, B's round 6 on clean aa1eb64): spec 082's walls at the call's own alpha, front to back (the
-     original picture exactly under dithered alpha); spec 083 under Scenery: Reduced (Asriel's star trails with integer
-     lines, his afterimages only at alpha >= 0.25 and one in two); then exact work: obj_ultimabullet's Draw, Glyde's
-     shots, the rest of the Gaster Blasters, obj_cfire's Step (Lost Souls), mem85's blit set-up, the ratings graph and
-     the bodies (Mettaton NEO, Muffet, Undyne the Undying).
+   - 6.37: under Scenery: Reduced Asriel's afterimages thinned and his star trails drawn with integer lines (spec 083);
+     without a 387 turns by whole degrees from a table and fractional-height blits set up in fixed point. asr255 184 /
+     232 ms, asf256 173 / 214, gly135 179 / 218, mem85 34 / 75; the walls stay opaque under Reduced (B's exact
+     composition, f820fdb, was 287 / 345 in asr255, so A reverted it); the default game unchanged (asr255d 984 / 1064).
+   - Running (2026-12-09, B's round 7 on clean 6621042): f820fdb's composition as the default game's walls under
+     dithered alpha (exact; asr255d is ~1 s a frame); spec 084 (obj_cfire's Step: the Lost Souls' and Asgore's ring of
+     fire) in C; obj_ultimabullet's Draw (asf256's stars); the ratings graph and the bodies (Mettaton NEO, Muffet,
+     Undyne the Undying); cheaper decoration under Scenery: Reduced (the walls: the top strip's dots only?).
    - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
      changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.
