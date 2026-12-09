@@ -640,9 +640,11 @@ static size_t gfx_evict_one(void) {
     G.gfx[best].runs = NULL;
     return before - gfx_mem;
 }
-/* main.c mem_guard: give back at least `bytes` (as far as images not in use allow); what was freed */
+/* main.c mem_guard: give back at least `bytes` (as far as images not in use allow); what was freed.  The bodies' kept
+ * turned pictures go first (tk2: drawn again at once when they are next needed) */
+static size_t tk2_release(size_t bytes);
 size_t gfx_release(size_t bytes) {
-    size_t done = 0, n;
+    size_t done = tk2_release(bytes), n;
     while (done < bytes && (n = gfx_evict_one()) > 0) done += n;
     return done;
 }
@@ -2941,7 +2943,7 @@ typedef struct {
     int used;
     uint64_t key[12];                      /* pix, w h tx ty, u0 v0 u1 v1, ox oy, xs ys, rot (rounded), g_xs g_ys, mode col */
     int x0, y0, bw, bh;                    /* the canvas's corner relative to the centre's pixel, its size */
-    int nrun;
+    int nrun, npx;
     int16_t *run;                          /* per run: row, column, length (relative to the canvas) */
     uint8_t *px;                           /* the runs' pixels */
     unsigned lru;
@@ -2949,6 +2951,26 @@ typedef struct {
 #define TK_N 6
 static TurnKeep tkeep[TK_N];
 static unsigned tk_clock;
+/* Round 10: the everyday bodies' larger turns (the Royal Guards' falchions at about 30 degrees, Pyrope's feet swinging
+ * up to 40: small sprites whose angle moves a degree or more a frame, and comes back every few seconds) at whole
+ * degrees, kept at the first drawing in a table of their own (turnkeep_wants 2): a few dozen pictures of a few hundred
+ * bytes, at most TK2_BYTES in all (the oldest dropped first; a picture larger than that is drawn at once) */
+#define TK2_N 64
+#define TK2_BYTES (96 * 1024)
+static TurnKeep *tk2;                      /* [TK2_N], made at the first use (9 KB that 8 MB PCs keep for the game) */
+static long tk2_bytes;
+static long tk_bytes(const TurnKeep *e) { return e->used ? (long)e->nrun * 6 + e->npx : 0; }
+static size_t tk2_release(size_t bytes) {
+    size_t done = 0;
+    int i;
+    for (i = 0; tk2 && i < TK2_N && done < bytes; i++)
+        if (tk2[i].used) {
+            done += (size_t)tk_bytes(&tk2[i]);
+            tk2_bytes -= tk_bytes(&tk2[i]);
+            free(tk2[i].run); free(tk2[i].px); tk2[i].run = NULL; tk2[i].px = NULL; tk2[i].used = 0;
+        }
+    return done;
+}
 #define TK_SEEN 8
 static uint64_t tk_seen[TK_SEEN][12];       /* keys asked for lately and not kept (a spear's five blits a frame) */
 static uint32_t tk_seen_f[TK_SEEN];         /* the frame each was asked in (+1: 0 an empty entry) */
@@ -2964,12 +2986,17 @@ static int turnkeep_wants(int obj) {
          * degrees that hold for frames at a quarter degree.  Muffet's and Mettaton EX's bodies were slower so: their
          * angles move on every frame) */
         if ((o = find_object("obj_undynex_body")) >= 0) g_lite_turnkeep[o] = 1;
+        /* (round 10: the Royal Guards' and Pyrope's bodies - whole degrees, tk2) */
+        if ((o = find_object("obj_barabody")) >= 0) g_lite_turnkeep[o] = 2;
+        if ((o = find_object("obj_pyropebody")) >= 0) g_lite_turnkeep[o] = 2;
     }
-    return (unsigned)obj < (unsigned)G.nobj && g_lite_turnkeep[obj];
+    return (unsigned)obj < (unsigned)G.nobj ? g_lite_turnkeep[obj] : 0;
 }
 /* 1: drawn (the rounded blit, kept or at once); 0: the blit as usual */
 static int turnkeep_draw(const uint8_t *pix, int w, int h, int tx, int ty, const double *uv, const BlitArgs *restrict ba,
-                         int mode, const uint8_t *lut, uint8_t fixed, int a256) {
+                         int mode, const uint8_t *lut, uint8_t fixed, int a256, int tw) {
+    TurnKeep *tab;
+    const int tn = tw == 2 ? TK2_N : TK_N;
     BlitArgs b2;
     double rq, cx, cy;
     int ix, iy, k, i, kgx, kgy, ngx, ngy;
@@ -2979,7 +3006,9 @@ static int turnkeep_draw(const uint8_t *pix, int w, int h, int tx, int ty, const
         flowey_row_step() != 1 || !dpow2(g_xs, &kgx, &ngx) || !dpow2(g_ys, &kgy, &ngy) || ngx || ngy)
         return 0;
     if (!(ba->rot > -1e6 && ba->rot < 1e6) || !(ba->x > -1e5 && ba->x < 1e5) || !(ba->y > -1e5 && ba->y < 1e5)) return 0;
-    rq = floor(ba->rot * 4 + 0.5) / 4;
+    if (tw == 2 && !tk2 && !(tk2 = (TurnKeep *)calloc(TK2_N, sizeof(TurnKeep)))) return 0;   /* (the blit as usual) */
+    tab = tw == 2 ? tk2 : tkeep;
+    rq = tw == 2 ? floor(ba->rot + 0.5) : floor(ba->rot * 4 + 0.5) / 4;
     cx = ba->x * g_xs + g_xo;
     cy = ba->y * g_ys + g_yo;
     ix = (int)floor(cx + 0.5);
@@ -2991,12 +3020,12 @@ static int turnkeep_draw(const uint8_t *pix, int w, int h, int tx, int ty, const
     key[3] = dbits(uv[0]) ^ dbits(uv[1]) * 3; key[4] = dbits(uv[2]) ^ dbits(uv[3]) * 3;
     key[5] = dbits(ba->ox) ^ dbits(ba->oy) * 3; key[6] = dbits(ba->xs); key[7] = dbits(ba->ys); key[8] = dbits(rq);
     key[9] = dbits(g_xs) ^ dbits(g_ys) * 3; key[10] = (uint64_t)(uint32_t)mode << 32 | ba->col; key[11] = fixed;
-    for (i = 0; i < TK_N; i++)
-        if (tkeep[i].used && !memcmp(tkeep[i].key, key, sizeof key)) { e = &tkeep[i]; break; }
+    for (i = 0; i < tn; i++)
+        if (tab[i].used && tab[i].key[8] == key[8] && !memcmp(tab[i].key, key, sizeof key)) { e = &tab[i]; break; }
     if (!e) {
         extern uint32_t g_frame;
-        int twice = 0;
-        for (i = 0; i < TK_SEEN; i++)
+        int twice = tw == 2;
+        for (i = 0; i < TK_SEEN && tw != 2; i++)
             if (tk_seen_f[i] && !memcmp(tk_seen[i], key, sizeof key)) {
                 /* asked for in the frame before too (a held spear, not a turning hand): kept from now on */
                 if (tk_seen_f[i] == g_frame) { if (tk_seen_run[i] < 255) tk_seen_run[i]++; }   /* (frame + 1 - 1) */
@@ -3005,7 +3034,7 @@ static int turnkeep_draw(const uint8_t *pix, int w, int h, int tx, int ty, const
                 twice = tk_seen_run[i] >= 2;
                 break;
             }
-        if (i == TK_SEEN) {
+        if (i == TK_SEEN && tw != 2) {
             i = tk_seen_n++ % TK_SEEN;
             memcpy(tk_seen[i], key, sizeof key);
             tk_seen_f[i] = g_frame + 1;
@@ -3075,13 +3104,28 @@ static int turnkeep_draw(const uint8_t *pix, int w, int h, int tx, int ty, const
                     npx += c - i;
                 }
             {
-                TurnKeep *v = &tkeep[0];
-                int16_t *rr = (int16_t *)malloc(sizeof(int16_t) * 3 * (size_t)(nrun ? nrun : 1));
-                uint8_t *pp = (uint8_t *)malloc((size_t)(npx ? npx : 1));
+                TurnKeep *v = &tab[0];
+                int16_t *rr;
+                uint8_t *pp;
+                const long need = (long)nrun * 6 + npx;
+                if (tw == 2) {
+                    /* (the oldest dropped until it fits; too large a picture is not kept) */
+                    if (need > TK2_BYTES) { free(ca_); goto at_once; }
+                    while (tk2_bytes + need > TK2_BYTES) {
+                        TurnKeep *o = NULL;
+                        for (i = 0; i < TK2_N; i++) if (tk2[i].used && (!o || tk2[i].lru < o->lru)) o = &tk2[i];
+                        if (!o) break;
+                        tk2_bytes -= tk_bytes(o);
+                        free(o->run); free(o->px); o->run = NULL; o->px = NULL; o->used = 0;
+                    }
+                }
+                rr = (int16_t *)malloc(sizeof(int16_t) * 3 * (size_t)(nrun ? nrun : 1));
+                pp = (uint8_t *)malloc((size_t)(npx ? npx : 1));
                 if (!rr || !pp) { free(rr); free(pp); free(ca_); return 0; }
-                for (i = 1; i < TK_N; i++) if (!tkeep[i].used || tkeep[i].lru < v->lru) v = &tkeep[i];
+                for (i = 1; i < tn; i++) if (!tab[i].used || (tab[v - tab].used && tab[i].lru < v->lru)) v = &tab[i];
+                if (tw == 2) tk2_bytes -= tk_bytes(v);
                 free(v->run); free(v->px);
-                v->run = rr; v->px = pp; v->nrun = nrun;
+                v->run = rr; v->px = pp; v->nrun = nrun; v->npx = npx;
                 nrun = npx = 0;
                 for (j = 0; j < bh; j++)
                     for (c = 0; c < bw; ) {
@@ -3096,6 +3140,7 @@ static int turnkeep_draw(const uint8_t *pix, int w, int h, int tx, int ty, const
                 v->x0 = x0; v->y0 = y0; v->bw = bw; v->bh = bh;
                 memcpy(v->key, key, sizeof key);
                 v->used = 1;
+                if (tw == 2) tk2_bytes += tk_bytes(v);
                 e = v;
             }
 #undef TK_DRAWN
@@ -3104,8 +3149,9 @@ static int turnkeep_draw(const uint8_t *pix, int w, int h, int tx, int ty, const
         }
     }
     if (!e) {
+      at_once:
         /* at once, rounded: the centre on its whole pixel (x such that x g_xs + g_xo is ix: exact, a power of two scale
-         * and the battle's whole view offset), the angle to 1/4 degree */
+         * and the battle's whole view offset), the angle to 1/4 degree (tk2's: a whole degree) */
         b2.x = (ix - g_xo) / g_xs;
         b2.y = (iy - g_yo) / g_ys;
         return blit_rot_dda(pix, w, h, tx, ty, uv, &b2, mode, lut, fixed, a256);
@@ -3815,9 +3861,10 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
         {
             const double uvq[4] = {u0, v0, u1, v1};   /* blit_rot_dda reads them in place */
             blend_need();                             /* (the turned blits blend, dithered quality or not) */
-            if (__builtin_expect(g_lite != 0, 0) && g_draw_inst && turnkeep_wants(g_draw_inst->obj) &&
-                turnkeep_draw(pix, w, h, tx, ty, uvq, ba, mode, lut, fixed, a256))
-                return;
+            if (__builtin_expect(g_lite != 0, 0) && g_draw_inst) {
+                const int tw = turnkeep_wants(g_draw_inst->obj);
+                if (tw && turnkeep_draw(pix, w, h, tx, ty, uvq, ba, mode, lut, fixed, a256, tw)) return;
+            }
             if (blit_rot_dda(pix, w, h, tx, ty, uvq, ba, mode, lut, fixed, a256)) return;
         }
         double rad = rot * M_PI / 180.0, ca = cos(rad), sa = sin(rad);

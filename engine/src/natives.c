@@ -42,38 +42,40 @@ static inline int real_var(Instance *in, int key, RValue **out) {
  * here is still found, the slow way (UT_NATIVE_HASH=1 says which). */
 void game_var_slots(const char *const *names, int n, int (*slots)[3]);      /* data.c */
 static const char *const vnames[] = {
-    "a", "aa", "acon", "active", "aligncon", "ang", "angspeed", "anim", "animchoice", "animspeed", "animtimer",
-    "ar_shake", "arf", "arm", "arm1", "arm2", "arm_v", "arml", "armlsprite", "armory", "armr", "armrot", "armrsprite",
-    "arms", "armx", "army", "b", "bb", "bcon", "beam", "blend2", "blend3", "blk", "bmenuno", "boastmode", "bodyfader",
-    "bodyimg", "bodyopen", "bodypic", "boff", "booky", "booky2", "c", "canquit", "cc", "centerx", "centery",
-    "charname", "checkhp", "cntr", "coff", "col", "color", "con", "control_new_state", "control_pressed",
-    "control_state", "counter", "cry", "curtype", "curx", "d", "darker", "darker_x", "darkmode", "dcon", "dd", "debug",
-    "debug_r", "desperate", "disappear", "dn", "dodraw", "down", "dr", "drawbinfo", "drawhp", "drawrect", "ds1", "ds2",
-    "dsf", "edge", "endface", "eye", "eyetimer", "face_set", "facechange", "facechoice", "faceemotion", "faceno",
-    "facetype", "factor", "fadewhite", "falpha", "finishedreading", "flag", "flash", "fog_alpha", "fog_r", "frozen",
-    "ftimer", "gen", "gg", "glove", "gloveang", "goalsize", "gold", "growth", "growth2", "growth3", "h", "h0",
-    "hairrot", "halt", "hand", "hand1pic", "hand2pic", "headpic", "heady", "heartdead", "heel", "hh", "hp", "hpwrite",
-    "ht_a", "ht_b", "ht_c", "htextscale", "hue", "huer", "hurt", "hurtface", "i", "idealborder", "idle", "idle_time",
-    "image", "inita", "introcon", "ioff", "j", "j_ch", "jt", "l", "language", "lastx", "laugh", "laughtimer", "left",
-    "legh", "legl", "leglh", "leglsprite", "legmode", "legr", "legrh", "legrsprite", "line", "ll", "loadtimer",
-    "lside", "lsin", "lv", "magicfactor", "magicfactor2", "magicfactor3", "maxhp", "maximum", "maxnum", "md", "mega",
-    "memorymode", "mnfight", "mode", "moveme", "movetype", "moving", "msg", "msin", "msin2", "msin3", "my_hp",
-    "my_inv", "myalpha", "myblend", "mychar", "mycolor", "mydata", "myfight", "myfont", "myinteract", "myread",
-    "myvapor", "myx", "myy", "noarm", "noleg", "novel_armor", "nowy", "num", "o_o", "o_ob", "offangle", "offs",
-    "offs2", "offv", "offv2", "offx", "offx2", "offy", "offy2", "on", "onoff", "oo", "op", "originalstring",
-    "osflavor", "ourang", "overnoiser", "pantsy", "parent", "part", "pause", "paused", "pauser", "pd", "plot", "pour",
-    "ps", "psfx", "purple", "purple2", "purpletime", "quit", "r", "r_al", "r_break", "r_siner", "radi", "radi_s",
-    "radius", "ratings", "ratingsy", "relx", "rely", "right", "rot", "rotbonus", "rotspeed", "rotto", "rotx", "roty",
-    "rp", "rpy", "rq", "rq_s", "rq_v", "rr", "rside", "rsin", "rspeed", "rx", "ry", "s", "s_f", "s_f2", "s_f3",
-    "savetimer", "sf", "shake", "shakeboy", "shaker", "shakify", "shoesy", "shudder", "side", "siner", "siner2",
-    "sinerfactor", "sineron", "sinert", "sinvalue", "size", "slower", "snowx", "snowy", "soul_rescue", "spacing",
+    "a", "aa", "ac", "acon", "active", "aligncon", "alpha", "amt", "ang", "angspeed", "anim", "animchoice",
+    "animspeed", "animtimer", "ano", "answer", "answered", "ar_shake", "arf", "arm", "arm1", "arm2", "arm_v", "arml",
+    "armlsprite", "armory", "armr", "armrot", "armrsprite", "arms", "armx", "army", "atext", "atext2", "b", "bb",
+    "bcon", "beam", "blend2", "blend3", "blk", "bmenuno", "boastmode", "bodyfader", "bodyimg", "bodyopen", "bodypic",
+    "boff", "booky", "booky2", "c", "canquit", "cc", "centerx", "centery", "charname", "checkhp", "cntr", "coff",
+    "col", "color", "con", "control_new_state", "control_pressed", "control_state", "correct", "counter", "cry",
+    "curgr", "curtype", "curx", "d", "darker", "darker_x", "darkmode", "dcon", "dd", "debug", "debug_r", "desperate",
+    "disappear", "dn", "dodraw", "down", "dr", "drawbinfo", "drawhp", "drawrect", "ds1", "ds2", "dsf", "edge",
+    "endface", "eye", "eyetimer", "face", "face_set", "facechange", "facechoice", "faceemotion", "faceno", "facetype",
+    "factor", "fade", "fadewhite", "fakeanim", "fall", "falpha", "finishedreading", "flag", "flash", "fog_alpha",
+    "fog_r", "frozen", "ftimer", "gen", "gg", "glove", "gloveang", "goalsize", "gold", "graze", "grchange", "grgr",
+    "growth", "growth2", "growth3", "h", "h0", "hairrot", "halt", "hand", "hand1pic", "hand2pic", "headpic", "heady",
+    "heartdead", "heel", "hh", "hp", "hpwrite", "ht_a", "ht_b", "ht_c", "htextscale", "hue", "huer", "hurt",
+    "hurtface", "i", "idealborder", "idle", "idle_time", "image", "inita", "introcon", "ioff", "j", "j_ch", "jt", "l",
+    "language", "lastx", "laugh", "laughtimer", "left", "legh", "legl", "leglh", "leglsprite", "legmode", "legr",
+    "legrh", "legrsprite", "line", "ll", "loadtimer", "lside", "lsin", "lv", "magicfactor", "magicfactor2",
+    "magicfactor3", "maxhp", "maximum", "maxnum", "md", "mega", "memorymode", "mettamt", "mnfight", "mode", "moveme",
+    "movetype", "moving", "msg", "msin", "msin2", "msin3", "my_hp", "my_inv", "myalpha", "myblend", "mychar",
+    "mycolor", "mydata", "myfight", "myfont", "myinteract", "myread", "myvapor", "myx", "myy", "noarm", "noleg",
+    "novel_armor", "nowy", "num", "o_o", "o_ob", "offangle", "offs", "offs2", "offv", "offv2", "offx", "offx2", "offy",
+    "offy2", "on", "onoff", "oo", "op", "originalstring", "osflavor", "ourang", "overnoiser", "pantsy", "parent",
+    "part", "partx", "party", "pause", "paused", "pauser", "pd", "phase", "plot", "pour", "prevgr", "ps", "psfx",
+    "purple", "purple2", "purpletime", "qno", "quit", "r", "r_al", "r_break", "r_siner", "radi", "radi_s", "radius",
+    "ratings", "ratingsy", "relx", "rely", "right", "rot", "rotbonus", "rotspeed", "rotto", "rotx", "roty", "rp",
+    "rpy", "rq", "rq_s", "rq_v", "rr", "rside", "rsin", "rspeed", "rx", "ry", "s", "s_f", "s_f2", "s_f3", "savetimer",
+    "sf", "shake", "shakeboy", "shaker", "shakify", "shoesy", "shudder", "side", "siner", "siner2", "sinerfactor",
+    "sineron", "sinert", "sinvalue", "size", "sizefactor", "slower", "snowx", "snowy", "soul_rescue", "spacing",
     "spec", "spec_rtimer", "specialnormal", "ss", "ssx", "ssx2", "ssx3", "ssy", "started", "starx", "stary",
     "stringpos", "stsp", "sv", "t", "target", "text_data_en", "text_data_ja", "textspeed", "thiscolor", "thisv",
     "time", "timeloss", "trail", "try_down", "try_left", "try_right", "try_up", "tt", "turns", "turntimer", "turnturn",
-    "tvmode", "type", "typer", "u_gen", "ucon", "up", "vspacing", "vtext", "vtextscale", "vv", "w", "w0", "wd",
-    "width", "word", "wp", "writingx", "writingxend", "writingy", "ww", "x1", "x2", "xbonus", "xoffl", "xoffr", "xox",
-    "xprev", "xr", "xx", "y1", "y2", "ybonus", "yoff", "yoff2", "yoffl", "yoffr", "yoy", "yprev", "ysin", "ysin2",
-    "ysin3", "yy",
+    "tvmode", "txtsize", "type", "typer", "u_gen", "ucon", "up", "vspacing", "vtext", "vtextscale", "vv", "w", "w0",
+    "wd", "width", "word", "wp", "writingx", "writingxend", "writingy", "ww", "x1", "x2", "x_color", "xbonus", "xoffl",
+    "xoffr", "xox", "xprev", "xr", "xx", "y1", "y2", "ybonus", "yoff", "yoff2", "yoffl", "yoffr", "yoy", "yprev",
+    "ysin", "ysin2", "ysin3", "yy",
 };
 #define NVNAMES ((int)(sizeof vnames / sizeof vnames[0]))
 static int vslots[NVNAMES][3];
@@ -5474,6 +5476,344 @@ static int native_pyropebody_draw(Instance *self) {
     return 1;
 }
 
+/* ------------------------------------------------------------ spec 097: Vulkin's clouds and body, Tsunderplane's body (group 77)
+ * As the VM does them.  Tsunderplane's frames with fall or hurt not 0 (shot down, hit) are the VM's. */
+static struct { int init, ok, rot, size, siner; } vkc;
+static int native_vulkincloud_draw(Instance *self) {
+    static const double d002 = 0.02, d005 = 0.05, d2 = 2, d007 = 0.07, d5 = 5;
+    RValue *rot, *size, *siner;
+    if (!vkc.init) {
+        vkc.init = 1;
+        vkc.rot = key_of("rot"); vkc.size = key_of("size"); vkc.siner = key_of("siner");
+        vkc.ok = vkc.rot >= 0 && vkc.size >= 0 && vkc.siner >= 0;
+    }
+    if (!vkc.ok || !real_var(self, vkc.rot, &rot) || !real_var(self, vkc.size, &size) || !real_var(self, vkc.siner, &siner) ||
+        (unsigned)self->sprite_index >= (unsigned)G.nspr)
+        return 0;
+    self->image_alpha = self->image_alpha - d002;                          /* 1 */
+    if (num_lt(&self->image_alpha, &d005)) inst_destroy(self, 1);          /* 2 (the event goes on) */
+    rot->r = rot->r + d2;                                                  /* 3 */
+    size->r = size->r + d007;
+    if (!g_null_render)                                                    /* 4 (Scenery: Reduced: unturned) */
+        draw_sprite_ext(self->sprite_index, 9, self->x, self->y, size->r, size->r, g_lite ? 0 : rot->r, 0xFFFFFF, self->image_alpha);
+    siner->r = siner->r + 1;                                               /* 5 */
+    self->x = self->x + gm_trig(0, siner->r / d5) * d2;
+    return 1;
+}
+static struct { int init, ok, siner, pause, face, parent; } vkb;
+static int native_vulkinbody_draw(Instance *self) {
+    static const double d2 = 2, d6 = 6, d8 = 8, d12 = 12, d15 = 15, d7 = 7, d02 = 0.2, d102 = 102;
+    RValue *siner, *pause, *face, *pv;
+    Instance *par = NULL;
+    double x, y, sn;
+    int fc;
+    if (!vkb.init) {
+        vkb.init = 1;
+        vkb.siner = key_of("siner"); vkb.pause = key_of("pause"); vkb.face = key_of("face"); vkb.parent = key_of("parent");
+        vkb.ok = G.nspr > 409 && vkb.siner >= 0 && vkb.pause >= 0 && vkb.face >= 0 && vkb.parent >= 0;
+    }
+    if (!vkb.ok || !real_var(self, vkb.siner, &siner) || !real_var(self, vkb.pause, &pause) || !real_var(self, vkb.face, &face) ||
+        (unsigned)self->sprite_index >= (unsigned)G.nspr)
+        return 0;
+    if (num_is1(&pause->r) && (!real_var(self, vkb.parent, &pv) || !(par = body_parent(pv)))) return 0;
+    if (!num_is1(&pause->r) && body_spr(face->r) < 0) return 0;
+    /* 1 - 3 */
+    siner->r = siner->r + 1;
+    if (num_is1(&pause->r)) { siner->r = 0; face->r = 409; self->x = par->x; }
+    if (num_eq(&pause->r, &d2)) siner->r = 0;
+    fc = body_spr(face->r);
+    x = self->x; y = self->y; sn = siner->r;
+    if (g_null_render) return 1;
+    /* 4 - 8 */
+    draw_sprite_ext(406, 0, (x + 2) + gm_trig(1, sn / d6) * d2, (y + d102) + gm_trig(0, sn / d6) * d2, 2, 2, 0, 0xFFFFFF, 1);
+    draw_sprite_ext(self->sprite_index, 0, x, y, 2, 2, 0, 0xFFFFFF, 1);
+    draw_sprite_ext(407, bi_sub(self, sn / d8), x + 42, y + 10, 2, 2, 0, 0xFFFFFF, 1);
+    draw_sprite_ext(fc, bi_sub(self, sn / d15), ((x + 26) + 18) + gm_trig(0, sn / d12) * d7, y + 50,
+                    g_lite ? d2 : d2 - fabs(gm_trig(0, sn / d12)) * d02, 2, 0, 0xFFFFFF, 1);    /* (Scenery: Reduced: at 2) */
+    draw_sprite_ext(405, 0, (x + 2) + gm_trig(0, sn / d6) * d2, (y + d102) + gm_trig(1, sn / d6) * d2, 2, 2, 0, 0xFFFFFF, 1);
+    return 1;
+}
+enum { TP_SINER, TP_ALPHA, TP_ROT, TP_FALL, TP_HURT, TP_PARENT, TP_GRCHANGE, TP_PREVGR, TP_CURGR, TP_N };
+static struct { int init, ok, k[TP_N], xcolor, grgr, graze; BuiltinFn merge; } tpb;
+static int native_tsunderplane_body_draw(Instance *self) {
+    static const char *const nm[TP_N] = {"siner", "alpha", "rot", "fall", "hurt", "parent", "grchange", "prevgr", "curgr"};
+    static const double d7 = 7, d10 = 10, d3 = 3, d4 = 4, d2 = 2, d76 = 76, d90 = 90, d154 = 154, d94 = 94, d07 = 0.7, d01 = 0.1;
+    RValue *v[TP_N], *gz = NULL;
+    Instance *par;
+    int k, have;
+    double xc, sn;
+    if (!tpb.init) {
+        tpb.init = 1;
+        tpb.ok = G.nspr > 399;
+        for (k = 0; k < TP_N; k++) if ((tpb.k[k] = key_of(nm[k])) < 0) tpb.ok = 0;
+        tpb.xcolor = key_of("x_color"); tpb.grgr = key_of("grgr"); tpb.graze = key_of("graze");
+        tpb.merge = builtin_lookup("merge_color");
+        if (tpb.xcolor < 0 || tpb.grgr < 0 || tpb.graze < 0 || !tpb.merge) tpb.ok = 0;
+    }
+    if (!tpb.ok) return 0;
+    for (k = 0; k < TP_N; k++) if (!real_var(self, tpb.k[k], &v[k])) return 0;
+    if (!num_is0(&v[TP_FALL]->r) || !num_is0(&v[TP_HURT]->r) || (unsigned)self->sprite_index >= (unsigned)G.nspr) return 0;
+    {
+        int t;
+        par = dbl_get_int(&v[TP_PARENT]->r, &t) ? inst_resolve_first(t) : NULL;
+    }
+    have = par != NULL;
+    if (have && !real_var(par, tpb.graze, &gz)) return 0;
+    /* (x_color made where missing, in the event's order; grgr below) */
+    ivar_make(self, tpb.xcolor);
+    for (k = 0; k < TP_N; k++) v[k] = ivar(self, tpb.k[k]);
+    /* 1 (hurt 0) */
+    sn = v[TP_SINER]->r = v[TP_SINER]->r + 1;
+    /* 2 (fall 0 < 3) */
+    v[TP_GRCHANGE]->r = v[TP_GRCHANGE]->r - 1;
+    if (have) {
+        v[TP_CURGR]->r = gz->r;
+        if (!num_eq(&v[TP_PREVGR]->r, &v[TP_CURGR]->r)) v[TP_GRCHANGE]->r = 7;
+        v[TP_PREVGR]->r = v[TP_CURGR]->r;
+    }
+    xc = 16777215;
+    if (num_gt(&v[TP_GRCHANGE]->r, &d_zero)) {
+        RValue a[3], r = rv_real(0);
+        a[0] = rv_real(16777215); a[1] = rv_real(255); a[2] = rv_real(v[TP_GRCHANGE]->r / d10);
+        tpb.merge(&r, 3, a);
+        xc = r.type == VT_REAL ? r.r : 0;
+    }
+    re_set(self, tpb.xcolor, xc);
+    if (!g_null_render) {
+        draw_sprite_ext(self->sprite_index, bi_sub(self, self->image_index), self->x + d94, (d76 + self->y) + gm_trig(0, sn / d7) * d3,
+                        2, 2, v[TP_ROT]->r, nat_ucol(xc), v[TP_ALPHA]->r);
+        draw_sprite_ext(397, bi_sub(self, self->image_index), d154 + self->x, (d90 + self->y) + gm_trig(0, sn / d7) * d3, 2, 2,
+                        v[TP_ROT]->r, 0xFFFFFF, v[TP_ALPHA]->r);
+    }
+    /* 3: fall 0 - nothing; 4: the blush */
+    if (have && num_gt(&gz->r, &d_zero)) {
+        double g = gz->r - 1;
+        if (num_gt(&g, &d3)) g = 3;
+        ivar_make(self, tpb.grgr);
+        re_set(self, tpb.grgr, g);
+        if (!g_null_render)
+            draw_sprite_ext(399, bi_sub(self, g), (self->x + d94) + gm_trig(0, sn / d7) * d2, (d76 + self->y) + gm_trig(0, sn / d7) * d4,
+                            2, 2, ivar(self, tpb.k[TP_ROT])->r, 0xFFFFFF, d07 + gm_trig(0, sn / d4) * d01);
+    }
+    return 1;
+}
+/* ------------------------------------------------------------ spec 099: Asgore's body and the purple glow at the bottom of his fight */
+static struct { int init, ok, part, partx, party, fakeanim, siner, moving, i; } agb;
+static int ag_row(Instance *self, int key, RValue **out) {
+    int k;
+    RValue *e = ivar(self, key);
+    if (!e || e->type != VT_ARR) return 0;
+    for (k = 0; k < 8; k++) { const RValue *el = arr_get(e->a, 0, k); if (!el || el->type != VT_REAL) return 0; }
+    *out = e;
+    return 1;
+}
+static int native_asgoreb_body_draw(Instance *self) {
+    static const int parts[8] = {632, 640, 639, 638, 635, 634, 637, 636};      /* part[0 .. 7] as step 4 sets them */
+    static const double d15 = 15, d03 = 0.3, d02 = 0.2, d01 = 0.1, d005 = 0.05;
+    RValue *pa, *px, *py, *fa, *sn, *mv;
+    double i;
+    int k;
+    if (!agb.init) {
+        agb.init = 1;
+        agb.part = key_of("part"); agb.partx = key_of("partx"); agb.party = key_of("party"); agb.fakeanim = key_of("fakeanim");
+        agb.siner = key_of("siner"); agb.moving = key_of("moving"); agb.i = key_of("i");
+        agb.ok = G.nspr > 640 && agb.part >= 0 && agb.partx >= 0 && agb.party >= 0 && agb.fakeanim >= 0 && agb.siner >= 0 &&
+                 agb.moving >= 0 && agb.i >= 0;
+    }
+    if (!agb.ok || !ag_row(self, agb.part, &pa) || !ag_row(self, agb.partx, &px) || !ag_row(self, agb.party, &py) ||
+        !real_var(self, agb.fakeanim, &fa) || !real_var(self, agb.siner, &sn) || !real_var(self, agb.moving, &mv))
+        return 0;
+    for (k = 0; k < 8; k++) if (body_spr(arr_get(pa->a, 0, k)->r) < 0) return 0;
+    ivar_make(self, agb.i);
+    pa = ivar(self, agb.part); px = ivar(self, agb.partx); py = ivar(self, agb.party);
+    fa = ivar(self, agb.fakeanim); sn = ivar(self, agb.siner); mv = ivar(self, agb.moving);
+    /* 1 */
+    for (i = 0, k = 0; k < 8; k++, i = i + 1)
+        if (!g_null_render)
+            draw_sprite_ext(body_spr(arr_get(pa->a, 0, k)->r), bi_sub(self, fa->r), self->x + arr_get(px->a, 0, k)->r,
+                            self->y + arr_get(py->a, 0, k)->r, 2, 2, 0, 0xFFFFFF, 1);
+    re_set(self, agb.i, i);
+    /* 2 */
+    sn->r = sn->r + 1;
+    fa->r = fa->r + d01;
+    /* 3 */
+    if (num_is1(&mv->r)) {
+        const double s = gm_trig(0, sn->r / d15), c = gm_trig(1, sn->r / d15);
+        vm_arr_set_real(py, 7, arr_get(py->a, 0, 7)->r + s * d03);
+        vm_arr_set_real(py, 6, arr_get(py->a, 0, 6)->r + s * d02);
+        vm_arr_set_real(py, 5, arr_get(py->a, 0, 5)->r + c * d01);
+        vm_arr_set_real(py, 4, arr_get(py->a, 0, 4)->r + c * d01);
+        vm_arr_set_real(py, 3, arr_get(py->a, 0, 3)->r + s * d01);
+        vm_arr_set_real(py, 0, arr_get(py->a, 0, 0)->r + s * d005);
+    }
+    /* 4 */
+    for (k = 7; k >= 0; k--) vm_arr_set_real(pa, k, parts[k]);
+    return 1;
+}
+static struct { int init, ok, siner, amt, fade, ac, i, fill; } pgr;
+static int native_purplegradienter_draw(Instance *self) {
+    static const double d15 = 1.5, d20 = 20, d08 = 0.8, d16 = 16, d003 = 0.03, d005 = 0.05;
+    RValue *sn, *amt, *fade;
+    double ac, i, rh, rw;
+    if (!pgr.init) {
+        pgr.init = 1;
+        pgr.siner = key_of("siner"); pgr.amt = key_of("amt"); pgr.fade = key_of("fade"); pgr.ac = key_of("ac"); pgr.i = key_of("i");
+        pgr.fill = script_is("ossafe_fill_rectangle", 0x35C38ABBu) ? script_code("ossafe_fill_rectangle") : -1;
+        pgr.ok = pgr.siner >= 0 && pgr.amt >= 0 && pgr.fade >= 0 && pgr.ac >= 0 && pgr.i >= 0 && pgr.fill >= 0;
+    }
+    if (!pgr.ok || !real_var(self, pgr.siner, &sn) || !real_var(self, pgr.amt, &amt) || !real_var(self, pgr.fade, &fade)) return 0;
+    /* (the variables the event makes, in its order) */
+    ivar_make(self, pgr.ac);
+    ivar_make(self, pgr.i);
+    /* 1 */
+    ac = d15 + gm_trig(0, ivar(self, pgr.siner)->r / d20);
+    re_set(self, pgr.ac, ac);
+    sn = ivar(self, pgr.siner);
+    sn->r = sn->r + 1;
+    /* 2, 3 */
+    g_draw_alpha = 1;
+    rh = tx_dbl(R.h); rw = tx_dbl(R.w);
+    for (i = 0; num_lt(&i, &(double){10}); i = i + 1) {
+        RValue a[4], r = rv_real(0);
+        re_set(self, pgr.i, i);
+        g_draw_alpha = (d08 - i / d16) * ivar(self, pgr.amt)->r;
+        g_draw_color = 8388736;
+        if (g_lite) {
+            /* Scenery: Reduced: the bands two by two, each pair one band at their mean alpha (five fills, not ten) */
+            const double j = i + 1;
+            if (dbl_get_int(&i, &(int){0}) && ((int)i & 1)) continue;
+            g_draw_alpha = (d08 - (i + 0.5) / d16) * ivar(self, pgr.amt)->r;
+            a[0] = rv_real(-10); a[1] = rv_real(rh - (i * i) * ac); a[2] = rv_real(rw + 10); a[3] = rv_real(rh - ((j + 1) * (j + 1)) * ac);
+        } else {
+            a[0] = rv_real(-10); a[1] = rv_real(rh - (i * i) * ac); a[2] = rv_real(rw + 10); a[3] = rv_real(rh - ((i + 1) * (i + 1)) * ac);
+        }
+        vm_run(pgr.fill, self, g_other, 4, a, &r);
+        rv_release(&r);
+    }
+    re_set(self, pgr.i, i);
+    /* 4, 5 */
+    g_draw_alpha = 1;
+    fade = ivar(self, pgr.fade);
+    if (num_is1(&fade->r)) {
+        amt = ivar(self, pgr.amt);
+        amt->r = amt->r - d003;
+        if (num_lt(&amt->r, &d005)) inst_destroy(self, 1);
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------ spec 098: obj_answernodule, Draw (Mettaton's quiz: the four answers)
+ * As the VM does it: the font and colours, the answer's text (or the special answer's number), its width and size, the
+ * two random numbers, the text at its place, the sprite while it is not answered.  With "Shaky text: still" (-stilltext,
+ * Scenery: Reduced) the text is drawn still - its two random numbers drawn all the same - as spec 035's writer does. */
+/* the key of a name the game gives more than one slot (phase), the one instance in holds; -1 if it holds none or both */
+static int key_in(Instance *in, const char *name) {
+    const int *v = vname_slots(name);
+    int k, s, found = -1;
+    for (k = 0; k < 3 && (s = v ? v[k] : game_var_slot_n(name, k)) >= 0; k++)
+        if (ivar(in, VAR_KEY(s))) { if (found >= 0) return -1; found = VAR_KEY(s); }
+    return found;
+}
+enum { AN_ANSWERED, AN_ANO, AN_QNO, AN_N2 };
+static struct { int init, ok, o_qa, setfont, k[AN_N2], atext, atext2, sizefactor, txtsize, answer, correct, mettamt, phase, g_lang;
+                BuiltinFn string, swidth; GMStr *special; } anb;
+static int native_answernodule_draw(Instance *self) {
+    static const char *const nm[AN_N2] = {"answered", "ano", "qno"};
+    static const double d2 = 2, dm1 = -1, d160 = 160, d3 = 3;
+    RValue *v[AN_N2], *at, *ph, *ans, *cor, *mett = NULL, t;
+    Instance *qa;
+    double sf, tw, q;
+    int k, ja, special;
+    if (!anb.init) {
+        anb.init = 1;
+        anb.ok = 1;
+        for (k = 0; k < AN_N2; k++) if ((anb.k[k] = key_of(nm[k])) < 0) anb.ok = 0;
+        anb.atext = key_of("atext"); anb.atext2 = key_of("atext2"); anb.sizefactor = key_of("sizefactor");
+        anb.txtsize = key_of("txtsize"); anb.answer = key_of("answer"); anb.correct = key_of("correct");
+        anb.mettamt = key_of("mettamt"); anb.phase = -2; anb.g_lang = global_slot("language");
+        anb.o_qa = find_object("obj_questionasker");
+        anb.setfont = script_is("scr_setfont", 0xE4CC76D6u) ? script_code("scr_setfont") : -1;
+        anb.string = builtin_lookup("string"); anb.swidth = builtin_lookup("string_width");
+        if (anb.atext < 0 || anb.atext2 < 0 || anb.sizefactor < 0 || anb.txtsize < 0 || anb.answer < 0 || anb.correct < 0 ||
+            anb.mettamt < 0 || anb.g_lang < 0 || anb.o_qa < 0 || anb.setfont < 0 || !anb.string || !anb.swidth)
+            anb.ok = 0;
+        if (anb.ok) anb.special = str_newz("special1");
+    }
+    if (!anb.ok || !(qa = first_of(anb.o_qa))) return 0;
+    if (anb.phase == -2) anb.phase = key_in(qa, "phase");
+    if (anb.phase < 0) { anb.phase = -2; return 0; }
+    for (k = 0; k < AN_N2; k++) if (!real_var(self, anb.k[k], &v[k])) return 0;
+    if (!(at = ivar(self, anb.atext)) || at->type != VT_STR || !real_var(qa, anb.phase, &ph) || !real_var(qa, anb.answer, &ans) ||
+        !real_var(qa, anb.correct, &cor) || g_globals[anb.g_lang].type != VT_STR)
+        return 0;
+    special = at->s->len == anb.special->len && !memcmp(at->s->s, anb.special->s, (size_t)at->s->len);
+    if (special && !real_var(qa, anb.mettamt, &mett)) return 0;
+    ja = !strcmp(g_globals[anb.g_lang].s->s, "ja");
+    /* 1, 2 */
+    { RValue a = rv_real(1), r = rv_real(0); vm_run(anb.setfont, self, g_other, 1, &a, &r); rv_release(&r); }
+    g_draw_color = 0xFFFFFF;
+    /* 3, 4 (the script may make variables: the entries again) */
+    ph = ivar(qa, anb.phase); ans = ivar(qa, anb.answer); cor = ivar(qa, anb.correct);
+    for (k = 0; k < AN_N2; k++) v[k] = ivar(self, anb.k[k]);
+    if (num_gt(&ph->r, &d2)) {
+        g_draw_color = 65535;
+        if (num_eq(&ans->r, &dm1)) self->visible = 0;
+    }
+    if (num_is1(&v[AN_ANSWERED]->r)) g_draw_color = num_eq(&cor->r, &v[AN_ANO]->r) ? 32768 : 255;
+    /* 5, 6 */
+    ivar_make(self, anb.atext2);
+    rm_set(ivar(self, anb.atext2), ivar(self, anb.atext));
+    q = ivar(self, anb.k[AN_QNO])->r;
+    if (special) {
+        const double l1 = ja ? 4 : 8, m = ivar(qa, anb.mettamt)->r;
+        for (k = 0; k < 4; k++) {
+            const double kk = k;
+            if (num_eq(&q, &kk)) {
+                RValue a = rv_real(k == 0 ? (m + l1) + d3 : k == 1 ? (m + l1) - d2 : k == 2 ? m + l1 : (m + l1) + d2), r = rv_real(0);
+                anb.string(&r, 1, &a);
+                rm_set(ivar(self, anb.atext2), &r);
+                rv_release(&r);
+            }
+        }
+    }
+    /* 7 */
+    ivar_make(self, anb.sizefactor);
+    ivar_make(self, anb.txtsize);
+    sf = 1;
+    {
+        RValue r = rv_real(0);
+        anb.swidth(&r, 1, ivar(self, anb.atext2));
+        tw = r.type == VT_REAL ? r.r : 0;
+        rv_release(&r);
+    }
+    if (num_gt(&tw, &d160)) sf = d160 / tw;
+    re_set(self, anb.sizefactor, sf);
+    re_set(self, anb.txtsize, tw);
+    /* 8, 9: the two random numbers, the first for y */
+    if (num_is0(&q) || num_eq(&q, &d2) || num_is1(&q) || num_eq(&q, &d3)) {
+        const int left = num_is0(&q) || num_eq(&q, &d2);
+        double r1, r2, X, Y;
+        const RValue *a2 = ivar(self, anb.atext2);
+        GMStr *s;
+        if (left) g_halign = 2;
+        r1 = gm_random(d2);
+        r2 = gm_random(d2);
+        X = left ? self->x - 20 : self->x + 60;
+        Y = self->y;
+        if (!wr_still_opt()) { X = X + r2; Y = Y + r1; }
+        s = a2->type == VT_STR ? (str_ref(a2->s), a2->s) : rv_tostr(a2);
+        draw_text_raw(X, Y, s->s, sf, 1, 0, g_draw_color, g_draw_alpha);
+        str_unref(s);
+    }
+    /* 10, 11 */
+    if (num_is0(&ivar(self, anb.k[AN_ANSWERED])->r) && num_eq(&ivar(qa, anb.phase)->r, &d2) && !g_null_render &&
+        (unsigned)self->sprite_index < (unsigned)G.nspr)
+        draw_sprite_ext(self->sprite_index, 0, self->x, self->y, 1, 1, 0, 0xFFFFFF, g_draw_alpha);
+    g_halign = 0;
+    (void)t;
+    return 1;
+}
+
 /* ------------------------------------------------------------ spec 065: the script textdata_ja, deferred until it is used
  * The Japanese text table (16,455 entries) is filled at start-up and read only in Japanese: its map is made lazy
  * instead (bi_ds.c fills it by running the script when the map is first used). */
@@ -5606,6 +5946,12 @@ void natives_init(void) {
         {"obj_barabody", EV_DRAW, 0xC2BFEB20u, native_barabody_draw},
         {"obj_mettatonb_body", EV_DRAW, 0x2AF9B106u, native_mettatonb_body_draw},
         {"obj_pyropebody", EV_DRAW, 0xFCFB41DFu, native_pyropebody_draw},
+        {"obj_vulkincloud", EV_DRAW, 0xA492800Cu, native_vulkincloud_draw},
+        {"obj_vulkinbody", EV_DRAW, 0xB150C5F0u, native_vulkinbody_draw},
+        {"obj_tsunderplane_body", EV_DRAW, 0xE0046356u, native_tsunderplane_body_draw},
+        {"obj_asgoreb_body", EV_DRAW, 0xC47C50FBu, native_asgoreb_body_draw},
+        {"obj_purplegradienter", EV_DRAW, 0x2BA52477u, native_purplegradienter_draw},
+        {"obj_answernodule", EV_DRAW, 0x040D529Bu, native_answernodule_draw},
         {"obj_afterimage_asriel", EV_DRAW, 0x75617A57u, native_afterimage_draw},
         {"obj_ultimatrail", EV_DRAW, 0x88F8E0BEu, native_ultimatrail_draw},
         {"obj_ultimabullet", EV_STEP, 0x4E59A8C1u, native_ultimabullet_step},
