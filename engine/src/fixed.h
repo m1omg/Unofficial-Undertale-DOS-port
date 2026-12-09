@@ -232,6 +232,26 @@ static inline int dint(double v, int *out) {
     *out = (int)(f >> 24);
     return 1;
 }
+#if UT_FIXED_PATHS
+/* isc_sincos_deg of a whole number of degrees (|rot| < 2^12, as isc_sincos_deg takes) from a table of the 360, each
+ * made by isc_sincos_deg itself the first time it is asked: its reduction is exact, so |rot| and |rot| mod 360 give the
+ * same values, and a negative angle the sine negated, as isc_sincos_deg does it.  0 for other angles.  (Glyde's shots
+ * turn by whole degrees: ~140 new transforms a frame, each a Taylor series of ~20 128-bit products) */
+static int isc_sincos_whole(double rot, int64_t *s62, int64_t *c62) {
+    static int64_t ts[360], tc[360];
+    static uint8_t have[360];
+    int d, a;
+    if (!dint(rot, &d) || d <= -4096 || d >= 4096) return 0;
+    a = (d < 0 ? -d : d) % 360;
+    if (!have[a]) {
+        if (!isc_sincos_deg((double)a, &ts[a], &tc[a])) return 0;
+        have[a] = 1;
+    }
+    *s62 = d < 0 ? -ts[a] : ts[a];
+    *c62 = tc[a];
+    return 1;
+}
+#endif
 /* an unsigned key that orders like the double: a > b exactly when dkey(a) > dkey(b), with -0 equal
  * to +0.  Not for NaN (dnan tells). */
 static inline uint64_t dkey(double v) {

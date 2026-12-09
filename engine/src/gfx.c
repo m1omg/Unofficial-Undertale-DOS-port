@@ -1552,6 +1552,71 @@ static int geo_frac_b(Geo *q, int tx, int ty, int w, int h, const BlitArgs *rest
     q->axpos = !q->nx;
     return 1;
 }
+/* geo_frac_b's geometry where the part's height is not a whole number (Memoryhead's slices: draw_sprite_part rows of
+ * height 1 + a sine - ~147 a frame, each the double set-up without a 387): the rectangle's other values whole (below
+ * 2^16), rh below 2^16 in size.  v1 = fl(rt + rh) is taken in 2^-32 (rh rounded to it: under 2^-33 off, the double
+ * sum's own rounding under 2^-37) and every decision made from it - v1 against ty + h and v0, iceil(v1), and r1 =
+ * ceil(Y1 - 1/2) with Y1 = ay v1 + by (ay a power of two) - only where the value lies 2^-20 or more from where the
+ * decision turns; else 0 (the double code).  The rest as geo_frac_b. */
+static int geo_frac_h(Geo *q, int tx, int ty, int w, int h, const BlitArgs *restrict b) {
+    int64_t X, Y, t, X0, X1, Y0, Y1, RH, V1, lim;
+    int kxs, kys, nxs, nys, u0, u1, v0, irl, irt, irw, iox, ioy, cv;
+    if (!gt_fixed() || !dpow2(b->xs, &kxs, &nxs) || !dpow2(b->ys, &kys, &nys)) return 0;
+    if (kxs < -4 || kxs > 4 || kys < -4 || kys > 4 || gt_kx < -4 || gt_kx > 4 || gt_ky < -4 || gt_ky > 4) return 0;
+    if (!dwhole21(&b->rl, &irl) || !dwhole21(&b->rt, &irt) || !dwhole21(&b->rw, &irw) || !dwhole21(&b->ox, &iox) ||
+        !dwhole21(&b->oy, &ioy) || !dfixn(b->rh, 32, &RH))
+        return 0;
+    if (!dfixn(b->x, 32, &X) || !dfixn(b->y, 32, &Y)) return 0;
+    if (X <= -(1ll << 50) || X >= (1ll << 50) || Y <= -(1ll << 50) || Y >= (1ll << 50)) return 0;     /* |x| < 2^18 */
+    if (iox <= -(1 << 16) || iox >= (1 << 16) || ioy <= -(1 << 16) || ioy >= (1 << 16) || irl <= -(1 << 16) ||
+        irl >= (1 << 16) || irt <= -(1 << 16) || irt >= (1 << 16) || irw < 0 || irw >= (1 << 16) ||
+        RH <= -(1ll << 48) || RH >= (1ll << 48))
+        return 0;
+    if (gt_xo <= -(1ll << 42) || gt_xo >= (1ll << 42) || gt_yo <= -(1ll << 42) || gt_yo >= (1ll << 42)) return 0;
+    u0 = irl > tx ? irl : tx;
+    v0 = irt > ty ? irt : ty;
+    u1 = irl + irw < tx + w ? irl + irw : tx + w;
+    /* v1 = rt + rh, or ty + h where that is less */
+    V1 = ((int64_t)irt << 32) + RH;
+    lim = (int64_t)(ty + h) << 32;
+    if (V1 > lim + GF_MB) V1 = lim;
+    else if (V1 >= lim - GF_MB) return 0;
+    q->prec = 1;
+    q->bx = q->by = 0;
+    if (u1 <= u0) { q->empty = 1; return 1; }
+    if (V1 < ((int64_t)v0 << 32) - GF_MB) { q->empty = 1; return 1; }
+    if (V1 <= ((int64_t)v0 << 32) + GF_MB) return 0;
+    q->empty = 0;
+    q->kx = kxs + gt_kx; q->nx = nxs;
+    q->ky = kys + gt_ky; q->ny = nys;
+    t = gf_scale((int64_t)iox << 32, kxs);
+    q->bx32 = gf_scale(X - (nxs ? -t : t), gt_kx) + (int64_t)((uint64_t)gt_xo << 8);
+    t = gf_scale((int64_t)ioy << 32, kys);
+    q->by32 = gf_scale(Y - (nys ? -t : t), gt_ky) + (int64_t)((uint64_t)gt_yo << 8);
+    t = gf_scale((int64_t)u0 << 32, q->kx); X0 = (q->nx ? -t : t) + q->bx32;
+    t = gf_scale((int64_t)u1 << 32, q->kx); X1 = (q->nx ? -t : t) + q->bx32;
+    t = gf_scale((int64_t)v0 << 32, q->ky); Y0 = (q->ny ? -t : t) + q->by32;
+    t = gf_scale(V1, q->ky); Y1 = (q->ny ? -t : t) + q->by32;
+    if (X0 > X1) { t = X0; X0 = X1; X1 = t; }
+    if (Y0 > Y1) { t = Y0; Y0 = Y1; Y1 = t; }
+    if (!geo_cnear(X0 - (1ll << 31), &q->c0) || !geo_cnear(X1 - (1ll << 31), &q->c1) ||
+        !geo_cnear(Y0 - (1ll << 31), &q->r0) || !geo_cnear(Y1 - (1ll << 31), &q->r1))
+        return 0;
+    /* iv1 = iceil(v1) - 1: v1 whole (the clamp) or not near a whole number */
+    if (!(V1 & 0xFFFFFFFFll)) cv = (int)(V1 >> 32);
+    else if (!geo_cnear(V1, &cv)) return 0;
+    q->iu0 = u0; q->iu1 = u1 - 1; q->iv0 = v0; q->iv1 = cv - 1;
+    q->ax1 = !q->nx && q->kx == 0;
+    q->off = 0;
+    if (q->ax1) {
+        int cc;
+        if (!geo_cnear((1ll << 31) - q->bx32, &cc)) return 0;
+        q->off = cc - 1;
+    }
+    q->half = !q->nx && !q->ny && q->kx == -1 && q->ky == -1;
+    q->axpos = !q->nx;
+    return 1;
+}
 /* (int32_t)(((c + 0.5 - b) / a + 8192.0) * 65536.0) from b in 2^-32, a = (-1)^n 2^k; *ok 0 near a truncation */
 static int32_t geo_f32(int64_t b32, int k, int n, int c, int *ok) {
     int64_t v = ((int64_t)c << 32) + (1ll << 31) - b32;
@@ -1642,7 +1707,7 @@ static int rot_xf_int(RotXf *e, double rot, double xs, double ys) {
     const uint32_t ex = (uint32_t)(dbits(xs) >> 52) & 0x7FF, ey = (uint32_t)(dbits(ys) >> 52) & 0x7FF;
     if (!dpow2(g_xs, &kx, &nx) || !dpow2(g_ys, &ky, &ny) || nx || ny) return 0;
     if (ex < 1023 - 4 || ex >= 1023 + 4 || ey < 1023 - 4 || ey >= 1023 + 4) return 0;    /* |xs|, |ys| in [1/16, 16) */
-    if (!isc_sincos_deg(rot, &s62, &c62)) return 0;
+    if (!isc_sincos_whole(rot, &s62, &c62) && !isc_sincos_deg(rot, &s62, &c62)) return 0;
     {
         const double rx = rot_rcp(xs), ry = rot_rcp(ys);
         /* xs g_xs, xs g_ys, ys g_xs, ys g_ys and their reciprocals in 2^-56 (each below 64) */
@@ -2937,7 +3002,8 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
     geo.prec = 0;
     fast = dzero(rot) && (((UT_FIXED_PATHS || g_geo_int) && ba->iw && gt_whole() && geo_whole(&geo, tx, ty, w, h, ba)) ||
                               ((UT_FIXED_PATHS || g_geo_int) && geo_fixed_b(&geo, tx, ty, w, h, ba)) ||
-                              ((UT_FIXED_PATHS || g_geo_int) && ba->iw && geo_frac_b(&geo, tx, ty, w, h, ba)));
+                              ((UT_FIXED_PATHS || g_geo_int) && ba->iw && geo_frac_b(&geo, tx, ty, w, h, ba)) ||
+                              (UT_FIXED_PATHS && !ba->iw && geo_frac_h(&geo, tx, ty, w, h, ba)));
     if (UT_FIXED_PATHS && !fast && dzero(rot) && far_outside(tx, ty, w, h, rl, rt, rw, rh, x, y, ox, oy, xs, ys)) {
 #ifdef GEOM_CHECK
         /* test build: the double code must agree that nothing lands on the target */
@@ -4095,6 +4161,27 @@ static double __attribute__((noinline)) lite_alpha_override(double alpha) {
         return g_lite_alpha[o] == 255 ? 1.0 : int_dbl(g_lite_alpha[o]) * (1.0 / 255);
     return alpha;
 }
+/* ---- Scenery: Reduced (g_lite), spec 083: Asriel's afterimages in his first fight (obj_afterimage_asriel: a copy of
+ * the body at twice its size made each frame, drawn ~22 times as its alpha falls from 0.48 to ~0.06 - up to 23 at once).
+ * With -lite its draw_sprite_ext is done only while the alpha passed is 0.25 or more, and of those afterimages only one
+ * in two: the afterimages are counted at their first Draw (kept by id, 64 slots: ~23 live) and the odd ones are not
+ * drawn.  Their events run as before (alpha, hue, colour, the destroy); only these pixels change. */
+static int ai_obj = -2;                          /* obj_afterimage_asriel's index (-1: none), -2 before the first look */
+static struct { int32_t id; uint8_t draw; } ai_tab[64];
+static unsigned ai_count;
+static int afterimage_skip(double alpha) {
+    const uint64_t ab = dbits(alpha);
+    int slot;
+    if (ai_obj == -2) ai_obj = find_object("obj_afterimage_asriel");
+    if (g_draw_inst->obj != ai_obj || ai_obj < 0) return 0;
+    if ((ab >> 63) || ab < 0x3FD0000000000000ull) return 1;          /* below 0.25 (or not a number above it) */
+    slot = (int)((unsigned)g_draw_inst->id & 63);
+    if (ai_tab[slot].id != g_draw_inst->id || !ai_tab[slot].draw) {        /* its first Draw: counted */
+        ai_tab[slot].id = g_draw_inst->id;
+        ai_tab[slot].draw = (uint8_t)(1 + (ai_count++ & 1));              /* 1: drawn, 2: not */
+    }
+    return ai_tab[slot].draw != 1;
+}
 void draw_sprite_ext(int spr, double sub, double x, double y, double xs, double ys, double rot, uint32_t col, double alpha) {
     BlitArgs b;
     extern uint8_t *g_lite_alpha;
@@ -4109,6 +4196,7 @@ void draw_sprite_ext(int spr, double sub, double x, double y, double xs, double 
         dr_op_sprx(&a);
         return;
     }
+    if (__builtin_expect(g_lite != 0, 0) && g_draw_inst && afterimage_skip(alpha)) return;
     b.x = x; b.y = y; b.xs = xs; b.ys = ys; b.rot = rot; b.alpha = alpha; b.col = col;
     draw_sprite_b(spr, sub, &b);
 }
@@ -5636,6 +5724,59 @@ void prim_line(double x1, double y1, double x2, double y2, uint32_t col, double 
     }
 }
 
+/* ---- Scenery: Reduced (g_lite), spec 083: the star bullets' trails in Asriel's final form (obj_ultimatrail's four
+ * draw_line_width calls a frame each, widths 2, 4, 6, 8: a wide line's corners were a square root and four divisions
+ * of soft float).  With -lite such a line is drawn with integer arithmetic only: the same segment, its ends on the
+ * nearest whole pixels, in the same colour; at each step of its longer side a run of t pixels across it, t = the width
+ * at the view's scale rounded (1, 2, 3, 4 at x 0.5: the tail still tapers; across a slanted line a little thinner than
+ * the original's).  Opaque lines (alpha 1) only; others, and coordinates that are not simple, as before.  The trail's
+ * history and draw_set_color run as before (the star reads its xprev[12]); only these pixels change. */
+static int tr_obj = -2;                          /* obj_ultimatrail's index (-1: none), -2 before the first look */
+static int tr_pt(double v, int k, int o, int *out) {
+#if UT_FIXED_PATHS
+    double t;
+    return vt_exact(v, k, o, &t) && dbl_round_int(&t, out);
+#else
+    const double t = v * (k < 0 ? 1.0 / (1 << -k) : (double)(1 << k)) + o;
+    if (!(t > -30000 && t < 30000)) return 0;
+    *out = ifloor(t + 0.5);
+    return 1;
+#endif
+}
+static int trail_line(double x1, double y1, double x2, double y2, double w, uint32_t col, double alpha) {
+    int kx, nx, ky, ny, ox, oy, X0, Y0, X1, Y1, iw, t, dx, dy, sx, sy, n, e, i, lo, hi, a, b;
+    uint8_t ci;
+    if (!done(alpha) || !dbl_get_int(&w, &iw) || iw < 1 || iw > 64) return 0;
+    if (!dpow2(g_xs, &kx, &nx) || nx || !dpow2(g_ys, &ky, &ny) || ny || kx != ky || !dbl_get_int(&g_xo, &ox) ||
+        !dbl_get_int(&g_yo, &oy))
+        return 0;
+    if (!tr_pt(x1, kx, ox, &X0) || !tr_pt(y1, ky, oy, &Y0) || !tr_pt(x2, kx, ox, &X1) || !tr_pt(y2, ky, oy, &Y1)) return 0;
+    t = kx >= 0 ? iw << kx : (iw + (1 << (-kx - 1))) >> -kx;
+    if (t < 1) t = 1;
+    ci = col_index(col);
+    gfx_flush();
+    dx = X1 - X0; dy = Y1 - Y0;
+    sx = dx < 0 ? -1 : 1; sy = dy < 0 ? -1 : 1;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    lo = -(t - 1) / 2; hi = lo + t;              /* (the run across: [lo, hi) about the line) */
+    if (dx >= dy) {                              /* along x: runs down the column */
+        for (n = 0, e = dx / 2, a = X0, b = Y0; n <= dx; n++, a += sx) {
+            if ((unsigned)a < (unsigned)T.w && (!gc_on || (a >= gc_x0 && a < gc_x1)))
+                for (i = b + lo; i < b + hi; i++)
+                    if ((unsigned)i < (unsigned)T.h && (!gc_on || (i >= gc_y0 && i < gc_y1))) T.pix[i * T.w + a] = ci;
+            if ((e -= dy) < 0) { e += dx; b += sy; }
+        }
+    } else {                                     /* along y: runs along the row */
+        for (n = 0, e = dy / 2, a = X0, b = Y0; n <= dy; n++, b += sy) {
+            if ((unsigned)b < (unsigned)T.h && (!gc_on || (b >= gc_y0 && b < gc_y1)))
+                for (i = a + lo; i < a + hi; i++)
+                    if ((unsigned)i < (unsigned)T.w && (!gc_on || (i >= gc_x0 && i < gc_x1))) T.pix[b * T.w + i] = ci;
+            if ((e -= dx) < 0) { e += dy; a += sx; }
+        }
+    }
+    return 1;
+}
 void prim_line_width(double x1, double y1, double x2, double y2, double w, uint32_t col, double alpha) {
     double dx, dy, len, nx, ny;
     double px[4], py[4];
@@ -5643,6 +5784,10 @@ void prim_line_width(double x1, double y1, double x2, double y2, double w, uint3
     if (__builtin_expect(g_ffast_capture, 0)) { ffast_capture_linew(x1, y1, x2, y2, w, col, alpha); return; }  /* (ffast.c) */
     if (dr_rec && T.pix == g_screen.pix) { dr_op_linew(x1, y1, x2, y2, w, col, alpha); return; }
     if (g_lcell_on && T.pix == g_screen.pix) { double xx[2] = {x1, x2}, yy[2] = {y1, y2}; lcell_pts(xx, yy, 2, 1, fabs(w) / 2 + 1); }
+    if (__builtin_expect(g_lite != 0, 0) && g_draw_inst) {
+        if (tr_obj == -2) tr_obj = find_object("obj_ultimatrail");
+        if (g_draw_inst->obj == tr_obj && tr_obj >= 0 && trail_line(x1, y1, x2, y2, w, col, alpha)) return;
+    }
     dx = x2 - x1; dy = y2 - y1; len = sqrt(dx * dx + dy * dy);
     if (len < 1e-9) { prim_rect(x1 - w / 2, y1 - w / 2, x1 + w / 2 - 1, y1 + w / 2 - 1, col, alpha, 0); return; }
     if (w * g_xs <= 1.01) { prim_line(x1, y1, x2, y2, col, alpha); return; }

@@ -67,7 +67,10 @@ static int rp_int(RotProd *p, Instance *in, const Sprite *s) {
     double xs[2], ys[2];
     int64_t s62, c62, X[2], Y[2];
     int i;
-    if (!isc_sincos_deg(-in->image_angle, &s62, &c62)) return 0;
+    {
+        const double na = -in->image_angle;
+        if (!isc_sincos_whole(na, &s62, &c62) && !isc_sincos_deg(na, &s62, &c62)) return 0;
+    }
     xs[0] = (s->bl - s->ox) * in->image_xscale;
     xs[1] = (s->br + 1 - s->ox) * in->image_xscale;
     ys[0] = (s->bt - s->oy) * in->image_yscale;
