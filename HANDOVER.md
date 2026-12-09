@@ -75,6 +75,64 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   opened (only `--cli` was run).
 
 
+## 6.44 in short
+B's round 13 (clean 896d262..a1420d0) on 896d262 (6.43). For round 14, B first wins back the 64 KB lost at 8 MB's game
+start with the 386 options (see Memory), then profiles again and works on Glyde (gly135), Asriel's final form (asf256),
+Asgore's no-FPU gap in the default game (asg100d: 66 / 141) and Asriel's walls in the default game by runs (asr255d).
+- Exact (the default game and the 386 options): 1771ec2, a turned blit's row columns from a quotient and remainder
+  carried from row to row instead of the column search. 48eab4c, transforms also kept by their numbers: a second
+  64-entry table (2 ways a set, by the five values' bits) looked at where the instance's set misses; an entry is a
+  function of those values alone. e6f9181, spec 103: obj_glydeshot's Draw in C (the same doubles; the alphas of each
+  whole siner made once; without a 387 the scale's +0.05 steps from a memo; the VM's when siner, aa or global.turntimer
+  is not a number). a4a2a7a: a picture too big to keep is marked and walked at once (none in any timing window).
+  a1420d0: magnified turned blits walked by spans (Glyde's big shot: its 12 x 12 image at 10x and 13.5x), and the 8.24
+  walks' shift a constant.
+- A read the code: the handler against the byte code (order, operands, the builtin's colour and image arguments; a
+  second instance_destroy on a marked instance does nothing in inst_destroy), the transform copies (RotXf has no
+  pointers; the box cache keeps its own key), the too-big mark (only ever a plain walk).
+- Memory (A's 8 MB runs, public build): with the 386 options game start is 1868 KB free in every window (896d262: 1932;
+  without the options still 1932): round 13's growth (program +12.8 KB and its tables) crossed one 64 KB step on top of
+  what -lite allocates at start. No errors, times as at 16 MB, the memory guard working harder (asf256 11 times / 538
+  KB, was 8 / 508; vul77 once / 75 KB, was none). A released it so and made winning the 64 KB back round 14's first
+  item.
+- Not done: the per-blit set-up itself (~1600 instructions a blit with a 387, ~3200 without, spread over twenty-odd
+  small steps). B's asr255d profile: ~181 ms a frame is Asriel's walls (80 held strips drawn in one pass, ~23
+  instructions a pixel over ~77k pixels), the afterimages ~105 ms; the 386 options bring these to ~31 and ~16 ms.
+Harness, ms a frame (387 / no FPU), 6.43 -> 6.44:
+- 386 options: gly135 181 -> 158 / 220 -> 189, asf256 97 -> 95 / 130 -> 128, mex81 49 -> 48 / 76 -> 74, sans95 57 -> 56
+  / 88 -> 88, undx92 44 -> 43 / 55 -> 54; unchanged within ~1 ms: asr255 73 / 93, mem85 35 / 69, rip90 36 / 64, neo94 45
+  / 52, muf56 42 / 56, bara49 25 / 32, bara76 25 / 32, vul77 31 / 41, mtq48 24 / 30, pyr78 24 / 30, asg100 62 / 85,
+  dust24 33 / 40, tor22 28 / 33, nap20t 25 / 39, nap20b 23 / 28.
+- Default options: asg100d 67 -> 66 / 142 -> 141; unchanged: asr255d 324 / 361, asf256d 91 / 101, dust24d 55 / 70,
+  rip90d 33 / 60, sans95d 34 / 42.
+Checks against 6.43's engine (run_644.sh, a1420d0 against 896d262):
+- hc: default and portable 592/592 identical; the natives against -nonative 592/592.
+- With the 386 options and the state switches: 592/592 identical, pictures and states (round 13 has no Reduced cut).
+- 15 long battles (22, 20, 24, 100, 101, 255, 256, 95, 81, 56, 92, 90, 94, 77 and 48; 1400-2600 frames): default
+  identical; portable (the last ten) identical; with the 386 options and the state switches identical too, pictures and
+  states.
+- The public tree's DOS programs are the timed build (dos644_a1420d0): gfx.c and natives.c as clean's, main.c clean's
+  hunks over the public -checkdata lines; SAVECONV.EXE unchanged; its Linux build against clean a1420d0: hc 592/592
+  identical.
+- No x87 in the no-FPU assembly (36 files); the image's 124 x87-looking bytes (6.43: 136) are data in .text (bvars.o 26,
+  natives_init's tables 22, pm_pow's constants 22, ...) and DJGPP's exception module; the same 213 library members as
+  6.43.
+- DOS frame hashes (test builds printing FH to stdout, both programs, 6.43 against 6.44, -fhash 1 over the whole run):
+  all 23 windows identical in both programs, every frame: in the default game asr255d, asf256d, sans95d, gly135d,
+  mex81d, muf56d, mem85d, undx92d, rip90d, neo94d, bara49d, bara76d, mtq48d, pyr78d and vul77d; with the 386 options
+  sans95, gly135, mem85, rip90, neo94, muf56, mex81 and undx92.
+- 8 MB (DOSBox memsize=8): at game start without options 1932 KB free with UTNOFPU and 2252 KB with UNDERTAL, after 3
+  frames 1804 / 2188, as in 6.43; with the 386 options 1868 KB in every window (6.43: 1932): round 13's growth (UTNOFPU
+  +12.8 KB and its tables) crossed one 64 KB step on top of what -lite allocates at start; the default game's windows
+  (asf256d, asr255d, rip90d, sans95d) still start at 1932. With UTNOFPU undx92, neo94, mex81, muf56, asr255, asf256,
+  bara49, bara76, mtq48, pyr78, vul77, sans95 and rip90 with the 386 options and asr255d, asf256d, sans95d and rip90d in
+  the default game run to the end within 0.5 ms of the 16 MB times (asr255d +0.44), no errors. With -debug the memory
+  guard works harder: asf256 11 times, 538 KB (6.43: 8, 508); asf256d 10 times, 431 KB (10, 408); asr255d twice, 285 KB
+  (180); pyr78 once, 93 KB (8); vul77 once, 75 KB (none); asf256d ends with 0 KB free (12).
+- sans95d +1.0 ms with a 387 in the timing runs, all of it step time: with -ftlog both builds give the same (33.42 /
+  33.39 ms), the build layout. nap20t +0.4 / +0.3 is real and small: Napstablook's tears make a new transform every
+  frame, so the second transform table's lookup and copy are paid without a hit (with -ftlog 24.13 -> 24.51 ms).
+
 ## 6.43 in short
 B's round 12 (clean 7c81228..896d262) on 7c81228 (6.42). For round 13, B works on Glyde's shots (spec 103: two turned
 see-through blits a shot, ~140 a frame), the set-up of small turned blits (Glyde, Asriel's stars, Mettaton EX) and a
@@ -708,10 +766,14 @@ allocated at first use).
    - 6.43: kept turned pictures (exact, moved by whole pixels where the numbers are exact), the fractional geometry
      without margins on 2^-12 positions, spec 034 (Memoryhead's rows in whole numbers). sans95 62 -> 57 / 101 -> 88,
      mem85 35 -> 35 / 76 -> 69, undx92 45 -> 44 / 58 -> 55, mex81 49 -> 49 / 78 -> 76 ms.
-   - Next (B's round 13, from 2026-12-09): Glyde's shots (spec 103, gly135 181 / 220: ~140 small turned see-through
-     blits a frame, bullets: exact in every mode), the set-up of small turned blits (Glyde, Asriel's stars in asf256,
-     mex81), kept pictures too big to keep not recorded again, and a DOS profile of asr255d for information. Still slow:
-     Glyde (gly135 181 / 220), Asriel (asr255 73 / 93, asf256 97 / 130, asr255d 324 / 361).
+   - 6.44: spec 103 in C (obj_glydeshot), turned blits' row columns by arithmetic, transforms kept by their numbers,
+     magnified turned blits walked by spans, pictures too big to keep not recorded again. gly135 181 -> 158 / 220 ->
+     189, asf256 97 -> 95 / 130 -> 128, mex81 49 -> 48 / 76 -> 74, asg100d 67 -> 66 / 142 -> 141 ms.
+   - Next (B's round 14, from 2026-12-09): first the 64 KB back at 8 MB's game start with the 386 options (1868 -> 1932
+     KB), then fresh DOS profiles and exact levers: Glyde (gly135 158 / 189), Asriel's final form (asf256 95 / 128: the
+     stars' set-up, make_color_hsv without a 387), Asgore's no-FPU gap in the default game (asg100d 66 / 141), and
+     Asriel's walls in the default game by runs (asr255d 324 / 361: ~181 ms at 23 instructions a pixel). Still slow:
+     Glyde (gly135 158 / 189), Asriel (asr255 73 / 93, asf256 95 / 128, asr255d 324 / 361).
    - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
      changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.

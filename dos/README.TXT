@@ -1026,6 +1026,27 @@ What differs:
         where that gives the same values.  An 8 MB PC has as much
         memory free as with 6.42 (1932 KB at the start of the game).
 
+  * Version 6.44 (2026-12-09):
+      - Glyde's fight faster on a 386, and Asriel's final form,
+        Mettaton EX and Asgore a little faster.  At about a
+        386DX-40's speed, a frame (step, draw and show):
+                                        with a 387       without a 387
+          With the 386 options:
+          Glyde                       181 -> 158 ms   220 ->  189 ms
+          Asriel's final form          97 ->  95 ms   130 ->  128 ms
+          Mettaton EX                  49 ->  48 ms    76 ->   74 ms
+          In the default game:
+          Asgore                       67 ->  66 ms   142 ->  141 ms
+      - The game and its pictures are the same as 6.43's, with or
+        without the 386 options.  Glyde's shots run as native code,
+        and turned pictures are set up faster: the ends of their
+        rows are worked out instead of searched for, a turn and
+        scale used before is found again by its numbers, and a
+        magnified picture is drawn a run of pixels at a time.  On an
+        8 MB PC with the 386 options 1868 KB are free when the game
+        starts (6.43: 1932, 6.41: 1868); every battle tested still
+        runs to the end at about the same speed as with 16 MB.
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 
