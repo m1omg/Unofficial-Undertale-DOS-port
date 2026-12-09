@@ -924,6 +924,34 @@ What differs:
         the walls of the frame before), and his afterimages are two
         frames apart instead of one.  The game is the same.
 
+  * Version 6.40 (2026-12-09):
+      - Mettaton's quiz, Pyrope and the Royal Guards faster on a 386,
+        and Asriel's fights again.  At about a 386DX-40's speed, a
+        frame (step, draw and show):
+                                        with a 387       without a 387
+          With the 386 options:
+          Mettaton's quiz              43 ->  27 ms    55 ->   38 ms
+          Pyrope (two)                 41 ->  27 ms    50 ->   35 ms
+          Royal Guards 01 and 02       37 ->  32 ms    46 ->   39 ms
+          Royal Guards 03 and 04       37 ->  31 ms    47 ->   39 ms
+          Asriel's first fight        102 ->  73 ms   147 ->   93 ms
+          Asriel's final form         111 ->  97 ms   152 ->  130 ms
+          In the default game:
+          Asriel's first fight        345 -> 324 ms   408 ->  362 ms
+          Asriel's final form          93 ->  91 ms   105 ->  102 ms
+      - In the default game the game and its pictures are the same as
+        6.39's: Asriel's walls, stars, trails, afterimages and final
+        form, his check text (the infinity sign) and the bodies of
+        the Royal Guards, Mettaton's box form and Pyrope run as
+        native code.  The new code takes 64 KB, so an 8 MB PC has as
+        much free memory as with 6.38.
+      - Scenery effects: Reduced: in those three bodies a part turned
+        by 5 degrees or less is drawn upright (Mettaton's box no
+        longer rocks, the guards' fists and Pyrope's heads no longer
+        tilt) and the guards' legs and shoes no longer breathe;
+        Asriel's check text is drawn still, as other text is with
+        Shaky text: still.  The game is the same.
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 

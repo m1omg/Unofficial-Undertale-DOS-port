@@ -74,6 +74,49 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+## 6.40 in short
+B's round 9 (clean 8c3bb0e..3c3fdea) on 847473b (6.39). For round 10, A's specs 097-099 (3a33383, B's question 091:
+Vulkin and Tsunderplane, Mettaton's quiz's answers and asker, Asgore's body and the purple glow).
+- Exact (the default game and the 386 options): 8c3bb0e, specs 090-093 in C: obj_roundedge's Draw (the 80 strips'
+  arguments in C, strips that draw nothing not made; the frame ftimer 670 -> 671 left to the VM), the afterimages', the
+  trails' and the stars' events (make_color_hsv cached by its arguments' bits), obj_afinal_body's Draw (frames with
+  ucon 1/4/6, bcon 1/6 or darker 1 left to the VM; an alpha-0 black fill skipped), the writer's \z code (Asriel's
+  check text in the C writer; a shaken sign stops the text being kept); the variable "hp" has two slots (inst_key_of
+  picks the instance's); f32dec8, specs 094-096 in C (obj_barabody, obj_mettatonb_body, obj_pyropebody).
+- Lossy, -lite only: 3c3fdea, in those three bodies any part turned by 5 degrees or less drawn upright (Mettaton's box
+  no longer rocks, the guards' fists and Pyrope's heads no longer tilt; the falchions, Pyrope's swinging feet and
+  Mettaton sliding still turn), the guards' legs and shoes at scale 2. Asriel's check text drawn still under the still
+  options (it was left to the VM, which shook it).
+- The handlers' code: ~49 KB of text in UTNOFPU, 44 KB in UNDERTAL: 64 KB less free at 8 MB (as 6.38).
+Harness, ms a frame (387 / no FPU), 6.39 -> 6.40:
+- 386 options: mtq48 43 -> 27 / 55 -> 38, pyr78 41 -> 27 / 50 -> 35, bara49 37 -> 32 / 46 -> 39, bara76 37 -> 31 / 47 ->
+  39, asr255 102 -> 73 / 147 -> 93, asf256 111 -> 97 / 152 -> 130; unchanged within ~1 ms: vul77 38 / 49, gly135 180 /
+  220, sans95 66 / 106, mem85 35 / 76, mex81 49 / 78, neo94 46 / 53, undx92 46 / 59, rip90 50 / 82, muf56 43 / 57,
+  asg100 65 / 89, dust24 33 / 40, tor22 28 / 33, nap20t 24 / 39, nap20b 23 / 28.
+- Default options: asr255d 345 -> 324 / 408 -> 362, asf256d 93 -> 91 / 105 -> 102; unchanged: asg100d 69 / 144, dust24d
+  55 / 70, sans95d 33 / 43.
+Checks against 6.39's engine (run_640.sh, 3c3fdea against 847473b):
+- hc: default and portable 592/592 identical; the natives against -nonative 592/592.
+- With the 386 options and the state switches: the states identical in all 592; the pictures differ only in battle48,
+  battle49, battle52, battle76, battle78, walk_bringitinguys and walk_quizholder (the bodies' small turns upright).
+- 13 long battles (22, 20, 24, 100, 101, 255, 256, 95, 81, 56, 92, 90, 94; 1400-2600 frames): default identical;
+  portable (the last eight) identical; with the 386 options states and pictures identical in all 13.
+- The public tree's DOS programs are the timed build (dos640_3c3fdea); SAVECONV.EXE unchanged; its Linux build against
+  clean 3c3fdea: hc 592/592 identical.
+- No x87 in the no-FPU assembly (36 files); the image's 150 x87-looking bytes are data in .text.
+- DOS frame hashes (test builds printing FH to stdout, both programs, 6.39 against 6.40, -fhash 1 over the whole run):
+  in the default game asr255d, asf256d, sans95d, gly135d, mex81d, muf56d, mem85d, undx92d, rip90d, neo94d and the new
+  bara49d, bara76d, mtq48d and pyr78d (the bodies of specs 094-096) identical in both programs, every frame (1020 to
+  2070 frames each); with the 386 options sans95, gly135, mem85, rip90, neo94, muf56, mex81 and undx92 identical too
+  (44 of 44).
+- 8 MB (DOSBox memsize=8): at game start 1932 KB free with UTNOFPU (6.39: 1996) and 2252 KB with UNDERTAL (6.39:
+  2316), as in 6.38: the new handlers' code (about 49 KB in UTNOFPU, 44 KB in UNDERTAL) crossed a 64 KB step. With
+  UTNOFPU undx92, neo94, mex81, muf56, asr255, asf256, bara49, mtq48 and pyr78 with the 386 options and asr255d and
+  asf256d in the default game run to the end, within 0.6 ms of the 16 MB times (mtq48 1.0 ms).
+- tor22 -1.1 ms in the step with a 387 (29.0 -> 27.9): 6.39's +1.0 gone again, the build-layout effect.
+- Frame dumps (scratch only): groups 48, 76 and 78 with the 386 options, frames 1500 and 1515, 6.39 against 6.40: the
+  bodies in place, the small tilts gone; the text, boxes and bullets as before.
+
 ## 6.39 in short
 B's round 8 (clean 33b57b1..847473b) on e6fae3f (6.38). For round 9, A's specs 090-093 (d8c41df, B's question 090:
 Asriel's fights and the writer's \z code) and 094-096 (e90659d: the bodies of the Royal Guards, Mettaton's box form
@@ -484,12 +527,17 @@ allocated at first use).
      use (64 KB more free at 8 MB); Scenery: Reduced: Asriel's walls every other frame in both fights, his afterimages
      one in two. asr255 145 -> 102 / 203 -> 147, asf256 125 -> 111 / 165 -> 152, mex81 51 -> 49 / 81 -> 79, asf256d 96
      -> 93 / 107 -> 105 ms.
-   - Next (B's round 9, from 2026-12-09): specs 090-093 in C (obj_roundedge's Draw, the afterimages', trails' and stars'
-     events, obj_afinal_body's Draw, the writer's \z code: Asriel's check text into C); the everyday Hotland and Core
-     battles that the 6.38 survey (386 options, 49 groups) finds nearly always over 33 ms with a 387: Royal Guards 01/02
-     and 03/04 (groups 49, 76: 39-40 ms), Pyrope (78: 42), Vulkin (77: 37), Mettaton's quiz (48: 42); Asgore's embers
-     under Scenery: Reduced (asg100 65 / 90). Still slow: Glyde (gly135 180 / 219, its shots' turned blits), Asriel
-     (asr255 102 / 147, asf256 111 / 152, asr255d 345 / 408).
+   - 6.40: specs 090-093 (Asriel's walls, stars, trails, afterimages, final form, the writer's \z) and 094-096 (the
+     bodies of the Royal Guards, Mettaton's box form and Pyrope) in C; Scenery: Reduced: those bodies' turns of 5
+     degrees or less drawn upright, the guards' legs and shoes at scale 2. mtq48 43 -> 27 / 55 -> 38, pyr78 41 -> 27 /
+     50 -> 35, bara49 37 -> 32 / 46 -> 39, bara76 37 -> 31 / 47 -> 39, asr255 102 -> 73 / 147 -> 93, asf256 111 -> 97 /
+     152 -> 130, asr255d 345 -> 324 / 408 -> 362 ms.
+   - Next (B's round 10, from 2026-12-09): specs 097-099 in C (Vulkin's cloud and body, Tsunderplane's body, Mettaton's
+     quiz's answers, Asgore's body, the purple glow) and a text cache for text redrawn at whole-pixel jitter (the quiz's
+     question and answers); Scenery: Reduced: Vulkin's clouds, Tsunderplane's blush and the purple glow cheaper, kept
+     whole-degree pictures for the guards' falchions and Pyrope's feet; then a new profile of undx92 (46 ms with a 387),
+     muf56 (42), mex81 (49), neo94 (46), mem85, rip90 and sans95 without a 387 (76, 82, 106). Still slow: Glyde (gly135
+     180 / 219), Asriel (asr255 73 / 93, asf256 96 / 130, asr255d 324 / 362).
    - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
      changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.
