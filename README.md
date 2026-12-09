@@ -1,4 +1,4 @@
-# Unofficial UNDERTALE DOS port - 6.38 (bring your own game data)
+# Unofficial UNDERTALE DOS port - 6.39 (bring your own game data)
 
 An unofficial MS-DOS runtime for UNDERTALE, made for 386/486-era PCs with VGA.
 **All rights to UNDERTALE belong to Toby Fox.** This repository contains no game
@@ -17,7 +17,7 @@ Pick your UNDERTALE folder and a destination, press Install, and wait until all
 five files say IDENTICAL. Then run `PLAY.BAT` in DOSBox or copy the folder to a
 DOS PC. Existing saves in the destination are kept.
 
-Already have 6.24 to 6.37? Run the new installer on the same folder (it keeps saves and settings), or copy
+Already have 6.24 to 6.38? Run the new installer on the same folder (it keeps saves and settings), or copy
 UNDERTAL.EXE, UTNOFPU.EXE, SAVECONV.EXE and README.TXT from the package zip over yours: the data files are
 the same.
 

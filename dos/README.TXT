@@ -901,6 +901,29 @@ What differs:
         Undying's turned body parts from kept pictures.  The game is
         the same.
 
+  * Version 6.39 (2026-12-09):
+      - With Scenery effects: Reduced, Asriel's first fight takes
+        about 30% less time a frame on a 386, and his final form and
+        Mettaton EX are faster.  At about a 386DX-40's speed, a frame
+        (step, draw and show):
+                                        with a 387       without a 387
+          With the 386 options:
+          Asriel's first fight        145 -> 102 ms   203 ->  147 ms
+          Asriel's final form         125 -> 111 ms   165 ->  152 ms
+          Mettaton EX                  51 ->  49 ms    81 ->   79 ms
+          In the default game:
+          Asriel's final form          96 ->  93 ms   107 ->  105 ms
+      - In the default game the game and its pictures are the same as
+        6.38's.  Mettaton EX's body runs as native code and his
+        ratings keep their text from frame to frame; Asriel's star
+        trails are drawn without a test at each pixel.  64 KB more
+        memory is free on an 8 MB PC: tables are made when they are
+        first needed.
+      - Scenery effects: Reduced: Asriel's tunnel walls are redrawn
+        every other frame in both his fights (the frame between shows
+        the walls of the frame before), and his afterimages are two
+        frames apart instead of one.  The game is the same.
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 
