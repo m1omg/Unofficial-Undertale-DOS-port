@@ -1528,6 +1528,23 @@ static RValue *ivar_make(Instance *in, int key) {
     RValue *e = ivar(in, key);
     return e ? e : varmap_add(&in->vars, key);
 }
+/* v = 2^k exactly, |k| <= 8, v positive: 1 and *k */
+static inline int mh_pow2(double v, int *k) {
+    const uint32_t hi = DBL_HI(&v);
+    const int e = (int)((hi >> 20) & 0x7FF) - 1023;
+    if (DBL_LO(&v) || (hi & 0x800FFFFFu) || e < -8 || e > 8) return 0;
+    *k = e;
+    return 1;
+}
+/* *v * 2^k (|k| <= 8) as the double product gives it: the exponent moved, for a normal *v whose product stays well inside
+ * the normal range, or a zero (which stays); else 0 (the caller multiplies) */
+static inline __attribute__((always_inline)) int mh_scale(double *v, int k) {
+    const uint32_t hi = DBL_HI(v), e = (hi >> 20) & 0x7FF;
+    if (!e) return !((hi << 1) | DBL_LO(v));
+    if (e < 16 || e > 0x7FE - 16) return 0;
+    ((DBits *)v)->w[1] = hi + ((uint32_t)k << 20);
+    return 1;
+}
 static int native_memoryhead_draw(Instance *self) {
     RValue *bb, *cc, *dd, *on, *mega, *av, w;
     double sw, sh;
@@ -1557,6 +1574,41 @@ static int native_memoryhead_draw(Instance *self) {
         av = ivar(self, mh.a);                  /* (the table may have grown) */
         a = av->r + 1;
         vi = ivar_make(self, mh.i);
+#if UT_FIXED_PATHS
+        {
+            /* (round 12) Whole numbers the integer way: a counter of whole numbers (+ 1 a row), y whole (y + n * 2),
+             * B, C, D powers of two from 2^-8 to 2^8 (a / B, the sines times C and D: the exponent moved, as the double
+             * products give it for these values - nothing near the ends of the range) - the same doubles.  ~147 rows a
+             * frame of Memoryheads, five or six soft-float operations a row spared without a 387. */
+            int ia, iy, kb = 0, kc = 0, kd = 0;
+            const int pb = mh_pow2(B, &kb), pc = mh_pow2(C, &kc), pd = mh_pow2(D, &kd);
+            if (dbl_get_int(&a, &ia) && ia > -SMALL_INT_MAX && ia < SMALL_INT_MAX - nend && dbl_get_int(&self->y, &iy) &&
+                iy > -SMALL_INT_MAX / 2 && iy < SMALL_INT_MAX / 2 - 2 * nend) {
+                for (n = 0; n < nend; n++) {
+                    double t, q;
+                    a = int_dbl(++ia);
+                    if (!draw) continue;
+                    t = gm_trig(0, a);
+                    if (!pd || !mh_scale(&t, kd)) t = t * D;
+                    q = a;
+                    if (!dbl_nonzero(&B)) q = 0;
+                    else if (!pb || !mh_scale(&q, -kb)) q = a / B;
+                    q = gm_trig(0, q);
+                    if (!pc || !mh_scale(&q, kc)) q = q * C;
+#ifdef UT_SELFCHECK
+                    {
+                        double a2 = av->r + 1 + n + 1, t2 = gm_trig(0, a2) * D, q2 = gm_trig(0, dbl_nonzero(&B) ? a2 / B : 0) * C;
+                        double y2 = self->y + (double)n * 2, y3 = int_dbl(iy + 2 * n);
+                        SELFCHECK(dbl_same(&a2, &a) && dbl_same(&t2, &t) && dbl_same(&q2, &q) && dbl_same(&y2, &y3), "Memoryhead's rows");
+                    }
+#endif
+                    draw_sprite_general(self->sprite_index, self->image_index, 0, n, sw, t, self->x + q, int_dbl(iy + 2 * n), 0, n,
+                                        2, 2, 0, 0xFFFFFF, self->image_alpha);
+                }
+                goto rows_done;
+            }
+        }
+#endif
         for (n = 0; n < nend; n++) {
             a = a + 1;
             if (draw)
@@ -1564,6 +1616,9 @@ static int native_memoryhead_draw(Instance *self) {
                                     self->x + gm_trig(0, dbl_nonzero(&B) ? a / B : 0) * C, self->y + (double)n * 2, 0, n, 2, 2, 0,
                                     0xFFFFFF, self->image_alpha);
         }
+#if UT_FIXED_PATHS
+    rows_done:
+#endif
         var_num(vi, (double)nend);
         ivar(self, mh.a)->r = a;
         bb = ivar(self, mh.bb); cc = ivar(self, mh.cc); on = ivar(self, mh.on); mega = ivar(self, mh.mega);

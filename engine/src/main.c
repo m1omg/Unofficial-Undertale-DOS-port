@@ -847,6 +847,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-noamap")) { extern int g_no_amap; g_no_amap = 1; }
         else if (!strcmp(argv[i], "-norotdda")) { extern int g_no_rotdda; g_no_rotdda = 1; }
         else if (!strcmp(argv[i], "-norotjump")) { extern int g_no_rotjump; g_no_rotjump = 1; }
+        else if (!strcmp(argv[i], "-norotkeep")) { extern int g_no_rotkeep; g_no_rotkeep = 1; }
+        else if (!strcmp(argv[i], "-norotshift")) { extern int g_no_rotshift; g_no_rotshift = 1; }
         else if (!strcmp(argv[i], "-norotaxis")) { extern int g_no_rotaxis; g_no_rotaxis = 1; }
         else if (!strcmp(argv[i], "-thintext")) { extern int g_thin_text; g_thin_text = 1; }
         else if (!strcmp(argv[i], "-nosharp")) { gfx_set_battle_text(BT_REDUCED); opt_nosharp = 1; }
@@ -1347,9 +1349,11 @@ int main(int argc, char **argv) {
         { extern unsigned long g_st_sharp, g_st_sharp_ok; if (g_debug && g_st_sharp) printf("sharp text: %lu glyphs recorded, %lu drawn sharp\n", g_st_sharp, g_st_sharp_ok); }
         { extern unsigned long g_st_native, g_st_native_vm;
           if (g_debug) printf("translated events (natives.c): %lu run in C, %lu left to the VM for a missing variable\n", g_st_native, g_st_native_vm); }
-        { extern unsigned long g_st_rotslow, g_st_rotxf_miss;
-          if (g_debug) printf("rotated blits: %lu transforms computed, %lu pixels left to the doubles\n", g_st_rotxf_miss, g_st_rotslow); }
+        { extern unsigned long g_st_rotslow, g_st_rotxf_miss, g_st_rk_hit, g_st_rk_rec;
+          if (g_debug) printf("rotated blits: %lu transforms computed, %lu pixels left to the doubles, %lu drawn from kept pictures (%lu kept)\n",
+                              g_st_rotxf_miss, g_st_rotslow, g_st_rk_hit, g_st_rk_rec); }
         { extern unsigned long g_st_amaps; if (g_debug) printf("blend maps allocated: %lu\n", g_st_amaps); }
+        { extern unsigned long g_st_geo_near; if (g_debug) printf("fractional blits' samples left to the doubles: %lu\n", g_st_geo_near); }
         { extern unsigned long g_st_ffhits, g_st_ffmiss, g_st_ffexact, g_st_ffdda, g_st_ffbytes_max;
           if (g_debug && (g_st_ffhits || g_st_ffmiss)) printf("flowey fast: %lu copies drawn, %lu made, %lu walked, %lu left exact, cache peak %lu KB (whole run)\n", g_st_ffhits, g_st_ffmiss, g_st_ffdda, g_st_ffexact, g_st_ffbytes_max / 1024); }
 #ifdef __DJGPP__

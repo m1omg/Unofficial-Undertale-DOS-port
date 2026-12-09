@@ -236,9 +236,12 @@ found:
     }
     return am;
 }
-/* the same for a run without transparent pixels (every source byte is blended, as the loop it replaces does) */
+/* the same for a run without transparent pixels (every source byte is blended, as the loop it replaces does).  (Always
+ * inline: called once a row, and GCC stopped inlining it into blit_image_q when the fractional geometry grew - Asriel's
+ * battles 1 to 4.5 ms a frame slower without a 387.) */
 static inline __attribute__((always_inline)) void am_run_full_op(const uint8_t *m, uint8_t *dst, const uint8_t *sp, int n);
-static void am_run_opaque(AMap *am, uint8_t *dst, const uint8_t *sp, int n, const uint8_t *lut) {
+static inline __attribute__((always_inline)) void am_run_opaque(AMap *am, uint8_t *dst, const uint8_t *sp, int n,
+                                                                const uint8_t *lut) {
     const uint8_t *m = am->m;
     int k;
     blend_need();
@@ -651,8 +654,10 @@ static size_t gfx_evict_one(void) {
 /* main.c mem_guard: give back at least `bytes` (as far as images not in use allow); what was freed.  The bodies' kept
  * turned pictures go first (tk2: drawn again at once when they are next needed) */
 static size_t tk2_release(size_t bytes);
+static size_t rk_release(size_t bytes);
 size_t gfx_release(size_t bytes) {
     size_t done = tk2_release(bytes), n;
+    if (done < bytes) done += rk_release(bytes - done);
     while (done < bytes && (n = gfx_evict_one()) > 0) done += n;
     return done;
 }
@@ -1256,6 +1261,7 @@ typedef struct {
     int64_t bx, by;
     int prec;                   /* 1: geo_frac_b's - bx32, by32 in 2^-32 (bx, by unused) */
     int64_t bx32, by32;
+    int ex, ey;                 /* (prec) x, y multiples of 2^-12: bx32, by32 exact and the double code's samples too */
 } Geo;
 /* the view transform in exact form, converted again only when its bits change */
 static uint64_t gt_bits[4] = {1, 1, 1, 1};
@@ -1588,6 +1594,13 @@ static int geo_cnear(int64_t v, int *out) {        /* ceil(v / 2^32), 0 when v i
     *out = (int)((v >> 32) + 1);
     return 1;
 }
+/* the same where v is exact (round 12: the axis's x or y a multiple of 2^-12 - see geo_f32x - makes the double code's
+ * box exact too: ay v0 + by below 2^23 in multiples of 2^-14; whole y at a view scale of 1/2 put its rows' edges on
+ * whole numbers, and every such blit went to the double set-up) */
+static inline int geo_cex(int64_t v, int exact, int *out) {
+    if (exact) { *out = (int)((v + 0xFFFFFFFFll) >> 32); return 1; }
+    return geo_cnear(v, out);
+}
 static inline int64_t gf_scale(int64_t v, int k) { return k >= 0 ? (int64_t)((uint64_t)v << k) : v >> -k; }
 static int geo_frac_b(Geo *q, int tx, int ty, int w, int h, const BlitArgs *restrict b) {
     int64_t X, Y, t, X0, X1, Y0, Y1;
@@ -1616,6 +1629,11 @@ static int geo_frac_b(Geo *q, int tx, int ty, int w, int h, const BlitArgs *rest
     q->bx32 = gf_scale(X - (nxs ? -t : t), gt_kx) + (int64_t)((uint64_t)gt_xo << 8);
     t = gf_scale((int64_t)b->ioy << 32, kys);
     q->by32 = gf_scale(Y - (nys ? -t : t), gt_ky) + (int64_t)((uint64_t)gt_yo << 8);
+    {   /* (x a multiple of 2^-12 makes X one of 2^20: dfix asked only then - Memoryhead's rows, 0.5 ms without a 387) */
+        int64_t t2;
+        q->ex = !((uint32_t)X & 0xFFFFFu) && dfix(b->x, &t2);
+        q->ey = !((uint32_t)Y & 0xFFFFFu) && dfix(b->y, &t2);
+    }
     /* the box: X0 = ax u0 + bx ..., c0 = ceil(X0 - 1/2) ... */
     t = gf_scale((int64_t)u0 << 32, q->kx); X0 = (q->nx ? -t : t) + q->bx32;
     t = gf_scale((int64_t)u1 << 32, q->kx); X1 = (q->nx ? -t : t) + q->bx32;
@@ -1623,8 +1641,8 @@ static int geo_frac_b(Geo *q, int tx, int ty, int w, int h, const BlitArgs *rest
     t = gf_scale((int64_t)v1 << 32, q->ky); Y1 = (q->ny ? -t : t) + q->by32;
     if (X0 > X1) { t = X0; X0 = X1; X1 = t; }
     if (Y0 > Y1) { t = Y0; Y0 = Y1; Y1 = t; }
-    if (!geo_cnear(X0 - (1ll << 31), &q->c0) || !geo_cnear(X1 - (1ll << 31), &q->c1) ||
-        !geo_cnear(Y0 - (1ll << 31), &q->r0) || !geo_cnear(Y1 - (1ll << 31), &q->r1))
+    if (!geo_cex(X0 - (1ll << 31), q->ex, &q->c0) || !geo_cex(X1 - (1ll << 31), q->ex, &q->c1) ||
+        !geo_cex(Y0 - (1ll << 31), q->ey, &q->r0) || !geo_cex(Y1 - (1ll << 31), q->ey, &q->r1))
         return 0;
     q->iu0 = u0; q->iu1 = u1 - 1; q->iv0 = v0; q->iv1 = v1 - 1;
     q->ax1 = !q->nx && q->kx == 0;
@@ -1632,8 +1650,11 @@ static int geo_frac_b(Geo *q, int tx, int ty, int w, int h, const BlitArgs *rest
     if (q->ax1) {
         /* off = floor(0.5 - bx) */
         int cc;
-        if (!geo_cnear((1ll << 31) - q->bx32, &cc)) return 0;
-        q->off = cc - 1;                                 /* (not near a whole number: floor = ceil - 1) */
+        if (q->ex) q->off = (int)(((1ll << 31) - q->bx32) >> 32);
+        else {
+            if (!geo_cnear((1ll << 31) - q->bx32, &cc)) return 0;
+            q->off = cc - 1;                             /* (not near a whole number: floor = ceil - 1) */
+        }
     }
     q->half = !q->nx && !q->ny && q->kx == -1 && q->ky == -1;
     q->axpos = !q->nx;
@@ -1680,14 +1701,20 @@ static int geo_frac_h(Geo *q, int tx, int ty, int w, int h, const BlitArgs *rest
     q->bx32 = gf_scale(X - (nxs ? -t : t), gt_kx) + (int64_t)((uint64_t)gt_xo << 8);
     t = gf_scale((int64_t)ioy << 32, kys);
     q->by32 = gf_scale(Y - (nys ? -t : t), gt_ky) + (int64_t)((uint64_t)gt_yo << 8);
+    {   /* (x a multiple of 2^-12 makes X one of 2^20: dfix asked only then - Memoryhead's rows, 0.5 ms without a 387) */
+        int64_t t2;
+        q->ex = !((uint32_t)X & 0xFFFFFu) && dfix(b->x, &t2);
+        q->ey = !((uint32_t)Y & 0xFFFFFu) && dfix(b->y, &t2);
+    }
     t = gf_scale((int64_t)u0 << 32, q->kx); X0 = (q->nx ? -t : t) + q->bx32;
     t = gf_scale((int64_t)u1 << 32, q->kx); X1 = (q->nx ? -t : t) + q->bx32;
     t = gf_scale((int64_t)v0 << 32, q->ky); Y0 = (q->ny ? -t : t) + q->by32;
     t = gf_scale(V1, q->ky); Y1 = (q->ny ? -t : t) + q->by32;
     if (X0 > X1) { t = X0; X0 = X1; X1 = t; }
     if (Y0 > Y1) { t = Y0; Y0 = Y1; Y1 = t; }
-    if (!geo_cnear(X0 - (1ll << 31), &q->c0) || !geo_cnear(X1 - (1ll << 31), &q->c1) ||
-        !geo_cnear(Y0 - (1ll << 31), &q->r0) || !geo_cnear(Y1 - (1ll << 31), &q->r1))
+    /* (Y1 from v1, which rh makes inexact: with its margin) */
+    if (!geo_cex(X0 - (1ll << 31), q->ex, &q->c0) || !geo_cex(X1 - (1ll << 31), q->ex, &q->c1) ||
+        !geo_cex(Y0 - (1ll << 31), q->ey && !q->ny, &q->r0) || !geo_cnear(Y1 - (1ll << 31), &q->r1))
         return 0;
     /* iv1 = iceil(v1) - 1: v1 whole (the clamp) or not near a whole number */
     if (!(V1 & 0xFFFFFFFFll)) cv = (int)(V1 >> 32);
@@ -1697,22 +1724,32 @@ static int geo_frac_h(Geo *q, int tx, int ty, int w, int h, const BlitArgs *rest
     q->off = 0;
     if (q->ax1) {
         int cc;
-        if (!geo_cnear((1ll << 31) - q->bx32, &cc)) return 0;
-        q->off = cc - 1;
+        if (q->ex) q->off = (int)(((1ll << 31) - q->bx32) >> 32);
+        else {
+            if (!geo_cnear((1ll << 31) - q->bx32, &cc)) return 0;
+            q->off = cc - 1;
+        }
     }
     q->half = !q->nx && !q->ny && q->kx == -1 && q->ky == -1;
     q->axpos = !q->nx;
     return 1;
 }
-/* (int32_t)(((c + 0.5 - b) / a + 8192.0) * 65536.0) from b in 2^-32, a = (-1)^n 2^k; *ok 0 near a truncation */
-static int32_t geo_f32(int64_t b32, int k, int n, int c, int *ok) {
+/* (int32_t)(((c + 0.5 - b) / a + 8192.0) * 65536.0) from b in 2^-32, a = (-1)^n 2^k; *ok 0 near a truncation, unless
+ * exact.  (Round 12: exact - the axis's x or y a multiple of 2^-12 (dfix): then every value of the double code's
+ * expression is too, scaled by powers of two from 2^-8 to 2^8 - x - ox xs below 2^21, bb below 2^26 in multiples of
+ * 2^-16, c + 0.5 - bb below 2^27, the quotient below 2^35 in multiples of 2^-24 at worst, none of them more than 44
+ * significant bits - so each of its operations is exact and it truncates the exact value; b32 is that bb exactly (x in
+ * 2^-32, shifts of at most 4 bits of multiples of 2^20, the view's offset in 2^-24), v here the exact value in 2^-32
+ * (a multiple of 2^16 shifted by at most 8 bits): its truncation is the same.  Memoryhead's rows, whole y at a fraction
+ * of x, sat exactly on a truncation every row: 53 double samples a frame, ~1000 instructions each without a 387.) */
+static int32_t geo_f32x(int64_t b32, int k, int n, int c, int exact, int *ok) {
     int64_t v = ((int64_t)c << 32) + (1ll << 31) - b32;
     uint32_t lo;
     v = k >= 0 ? v >> k : (int64_t)((uint64_t)v << -k);
     if (n) v = -v;
     v += 8192ll << 32;
     lo = (uint32_t)v & 0xFFFFu;
-    if (v < 0 || v >= (1ll << 47) || lo < GF_MS || lo > 0x10000u - GF_MS) { *ok = 0; return 0; }
+    if (v < 0 || v >= (1ll << 47) || (!exact && (lo < GF_MS || lo > 0x10000u - GF_MS))) { *ok = 0; return 0; }
     *ok = 1;
     return (int32_t)(v >> 16);
 }
@@ -1723,7 +1760,14 @@ static int32_t geo_fq(const Geo *q, int axis, int c, const BlitArgs *restrict b)
     int ok;
     int32_t r;
     if (!q->prec) return axis ? geo_f(q->by, q->ky, q->ny, c) : geo_f(q->bx, q->kx, q->nx, c);
-    r = axis ? geo_f32(q->by32, q->ky, q->ny, c, &ok) : geo_f32(q->bx32, q->kx, q->nx, c, &ok);
+    r = axis ? geo_f32x(q->by32, q->ky, q->ny, c, q->ey, &ok) : geo_f32x(q->bx32, q->kx, q->nx, c, q->ex, &ok);
+#ifdef UT_SELFCHECK
+    if (ok) {
+        const double a = axis ? b->ys * g_ys : b->xs * g_xs;
+        const double bb = axis ? (b->y - b->oy * b->ys) * g_ys + g_yo : (b->x - b->ox * b->xs) * g_xs + g_xo;
+        SELFCHECK(r == (int32_t)(((c + 0.5 - bb) / a + 8192.0) * 65536.0), "fractional geometry's sample");
+    }
+#endif
     if (ok) return r;
     g_st_geo_near++;
     if (!axis) {
@@ -2134,12 +2178,21 @@ static __attribute__((noinline)) uint8_t *rot_walk24(uint8_t *dp, uint8_t *de, i
     uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv;
     const uint32_t mask = k->mask;
     const unsigned F = k->F;
-    for (; dp < de; dp++, uu += (uint32_t)k->su, vv += (uint32_t)k->sv) {
-        uint8_t p;
-        if (!(uu & mask) || !(vv & mask)) break;
-        p = rw_rowp[vv >> F][uu >> F];
-        if (p) *dp = k->map[p];
-    }
+    if (!k->map) {
+        /* (round 12: the identity - an unblended blit in its own colours - without the map's two reads a pixel) */
+        for (; dp < de; dp++, uu += (uint32_t)k->su, vv += (uint32_t)k->sv) {
+            uint8_t p;
+            if (!(uu & mask) || !(vv & mask)) break;
+            p = rw_rowp[vv >> F][uu >> F];
+            if (p) *dp = p;
+        }
+    } else
+        for (; dp < de; dp++, uu += (uint32_t)k->su, vv += (uint32_t)k->sv) {
+            uint8_t p;
+            if (!(uu & mask) || !(vv & mask)) break;
+            p = rw_rowp[vv >> F][uu >> F];
+            if (p) *dp = k->map[p];
+        }
     *pu = (int32_t)uu;
     *pv = (int32_t)vv;
     return dp;
@@ -2330,6 +2383,11 @@ static const uint16_t *rot_dist_field(int gid, const uint8_t *pix, int w, int h)
     rdf[best].gid = gid; rdf[best].pix = pix; rdf[best].w = w; rdf[best].h = h; rdf[best].use = ++rdf_clock;
     return c;
 }
+/* (round 12: a kept turned picture is recorded by the walk itself, into a canvas of its box: rk_rec asks for it, the
+ * walk makes rk_canvas - rk_cw x rk_ch bytes at (rk_c0, rk_r0) of the target, cleared to 0 - and draws there instead of
+ * the target; rk_fail: the canvas could not be made, nothing drawn) */
+static int rk_rec, rk_fail, rk_clipped, rk_c0, rk_r0, rk_cw, rk_ch;
+static uint8_t *rk_canvas;
 /* 1 if the rotated blit was done here (or draws nothing), 0 to leave it to the double code.  (Not inlined:
  * inside blit_image_q it changed the compiler's choices for the unrotated paths.) */
 /* The source rectangle uv[4] = u0, v0, u1, v1 and the blit's parameters by address: passed by value, the 387
@@ -2345,7 +2403,7 @@ static const uint16_t *rot_dist_field(int gid, const uint8_t *pix, int w, int h)
 #define xs (ba->xs)
 #define ys (ba->ys)
 #define rot (ba->rot)
-static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int h, int tx, int ty, const double *uv,
+static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, int h, int tx, int ty, const double *uv,
                         const BlitArgs *restrict ba, int mode, const uint8_t *lut, uint8_t fixed, int a256) {
     RotXf *q;
     int iu0, iu1, iv0, iv1, iox, ioy, c0, c1, r0, r1, r, c, nrow, have_c = 0, ax = 0, ax_hr = -1;
@@ -2438,6 +2496,7 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
                 fprintf(stderr, "ROT MISMATCH box %d %d %d %d double %d %d %d %d\n", c0, c1, r0, r1, ifloor(minx), iceil(maxx), ifloor(miny), iceil(maxy));
         }
 #endif
+        if (rk_rec) rk_clipped = c0 < 0 || r0 < 0 || c1 > T.w || r1 > T.h;
         if (c0 < 0) c0 = 0;
         if (r0 < 0) r0 = 0;
         if (c1 > T.w) c1 = T.w;
@@ -2494,6 +2553,7 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
         }
 #endif
     }
+    if (rk_rec) rk_clipped = c0 < 0 || r0 < 0 || c1 > T.w || r1 > T.h;
     if (c0 < 0) c0 = 0;
     if (r0 < 0) r0 = 0;
     if (c1 > T.w) c1 = T.w;
@@ -2506,6 +2566,10 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
         if (!dfixn(q->i00 * dx + q->i01 * dy + ox, 32, &U) || !dfixn(q->i10 * dx + q->i11 * dy + oy, 32, &V)) return 0;
     }
 #endif
+    if (__builtin_expect(rk_rec, 0)) {
+        rk_c0 = c0; rk_r0 = r0; rk_cw = c1 - c0; rk_ch = r1 - r0;
+        if (!(rk_canvas = (uint8_t *)calloc((size_t)rk_cw * rk_ch, 1))) { rk_fail = 1; return 1; }
+    }
     g_st_rot += (unsigned long)(c1 - c0) * (r1 - r0);
     if (!idmap[255]) for (c = 0; c < 256; c++) idmap[c] = (uint8_t)c;
     if (mode == MODE_LUT) map = lut;
@@ -2568,9 +2632,22 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
             U1 = nu < cap ? (int32_t)(nu << F) + 2 * (int32_t)m24 : (int32_t)(cap << F);
             V1 = nv < cap ? (int32_t)(nv << F) + 2 * (int32_t)m24 : (int32_t)(cap << F);
             if (!rowo && !(rowo = (int *)malloc(2048 * sizeof *rowo))) return 0;   /* (the double code's) */
-            for (k = 0, c = 0; k < (int)(nv < cap ? nv : cap); k++, c += w) rowo[k] = c;
-            for (k = 0; k < (int)(nv < cap ? nv : cap); k++) rw_rowp[k] = src + rowo[k];
-            W.su = su; W.sv = sv; W.mask = mask24; W.F = (unsigned)F; W.map = map; W.jt = NULL;
+            {
+                /* (round 12: the two row tables kept while the image's width and address stay - Asriel's twenty stars
+                 * a frame are one image) */
+                static int rowo_w = -1, rowo_n, rowp_w = -1, rowp_n;
+                static const uint8_t *rowp_src;
+                const int nr = (int)(nv < cap ? nv : cap);
+                if (rowo_w != w || rowo_n < nr) {
+                    for (k = 0, c = 0; k < nr; k++, c += w) rowo[k] = c;
+                    rowo_w = w; rowo_n = nr;
+                }
+                if (rowp_src != src || rowp_w != w || rowp_n < nr) {
+                    for (k = 0; k < nr; k++) rw_rowp[k] = src + rowo[k];
+                    rowp_src = src; rowp_w = w; rowp_n = nr;
+                }
+            }
+            W.su = su; W.sv = sv; W.mask = mask24; W.F = (unsigned)F; W.map = mode == MODE_DIRECT ? NULL : map; W.jt = NULL;
             WA.su = su; WA.sv = sv; WA.mask = mask24; WA.F = (unsigned)F; WA.bs = bs; WA.bd = bd; WA.lt = lt;
             /* (the alpha's map - the fixed colour's too: m[fixed << 8 | d] - for a blit with ~512 pixels or more of each
              * colour its image holds: a row costs 256 blends after 64 pixels went the long way, and turned sprites at
@@ -2658,7 +2735,7 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
             /* (ua, va): the walk's values at column ca of this row, (ue, ve) at column ce; both columns stay in
              * [0, n) (every value there is in range) */
             for (r = r0; r < r1; r++, ur += sur, vr += svr, ua += sur, va += svr, ue += sur, ve += svr) {
-                uint8_t *dst = T.pix + r * T.w + c0, *dp, *de;
+                uint8_t *dst = rk_canvas ? rk_canvas + (r - r0) * rk_cw : T.pix + r * T.w + c0, *dp, *de;
                 int32_t uu, vv;
                 int found = 0, dir = 0;
 #ifndef ROT_CHECK
@@ -2865,7 +2942,7 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
             if (haverow) for (c = 0; c < (int)nv; c++) ro32[c] = c * w;
 #define RIN64(a, b) ((a) >= ULO && (a) < UHI && (b) >= VLO && (b) < VHI)
             for (r = r0; r < r1; r++, ua += sur, va += svr, ue += sur, ve += svr) {
-                uint8_t *dst = T.pix + r * T.w + c0;
+                uint8_t *dst = rk_canvas ? rk_canvas + (r - r0) * rk_cw : T.pix + r * T.w + c0;
                 int64_t uu, vv;
                 int found = 0, dir = 0;
                 for (;;) {
@@ -2936,6 +3013,292 @@ static __attribute__((noinline)) int blit_rot_dda(const uint8_t *pix, int w, int
 #undef xs
 #undef ys
 #undef rot
+/* ---- Round 12: turned pictures kept, exactly.  Which target pixels a turned blit draws, and which source pixel each one
+ * shows, is a function of the blit's numbers alone: the image (a static one: its gid and the address of its pixels - a
+ * gid's pixels never change, a reloaded image is the same pixels, at the same address or not), its place in the source
+ * (w, h, tx, ty) and the source rectangle, x, y, ox, oy, xs, ys, rot, the view's g_xs, g_ys, g_xo, g_yo and the target's
+ * size.  blit_rot_walk draws exactly the double code's pixels (blit_image_q), whose every decision is made from those
+ * values; the mode, the colour table, the fixed colour and the alpha change only what a drawn pixel becomes - the walk's
+ * store, which reads the source pixel and the target pixel there.  So for the same bits of all of those numbers a picture
+ * kept as runs of target pixels with their source pixels - the walk's own output, recorded with the identity map on a
+ * canvas cleared to 0 (a source pixel 0 is never drawn) - draws the same pixels when each is stored as the walk stores
+ * it (rk_draw: map, blend or fixed colour, each target pixel once).
+ * Moved by whole pixels: the double code's pixel (c, r) depends on x, y and the view's offset only through dx = c + 0.5 -
+ * cxo and dy = r + 0.5 - cyo, cxo = x g_xs + g_xo, cyo alike.  Where x, y, g_xo, g_yo are multiples of 2^-20 below 2^20
+ * and g_xs, g_ys powers of two from 1/4 to 4 (rk_trans), cxo and cyo are exact multiples of 2^-24 below 2^25 and every
+ * dx, dy exact too (below 2^26: 50 bits): a blit whose cxo, cyo differ from another's by whole numbers (kx, ky) - the same
+ * fractions, every other number the same - computes for pixel (c + kx, r + ky) the same dx, dy, so the same source pixel
+ * or none, as the other for (c, r).  Its picture is the other's moved by (kx, ky) - where the other's was drawn whole
+ * (its box inside the target: rk_clipped 0), clipped to the target as the double code's box is.
+ * Kept when the same numbers come again (asked for once before), at most RK_N pictures and RK_BYTES bytes, the oldest
+ * given back first.  (Sans's Gaster Blasters hold their place and turn while they charge and fly off along their beam by
+ * whole pixels: two thirds of their turned blits were the frame before's - each skull ~2400 pixels walked at ~18
+ * instructions, and at a quarter turn the floors of the pixels next to a whole number found again from the double code's
+ * values, ~400 instructions each without a 387.) */
+#define RK_N 8
+#define RK_K 20
+#define RK_BYTES (48 * 1024)
+typedef struct {
+    uint64_t key[RK_K];
+    uint32_t h;                         /* rk_qhash of the numbers (0: an empty entry) */
+    int nrun, npx;
+    int kx, ky, shift;                  /* cxo, cyo's whole parts when kept (rk_trans); shift: drawn whole, may be moved */
+    unsigned lru;
+    int16_t *run;                       /* per run: target row, column, length */
+    uint8_t *px;                        /* the runs' source pixels (none 0) */
+} RotKeep;
+static RotKeep *rkeep;                  /* [RK_N], made at the first use */
+static long rk_bytes;
+static unsigned rk_clock, rk_seen_n;
+static uint32_t rk_seen_h[16];          /* the last blits not kept (rk_qhash) */
+int g_no_rotkeep;                       /* test switch -norotkeep */
+int g_no_rotshift;                      /* test switch -norotshift: kept pictures not moved (the exact numbers only) */
+unsigned long g_st_rk_hit, g_st_rk_rec; /* (statistics) blits drawn from a kept picture, pictures kept */
+static void rk_drop(RotKeep *e) {
+    rk_bytes -= (long)e->nrun * 6 + e->npx;
+    free(e->run);
+    e->run = NULL; e->px = NULL; e->h = 0; e->nrun = e->npx = 0;
+}
+static size_t rk_release(size_t bytes) {
+    size_t done = 0;
+    int i;
+    for (i = 0; rkeep && i < RK_N && done < bytes; i++)
+        if (rkeep[i].h) { done += (size_t)rkeep[i].nrun * 6 + rkeep[i].npx; rk_drop(&rkeep[i]); }
+    return done;
+}
+/* v 2^24 (*out), if v is a multiple of 2^-20 below 2^20 in size (or a zero) */
+static int dfix24x(double v, int64_t *out) {
+    const uint64_t b = dbits(v);
+    const int e = (int)((b >> 52) & 0x7FF), sh = 1051 - e;   /* v 2^24 = m 2^-sh, sh > 8 below 2^20 */
+    uint64_t m;
+    if (!(b << 1)) { *out = 0; return 1; }
+    if (e < 1023 - 30 || e >= 1023 + 20) return 0;
+    m = (b & 0xFFFFFFFFFFFFFull) | (1ull << 52);
+    if (m & ((1ull << (sh + 4)) - 1)) return 0;              /* v 2^20 = m 2^-(sh + 4) whole (sh + 4 <= 62) */
+    *out = (int64_t)(m >> sh);
+    if (b >> 63) *out = -*out;
+    return 1;
+}
+/* cxo, cyo exact (above): their whole parts and fractions (2^-24) */
+static int rk_trans(const BlitArgs *restrict ba, int *kx, int *ky, uint32_t *fx, uint32_t *fy) {
+    int64_t X, Y, GX, GY;
+    int kgx, kgy, nx, ny;
+    if (!dpow2(g_xs, &kgx, &nx) || !dpow2(g_ys, &kgy, &ny) || nx || ny || !dfix24x(ba->x, &X) || !dfix24x(ba->y, &Y) ||
+        !dfix24x(g_xo, &GX) || !dfix24x(g_yo, &GY))
+        return 0;
+    /* (X, Y multiples of 16: scaled by 2^-2 .. 2^2 exactly) */
+    X = (kgx >= 0 ? (int64_t)((uint64_t)X << kgx) : X >> -kgx) + GX;
+    Y = (kgy >= 0 ? (int64_t)((uint64_t)Y << kgy) : Y >> -kgy) + GY;
+    *kx = (int)(X >> 24); *fx = (uint32_t)X & 0xFFFFFFu;
+    *ky = (int)(Y >> 24); *fy = (uint32_t)Y & 0xFFFFFFu;
+    return 1;
+}
+/* a hash of the numbers that change from blit to blit (the image's address, the source rectangle's corner, x and y or
+ * cxo and cyo's fractions, rot, xs, ys): the whole key is made and compared only where it matches (a swarm of turning
+ * sprites - Asriel's stars - never comes again) */
+static uint32_t rk_qhash(const uint8_t *pix, const double *uv, const BlitArgs *restrict ba, int tr, uint32_t fx, uint32_t fy) {
+    uint32_t h = (uint32_t)(uintptr_t)pix * 0x9E3779B1u;
+    h = (h ^ DBL_HI(&uv[0]) ^ DBL_HI(&uv[1]) * 0x85EBCA77u) * 0x9E3779B1u;
+    if (tr) h = (h ^ fx ^ fy * 0x85EBCA77u) * 0x9E3779B1u;
+    else {
+        h = (h ^ DBL_LO(&ba->x) ^ DBL_HI(&ba->x) * 0x85EBCA77u) * 0x9E3779B1u;
+        h = (h ^ DBL_LO(&ba->y) ^ DBL_HI(&ba->y) * 0x85EBCA77u) * 0x9E3779B1u;
+    }
+    h = (h ^ DBL_LO(&ba->rot) ^ DBL_HI(&ba->rot) * 0x85EBCA77u) * 0x9E3779B1u;
+    h = (h ^ DBL_LO(&ba->xs) ^ DBL_HI(&ba->ys) * 0x85EBCA77u) * 0x9E3779B1u;
+    return h | 1;
+}
+/* the whole key: every number the picture depends on (with rk_trans: cxo and cyo's fractions instead of x, y, g_xo, g_yo) */
+static void rk_key(uint64_t *k, const uint8_t *pix, int w, int h, int tx, int ty, const double *uv, const BlitArgs *restrict ba,
+                   int tr, uint32_t fx, uint32_t fy) {
+    k[0] = (uint64_t)(uintptr_t)pix;
+    k[1] = (uint64_t)(uint32_t)g_blit_gid | (uint64_t)(uint32_t)w << 32;
+    k[2] = (uint64_t)(uint32_t)h | (uint64_t)(uint32_t)tx << 32;
+    k[3] = (uint64_t)(uint32_t)ty | (uint64_t)(uint32_t)T.w << 32 | (uint64_t)(uint32_t)T.h << 44;
+    k[4] = dbits(uv[0]); k[5] = dbits(uv[1]); k[6] = dbits(uv[2]); k[7] = dbits(uv[3]);
+    k[8] = tr ? fx | (uint64_t)fy << 32 : dbits(ba->x);
+    k[9] = tr ? 0 : dbits(ba->y);
+    k[10] = dbits(ba->ox); k[11] = dbits(ba->oy);
+    k[12] = dbits(ba->xs); k[13] = dbits(ba->ys); k[14] = dbits(ba->rot);
+    k[15] = dbits(g_xs); k[16] = dbits(g_ys);
+    k[17] = tr ? 0 : dbits(g_xo);
+    k[18] = tr ? 0 : dbits(g_yo);
+    k[19] = (uint64_t)tr;
+}
+/* 1 if these numbers were asked for before, by their hash (then they are kept now); else they are remembered */
+static int rk_seen(uint32_t h) {
+    int i;
+    for (i = 0; i < 16; i++) if (rk_seen_h[i] == h) { rk_seen_h[i] = 0; return 1; }
+    rk_seen_h[rk_seen_n++ & 15] = h;
+    return 0;
+}
+/* the canvas's drawn pixels as runs (rk_canvas NULL: nothing drawn), kept: the entry, or NULL (too big, no memory) */
+static RotKeep *rk_store(const uint64_t *k, uint32_t h) {
+    int nrun = 0, npx = 0, i, j, c;
+    long need;
+    RotKeep *e = NULL;
+    uint8_t *buf = NULL;
+    if (rk_canvas)
+        for (j = 0; j < rk_ch; j++) {
+            const uint8_t *row = rk_canvas + j * rk_cw;
+            for (c = 0; c < rk_cw; ) {
+                if (!row[c]) { c++; continue; }
+                nrun++;
+                while (c < rk_cw && row[c]) { c++; npx++; }
+            }
+        }
+    need = (long)nrun * 6 + npx;
+    if (need > RK_BYTES / 2) return NULL;
+    for (;;) {
+        RotKeep *o = NULL;
+        for (i = 0; i < RK_N; i++) {
+            if (!rkeep[i].h) { if (!e) e = &rkeep[i]; continue; }
+            if (!o || rkeep[i].lru < o->lru) o = &rkeep[i];
+        }
+        if (e && rk_bytes + need <= RK_BYTES) break;
+        if (!o) return NULL;
+        rk_drop(o);
+        e = NULL;
+    }
+    if (need && !(buf = (uint8_t *)malloc((size_t)need))) return NULL;
+    e->run = (int16_t *)buf;
+    e->px = buf ? buf + (size_t)nrun * 6 : NULL;
+    nrun = npx = 0;
+    if (rk_canvas)
+        for (j = 0; j < rk_ch; j++) {
+            const uint8_t *row = rk_canvas + j * rk_cw;
+            for (c = 0; c < rk_cw; ) {
+                if (!row[c]) { c++; continue; }
+                e->run[3 * nrun] = (int16_t)(rk_r0 + j);
+                e->run[3 * nrun + 1] = (int16_t)(rk_c0 + c);
+                i = c;
+                while (c < rk_cw && row[c]) e->px[npx++] = row[c++];
+                e->run[3 * nrun + 2] = (int16_t)(c - i);
+                nrun++;
+            }
+        }
+    e->nrun = nrun; e->npx = npx;
+    memcpy(e->key, k, sizeof e->key);
+    e->h = h;
+    e->lru = ++rk_clock;
+    rk_bytes += need;
+    return e;
+}
+/* a kept picture drawn, moved by (dx, dy) and clipped to the target: each pixel as blit_rot_walk's store makes it (opaque
+ * modes: map[p] - the pixel, the colour table's, the fixed colour; alpha: bl_s of lt[p] - lut's or the pixel - plus bl_d
+ * of the target, through inv565; the fixed colour at alpha: bl_s[fixed] plus bl_d of the target) */
+static void rk_draw(const RotKeep *e, int dx, int dy, int mode, const uint8_t *lut, uint8_t fixed) {
+    const uint8_t *sp = e->px, *const inv = G.inv565;
+    const uint32_t *const bs = bl_s, *const bd = bl_d;
+    int i, k;
+    for (i = 0; i < e->nrun; i++) {
+        const int r = e->run[3 * i] + dy, len = e->run[3 * i + 2];
+        int c = e->run[3 * i + 1] + dx, n = len;
+        const uint8_t *s2 = sp;
+        uint8_t *d;
+        sp += len;
+        if ((unsigned)r >= (unsigned)T.h) continue;
+        if (c < 0) { n += c; s2 -= c; c = 0; }
+        if (c + n > T.w) n = T.w - c;
+        if (n <= 0) continue;
+        d = T.pix + r * T.w + c;
+        switch (mode) {
+        case MODE_DIRECT: memcpy(d, s2, (size_t)n); break;
+        case MODE_LUT: for (k = 0; k < n; k++) d[k] = lut[s2[k]]; break;
+        case MODE_MASK: memset(d, fixed, (size_t)n); break;
+        case MODE_ALPHA:
+            for (k = 0; k < n; k++) {
+                const uint32_t v_ = bs[lut ? lut[s2[k]] : s2[k]] + bd[d[k]];
+                d[k] = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+            }
+            break;
+        default: {
+            const uint32_t fs = bs[fixed];
+            for (k = 0; k < n; k++) {
+                const uint32_t v_ = fs + bd[d[k]];
+                d[k] = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+            }
+        }
+        }
+    }
+}
+#ifdef UT_SELFCHECK
+/* (self-check) the walk's picture for these numbers, recorded again, against the kept one moved by (dx, dy) */
+static void rk_check(const RotKeep *e, int dx, int dy, const uint8_t *pix, int w, int h, int tx, int ty, const double *uv,
+                     const BlitArgs *restrict ba) {
+    int same = 1, i, c, j, n2 = 0, cnt = 0, r;
+    rk_rec = 1; rk_fail = 0; rk_canvas = NULL;
+    r = blit_rot_walk(pix, w, h, tx, ty, uv, ba, MODE_DIRECT, NULL, 0, 256);
+    rk_rec = 0;
+    if (r && !rk_fail) {
+        for (i = 0; i < e->nrun && same; i++) {
+            const int rr = e->run[3 * i] + dy;
+            for (c = 0; c < e->run[3 * i + 2]; c++) {
+                const int cc = e->run[3 * i + 1] + dx + c;
+                if ((unsigned)rr >= (unsigned)T.h || (unsigned)cc >= (unsigned)T.w) continue;
+                cnt++;
+                same &= rk_canvas && rr - rk_r0 >= 0 && rr - rk_r0 < rk_ch && cc - rk_c0 >= 0 && cc - rk_c0 < rk_cw &&
+                        rk_canvas[(rr - rk_r0) * rk_cw + cc - rk_c0] == e->px[n2 + c];
+            }
+            n2 += e->run[3 * i + 2];
+        }
+        if (rk_canvas) for (j = 0; j < rk_cw * rk_ch; j++) cnt -= rk_canvas[j] != 0;
+        SELFCHECK(same && cnt == 0, "kept turned picture");
+    }
+    free(rk_canvas);
+    rk_canvas = NULL;
+}
+#endif
+/* blit_rot_walk, or the picture it drew for the same numbers before: the same pixels */
+static int blit_rot_dda(const uint8_t *pix, int w, int h, int tx, int ty, const double *uv, const BlitArgs *restrict ba,
+                        int mode, const uint8_t *lut, uint8_t fixed, int a256) {
+    uint64_t k[RK_K];
+    uint32_t hh, fx = 0, fy = 0;
+    RotKeep *e = NULL;
+    int r, i, tr, kx = 0, ky = 0;
+    /* (not for an image below 1024 pixels: Asriel's stars, twenty 39 x 21 a frame that never come again, paid ~450
+     * instructions each for the asking - a kept small picture spares little) */
+    if (g_blit_gid < 0 || g_blit_gid >= gfx_static || T.pix != g_screen.pix || g_no_rotkeep || w * h < 1024 || T.w > 2048 ||
+        T.h > 2048)
+        return blit_rot_walk(pix, w, h, tx, ty, uv, ba, mode, lut, fixed, a256);
+    if (!rkeep && !(rkeep = (RotKeep *)calloc(RK_N, sizeof *rkeep))) { g_no_rotkeep = 1; return blit_rot_walk(pix, w, h, tx, ty, uv, ba, mode, lut, fixed, a256); }
+    tr = !g_no_rotshift && rk_trans(ba, &kx, &ky, &fx, &fy);
+    hh = rk_qhash(pix, uv, ba, tr, fx, fy);
+    for (i = 0; i < RK_N; i++)
+        if (rkeep[i].h == hh) {
+            if (!e) rk_key(k, pix, w, h, tx, ty, uv, ba, tr, fx, fy);
+            e = &rkeep[i];
+            if (!memcmp(e->key, k, sizeof k) && (!tr || e->shift || (e->kx == kx && e->ky == ky))) break;
+        }
+    if (i < RK_N) {
+        const int dx = tr ? kx - e->kx : 0, dy = tr ? ky - e->ky : 0;
+        e->lru = ++rk_clock;
+#ifdef UT_SELFCHECK
+        rk_check(e, dx, dy, pix, w, h, tx, ty, uv, ba);
+#endif
+        g_st_rk_hit++;
+        rk_draw(e, dx, dy, mode, lut, fixed);
+        return 1;
+    }
+    if (!rk_seen(hh)) return blit_rot_walk(pix, w, h, tx, ty, uv, ba, mode, lut, fixed, a256);
+    if (!e) rk_key(k, pix, w, h, tx, ty, uv, ba, tr, fx, fy);
+    rk_rec = 1; rk_fail = 0; rk_clipped = 0; rk_canvas = NULL;
+    r = blit_rot_walk(pix, w, h, tx, ty, uv, ba, MODE_DIRECT, NULL, 0, 256);
+    rk_rec = 0;
+    e = r && !rk_fail ? rk_store(k, hh) : NULL;
+    free(rk_canvas);
+    rk_canvas = NULL;
+    if (!r) return 0;                   /* (declined: the double code, as without the picture) */
+    if (e) {
+        /* (moved only where it was drawn whole, and narrow enough that the double code's box - at most one column
+         * wider at each end where its corners' roundings differ - is never cut at 640 columns) */
+        e->kx = kx; e->ky = ky; e->shift = tr && !rk_clipped && rk_cw <= 638;
+        g_st_rk_rec++;
+        rk_draw(e, 0, 0, mode, lut, fixed);
+        return 1;
+    }
+    return blit_rot_walk(pix, w, h, tx, ty, uv, ba, mode, lut, fixed, a256);
+}
 /* ---- Scenery: Reduced (g_lite): a turned sprite of a decorating object drawn from a kept picture.  Asgore's held spear
  * (obj_asgorespear: a Create and a Draw event only, nothing collides with it) is five turned blits a frame whose angle
  * sways by a few thousandths of a degree every frame - the walk drew ~12000 pixels of it anew each time (~20 ms of a 386's
