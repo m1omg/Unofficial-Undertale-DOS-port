@@ -44,8 +44,18 @@ typedef struct {
 #endif
 } RotProd;
 #define NRP 128
-static RotProd rp_cache[NRP];
+/* (round 14: the table made at its first use - 21 KB less at game start; not made, one set for all instances: the
+ * same products, made again more often) */
+static RotProd *rp_cache, rp_one[2];
+static int rp_failed;
 static uint8_t rp_lru[NRP / 2];
+/* (round 14) a second table, 2-way sets by the key's bits (made at its first use): a set per instance misses when the
+ * angle is new every frame, but in a swarm whose members turn alike the next member of the same age finds it - Glyde's
+ * shots, ~45 new boxes a frame, 79 % of them made a moment before by another shot; each made one was ~1400
+ * instructions without a 387 */
+#define NRP2 64
+static RotProd *rp_l2;
+static uint8_t rp_l2_lru[NRP2 / 2];
 /* the products as the double code makes them (the angle, scales and sprite are the entry's key) */
 static void rp_dbl(RotProd *p, Instance *in, const Sprite *s) {
     double a = -in->image_angle * M_PI / 180.0, ca = gm_trig(1, a), sa = gm_trig(0, a), xs[2], ys[2];
@@ -108,15 +118,30 @@ static int bbox_rot_fixed(Instance *in, Sprite *s, int *b4) {
     uint64_t ka = dbits(in->image_angle), kx = dbits(in->image_xscale), ky = dbits(in->image_yscale);
     /* the set by instance: a swarm's members are consecutive instances, so they do not collide */
     unsigned set = (unsigned)in->id & (NRP / 2 - 1);
-    RotProd *p = &rp_cache[2 * set];
+    RotProd *p, *base;
     double px[4], py[4];
     uint64_t kl, kr, kt, kb;
     int i, j, il = 0, ir = 0, it = 0, ib = 0;
+    if (!rp_cache && !rp_failed && !(rp_cache = (RotProd *)calloc(NRP, sizeof *rp_cache))) rp_failed = 1;
+    p = base = rp_cache ? &rp_cache[2 * set] : rp_one;
     if (p->s == s && p->ka == ka && p->kx == kx && p->ky == ky) rp_lru[set] = 0;
     else if (p[1].s == s && p[1].ka == ka && p[1].kx == kx && p[1].ky == ky) { p++; rp_lru[set] = 1; }
     else {
+        const unsigned s2 = (((uint32_t)ka ^ (uint32_t)(ka >> 32)) * 0x9E3779B1u ^
+                             ((uint32_t)(kx >> 32) ^ (uint32_t)(ky >> 20) ^ (uint32_t)(uintptr_t)s) * 0x85EBCA77u) >> 27;
+        RotProd *f;
         rp_lru[set] ^= 1;
-        p = &rp_cache[2 * set + rp_lru[set]];
+        p = base + rp_lru[set];
+        if (!rp_l2) rp_l2 = (RotProd *)calloc(NRP2, sizeof *rp_l2);
+        if (rp_l2) {
+            f = &rp_l2[2 * s2];
+            if (!(f->s == s && f->ka == ka && f->kx == kx && f->ky == ky)) f++;
+            if (f->s == s && f->ka == ka && f->kx == kx && f->ky == ky) {
+                rp_l2_lru[s2] = (uint8_t)(f - &rp_l2[2 * s2]);
+                *p = *f;
+                goto have;
+            }
+        }
         p->s = s; p->ka = ka; p->kx = kx; p->ky = ky;
 #if UT_FIXED_PATHS
         if (!rp_int(p, in, s))
@@ -134,7 +159,12 @@ static int bbox_rot_fixed(Instance *in, Sprite *s, int *b4) {
         }
 #endif
         }
+        if (rp_l2) {
+            rp_l2_lru[s2] ^= 1;
+            rp_l2[2 * s2 + rp_l2_lru[s2]] = *p;
+        }
     }
+have:
 #if UT_FIXED_PATHS
     if (p->fx) {
         /* The corners without double arithmetic.  The double code's px = (x + xc) - ys rounds twice and

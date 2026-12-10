@@ -957,6 +957,57 @@ static void __attribute__((noinline)) rows_runs_direct(const uint8_t *pix, int w
         }
     }
 }
+/* (round 14) the rows of a dithered alpha blit by runs, as blit_image_q's row loop walks them: each opaque run of the
+ * row's source row, clipped to [sa, sb), through the screen door - a row without dots skipped whole, the row's pattern
+ * taken once, each run from its first dot, a row whose dots are a fixed step apart (1, 2 or 4 columns) walked by that
+ * step; the same dots and values: MODE_ALPHA the source pixel (through lut), MODE_MASK_ALPHA (mc >= 0) mc.  Asriel's
+ * afterimages: ~2600 rows and ~6400 runs a frame of ~2 dots each */
+#define RRD_ROWS(DOT)                                                                                                  \
+    for (r = r0; r < r1; r++, vf += dvf, d0 += tw) {                                                                   \
+        const unsigned m4 = dd_mask[thr][r & 3];                                                                       \
+        const uint8_t *const nd = dd_next[thr][r & 3];                                                                 \
+        const int sp = st[r & 3];                                                                                      \
+        const uint8_t *s0;                                                                                             \
+        int v;                                                                                                         \
+        uint32_t kk, k1;                                                                                               \
+        if (!m4) continue;                                                                                             \
+        v = (vf >> 16) - 8192;                                                                                         \
+        if (v < iv0) v = iv0;                                                                                          \
+        if (v > iv1) v = iv1;                                                                                          \
+        v -= ty;                                                                                                       \
+        s0 = pix + v * w + colbase;                                                                                    \
+        (void)s0;                                                                                                      \
+        k1 = srow[v + 1];                                                                                              \
+        for (kk = first_run_after(srow[v], k1, sa); kk < k1; kk++) {                                                   \
+            int t = runs[2 * kk], te;                                                                                  \
+            if (t >= sb) break;                                                                                        \
+            te = t + runs[2 * kk + 1];                                                                                 \
+            if (t < sa) t = sa;                                                                                        \
+            if (te > sb) te = sb;                                                                                      \
+            t -= colbase;                                                                                              \
+            te -= colbase;                                                                                             \
+            if (!((m4 >> (t & 3)) & 1)) t += nd[t & 3];                                                                \
+            if (sp == 2) for (; t < te; t += 2) DOT;                                                                   \
+            else if (sp) for (; t < te; t += sp) DOT;                                                                  \
+            else for (; t < te; t += nd[t & 3]) DOT;                                                                   \
+        }                                                                                                              \
+    }
+static void __attribute__((noinline)) rows_runs_dith(const uint8_t *pix, int w, int ty, int r0, int r1,
+                                                     int32_t vf, int32_t dvf, int iv0, int iv1, int sa, int sb,
+                                                     int colbase, int thr, const uint8_t *lut, int mc) {
+    const uint32_t *srow = g_srow;
+    const uint16_t *runs = g_runs;
+    uint8_t *d0 = T.pix + r0 * T.w;
+    int r, tw = T.w, st[4];
+    if (__builtin_expect(!dd_ok, 0)) dd_init();
+    for (r = 0; r < 4; r++) {
+        const unsigned m = dd_mask[thr][r];
+        st[r] = m == 15 ? 1 : m == 5 || m == 10 ? 2 : m == 1 || m == 2 || m == 4 || m == 8 ? 4 : 0;
+    }
+    if (mc >= 0) RRD_ROWS(d0[t] = (uint8_t)mc)
+    else if (lut) RRD_ROWS(d0[t] = lut[s0[t]])
+    else RRD_ROWS(d0[t] = s0[t])
+}
 /* the same when every row steps exactly one source row (unscaled, no clamped edge row): each row's
  * runs start where the previous row's ended, and the source pointer just advances */
 static void __attribute__((noinline)) rows_runs_unit(const uint8_t *src, int w, const uint32_t *srow, int nrows,
@@ -1262,6 +1313,14 @@ typedef struct {
     int prec;                   /* 1: geo_frac_b's - bx32, by32 in 2^-32 (bx, by unused) */
     int64_t bx32, by32;
     int ex, ey;                 /* (prec) x, y multiples of 2^-12: bx32, by32 exact and the double code's samples too */
+#if UT_FIXED_PATHS
+    /* prec 2 (geo_scl_b, scales that are not powers of two): bx, by in 2^-40, 2^116 / the mantissas of |ax| and |ay|
+     * halved (63 bits) with the samples' shifts, and the two steps */
+    int64_t s40[2];
+    uint64_t sr[2];
+    int ssh[2];
+    int32_t sst[2];
+#endif
 } Geo;
 /* the view transform in exact form, converted again only when its bits change */
 static uint64_t gt_bits[4] = {1, 1, 1, 1};
@@ -1734,6 +1793,137 @@ static int geo_frac_h(Geo *q, int tx, int ty, int w, int h, const BlitArgs *rest
     q->axpos = !q->nx;
     return 1;
 }
+#if UT_FIXED_PATHS
+/* Scales that are not powers of two (round 14): geo_frac_b's geometry for any scale with 2^-4 <= |xs|, |ys| < 2^4, view
+ * scales 1/2 to 2 - Asgore's embers, ~90 a frame, each at its own size: the double set-up was ~40 double operations a
+ * blit, ~29 ms of that window without a 387.  The double code's values against the exact ones, each operation off by
+ * at most 2^-53 of its result (|x|, |y| < 2^12, |ox|, |oy| < 2^10, |rl|, |rt|, rw, rh, |tx|, |ty|, w, h < 2^12, the
+ * view's offset below 2^12): bx = (x - ox xs) g_xs + g_xo within 2^-36 of (x - ox xs) g_xs + g_xo, which is kept in
+ * 2^-40 (x and ox xs rounded to it, a halving floored: within 2^-38.4); X0 = ax u0 + bx within 2^-33.5 (|X0| < 2^18.2),
+ * ax u0 here from ax in 2^-40 (within 2^-28): each ceil(X0 - 1/2) taken only 2^-20 or more from a whole number.  A
+ * sample's quotient (c + 1/2 - bx) / ax: the double code's within (2^-34.1) / |ax| + 2^-39.5 of the exact one at
+ * |c| < 2^18.3, |ax| >= 2^-5 - under 2^-13.1 of its 16.16 unit, ~7.5 units of 2^-16 of it; the exact one is formed
+ * from 1 / |ax| in 64 bits (its mantissa's reciprocal, two 32-bit divisions) within 1.1 such units: a sample is taken
+ * 16 units or more from a truncation (GF_MS, as geo_f32x), else the double code's expression gives it.  The steps
+ * (int32_t)((1.0 / ax) * 65536.0): the double code's within 2^-32 of 65536 / |ax|, the exact one within 2 units of
+ * 2^-16; near a whole number the blit takes the double set-up.  ax == 1 (the contiguous walk) and ax == ay == 1/2 (the
+ * half-size one) take it too.  GEOM_CHECK builds compare it all with the doubles. */
+static int64_t mul_shr(int64_t a, int64_t b, int sh);
+#define GS_MB (1ll << 20)                          /* the box's margin in 2^-40: 2^-20 */
+/* n / d and the remainder for a 64-bit n whose high word is below d (pmath.c's div64_32) */
+static inline uint32_t gs_div64_32(uint64_t n, uint32_t d, uint32_t *rem) {
+#if defined(__i386__) && defined(__GNUC__)
+    uint32_t q, r;
+    __asm__("divl %4" : "=a"(q), "=d"(r) : "0"((uint32_t)n), "1"((uint32_t)(n >> 32)), "rm"(d) : "cc");
+    *rem = r;
+    return q;
+#else
+    *rem = (uint32_t)(n % d);
+    return (uint32_t)(n / d);
+#endif
+}
+/* floor((2^127 - 1) / d) for 2^63 <= d < 2^64: pmath.c's div128 with that numerator (its two 32-bit digit steps) */
+static uint64_t gs_rcp(uint64_t d) {
+    const uint32_t d1 = (uint32_t)(d >> 32), d0 = (uint32_t)d, n1 = 0xFFFFFFFFu, n0 = 0xFFFFFFFFu;
+    uint64_t nh = 0x7FFFFFFFFFFFFFFFull, q1, q0, r;
+    uint32_t r32;
+    q1 = gs_div64_32(nh, d1, &r32);                  /* (the high word 2^31 - 1 is below d1) */
+    r = r32;
+    while ((q1 >> 32) || q1 * d0 > ((r << 32) | n1)) {
+        q1--;
+        r += d1;
+        if (r >> 32) break;
+    }
+    nh = ((nh << 32) | n1) - q1 * d;
+    if ((uint32_t)(nh >> 32) < d1) { q0 = gs_div64_32(nh, d1, &r32); r = r32; }
+    else { q0 = nh / d1; r = nh % d1; }
+    while ((q0 >> 32) || q0 * d0 > ((r << 32) | n0)) {
+        q0--;
+        r += d1;
+        if (r >> 32) break;
+    }
+    return (q1 << 32) | q0;
+}
+/* ceil(v / 2^40); 0 when v lies within 2^-20 of a whole number */
+static inline int gs_ceil(int64_t v, int *out) {
+    const uint64_t f = (uint64_t)v & ((1ull << 40) - 1);
+    if (f < (uint64_t)GS_MB || f > (1ull << 40) - (uint64_t)GS_MB) return 0;
+    *out = (int)((v >> 40) + 1);
+    return 1;
+}
+static int geo_scl_b(Geo *q, int tx, int ty, int w, int h, const BlitArgs *restrict b) {
+    int i, lo[2], hi[2], cc[2][2];
+    uint64_t sb[2];
+    if (!gt_fixed() || gt_kx < -1 || gt_kx > 1 || gt_ky < -1 || gt_ky > 1 || gt_xo <= -(1ll << 36) || gt_xo >= (1ll << 36) ||
+        gt_yo <= -(1ll << 36) || gt_yo >= (1ll << 36))
+        return 0;
+    sb[0] = dbits(b->xs);
+    sb[1] = dbits(b->ys);
+    for (i = 0; i < 2; i++) {
+        const unsigned e = (unsigned)(sb[i] >> 52) & 0x7FF;
+        if (e < 1019 || e > 1026) return 0;           /* 2^-4 <= |scale| < 2^4 */
+    }
+    /* ax == 1 and ax == ay == 1/2: the double set-up (their walks take other values from it) */
+    if (sb[0] == ((uint64_t)(1023 - gt_kx) << 52) ||
+        (sb[0] == ((uint64_t)(1022 - gt_kx) << 52) && sb[1] == ((uint64_t)(1022 - gt_ky) << 52)))
+        return 0;
+    if (b->iox <= -(1 << 10) || b->iox >= (1 << 10) || b->ioy <= -(1 << 10) || b->ioy >= (1 << 10) || b->irl <= -(1 << 12) ||
+        b->irl >= (1 << 12) || b->irt <= -(1 << 12) || b->irt >= (1 << 12) || b->irw < 0 || b->irw >= (1 << 12) || b->irh < 0 ||
+        b->irh >= (1 << 12) || tx <= -(1 << 12) || tx >= (1 << 12) || ty <= -(1 << 12) || ty >= (1 << 12) || w < 0 ||
+        w >= (1 << 12) || h < 0 || h >= (1 << 12))
+        return 0;
+    lo[0] = b->irl > tx ? b->irl : tx;
+    lo[1] = b->irt > ty ? b->irt : ty;
+    hi[0] = b->irl + b->irw < tx + w ? b->irl + b->irw : tx + w;
+    hi[1] = b->irt + b->irh < ty + h ? b->irt + b->irh : ty + h;
+    q->empty = hi[0] <= lo[0] || hi[1] <= lo[1];
+    if (q->empty) { q->prec = 2; return 1; }
+    for (i = 0; i < 2; i++) {
+        const uint64_t m = (sb[i] & 0xFFFFFFFFFFFFFull) | (1ull << 52);
+        const int e = (int)((sb[i] >> 52) & 0x7FF), neg = (int)(sb[i] >> 63), kg = i ? gt_ky : gt_kx;
+        const int o = i ? b->ioy : b->iox, sp = 1035 - e;        /* ox xs in 2^-40: |ox| m >> sp, sp 9 .. 16 */
+        const int sa = 1035 - e - kg, ea = e + kg - 1075;      /* |ax| in 2^-40: m >> sa (8 .. 17); |ax| = m 2^ea */
+        int64_t X, P, B, A, X0, X1, t;
+        uint64_t r, dv;
+        if (!dfixn(i ? b->y : b->x, 40, &X) || X <= -(1ll << 52) || X >= (1ll << 52)) return 0;       /* |x| < 2^12 */
+        r = (uint64_t)(o < 0 ? -o : o) * m;
+        P = (int64_t)((r + (1ull << (sp - 1))) >> sp);
+        if ((o < 0) != neg) P = -P;
+        B = X - P;
+        B = kg > 0 ? B * 2 : kg < 0 ? B >> 1 : B;                /* (the halving floored) */
+        B += (int64_t)((uint64_t)(i ? gt_yo : gt_xo) << 16);
+        A = (int64_t)((m + (1ull << (sa - 1))) >> sa);
+        t = A * lo[i]; X0 = (neg ? -t : t) + B;
+        t = A * hi[i]; X1 = (neg ? -t : t) + B;
+        if (X0 > X1) { t = X0; X0 = X1; X1 = t; }
+        if (!gs_ceil(X0 - (1ll << 39), &cc[i][0]) || !gs_ceil(X1 - (1ll << 39), &cc[i][1])) return 0;
+        /* 1 / |ax| = R 2^(-116 - ea), R = (2^127 - 1) / (m 2^11) */
+        r = gs_rcp(m << 11);
+        dv = r >> (84 + ea);                                     /* 65536 / |ax| in 2^-16 */
+        if (((uint32_t)dv & 0xFFFFu) < GF_MS || ((uint32_t)dv & 0xFFFFu) > 0x10000u - GF_MS) return 0;
+        q->sst[i] = neg ? -(int32_t)(dv >> 16) : (int32_t)(dv >> 16);
+        q->s40[i] = B;
+        q->sr[i] = r >> 1;
+        q->ssh[i] = 123 + ea;
+        if (i) q->ny = neg; else q->nx = neg;
+    }
+    q->prec = 2;
+    q->kx = q->ky = 0;
+    q->bx = q->by = 0;
+    q->c0 = cc[0][0]; q->c1 = cc[0][1]; q->r0 = cc[1][0]; q->r1 = cc[1][1];
+    q->iu0 = lo[0]; q->iu1 = hi[0] - 1; q->iv0 = lo[1]; q->iv1 = hi[1] - 1;
+    q->ax1 = 0;
+    q->off = 0;
+    q->half = 0;
+    q->axpos = !q->nx;
+    return 1;
+}
+#else
+static inline int geo_scl_b(Geo *q, int tx, int ty, int w, int h, const BlitArgs *restrict b) {
+    (void)q; (void)tx; (void)ty; (void)w; (void)h; (void)b;
+    return 0;
+}
+#endif
 /* (int32_t)(((c + 0.5 - b) / a + 8192.0) * 65536.0) from b in 2^-32, a = (-1)^n 2^k; *ok 0 near a truncation, unless
  * exact.  (Round 12: exact - the axis's x or y a multiple of 2^-12 (dfix): then every value of the double code's
  * expression is too, scaled by powers of two from 2^-8 to 2^8 - x - ox xs below 2^21, bb below 2^26 in multiples of
@@ -1760,6 +1950,18 @@ static int32_t geo_fq(const Geo *q, int axis, int c, const BlitArgs *restrict b)
     int ok;
     int32_t r;
     if (!q->prec) return axis ? geo_f(q->by, q->ky, q->ny, c) : geo_f(q->bx, q->kx, q->nx, c);
+#if UT_FIXED_PATHS
+    if (q->prec == 2) {
+        /* geo_scl_b's: (c + 1/2 - bx) / ax in 2^-32 from the reciprocal, 8192 added */
+        int64_t v = mul_shr(((int64_t)c << 40) + (1ll << 39) - q->s40[axis], (int64_t)q->sr[axis], q->ssh[axis]);
+        uint32_t lo;
+        if (axis ? q->ny : q->nx) v = -v;
+        v += 8192ll << 32;
+        lo = (uint32_t)v & 0xFFFFu;
+        ok = v >= 0 && v < (1ll << 47) && lo >= GF_MS && lo <= 0x10000u - GF_MS;
+        r = ok ? (int32_t)(v >> 16) : 0;
+    } else
+#endif
     r = axis ? geo_f32x(q->by32, q->ky, q->ny, c, q->ey, &ok) : geo_f32x(q->bx32, q->kx, q->nx, c, q->ex, &ok);
 #ifdef UT_SELFCHECK
     if (ok) {
@@ -1778,6 +1980,13 @@ static int32_t geo_fq(const Geo *q, int axis, int c, const BlitArgs *restrict b)
         return (int32_t)(((c + 0.5 - bb) / a + 8192.0) * 65536.0);
     }
 }
+/* a fast geometry's step of the 16.16 samples: (int32_t)((1.0 / ax) * 65536.0), (int32_t)(65536.0 / ay) */
+static inline int32_t geo_dstep(const Geo *q, int axis) {
+#if UT_FIXED_PATHS
+    if (q->prec == 2) return q->sst[axis];
+#endif
+    return axis ? geo_step(q->ky, q->ny) : geo_step(q->kx, q->nx);
+}
 #if UT_FIXED_PATHS
 /* (a * b) / 2^sh toward zero, 64 <= sh < 128, for |a|, |b| < 2^63 and a quotient below 2^63: the 128-bit
  * product of the magnitudes from four 32 x 32 -> 64 multiplications */
@@ -1789,6 +1998,16 @@ static int64_t mul_shr(int64_t a, int64_t b, int sh) {
     uint64_t mid = (ll >> 32) + (uint32_t)lh + (uint32_t)hl;
     uint64_t hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);      /* bits 64..127 of the product */
     int64_t r = (int64_t)(hi >> (sh - 64));
+    return neg ? -r : r;
+}
+/* mul_shr(a, k << 50, 74) where k << 50 fits in 64 bits: (a k) / 2^24 toward zero, for |a k| < 2^87 - two 32 x 32 -> 64
+ * multiplications (the product is hi 2^32 + its low word) */
+static inline int64_t mul_k24(int64_t a, int32_t k) {
+    const int neg = (a < 0) != (k < 0);
+    const uint64_t x = a < 0 ? (uint64_t)-a : (uint64_t)a;
+    const uint32_t y = k < 0 ? (uint32_t)-(int64_t)k : (uint32_t)k;
+    const uint64_t lo = (uint64_t)(uint32_t)x * y, hi = (uint64_t)(uint32_t)(x >> 32) * y + (lo >> 32);
+    const int64_t r = (int64_t)((hi << 8) | ((uint32_t)lo >> 24));
     return neg ? -r : r;
 }
 #endif
@@ -2031,10 +2250,35 @@ static int nw_floor(double p1, double p2, double o, int *out) {
  * Where nw_floor cannot (neither product a whole number), rot_px.  (Both coordinates next to a whole number: a Gaster
  * Blaster at 90 degrees and scale 1.5, every third column of every third row) */
 static struct { int kx_ok, kx, cx_set, ky_ok, ky, cy_set; } nwc;
-static uint32_t nwc_blit = 1, nwc_cst[2048], nwc_rst[2048];     /* (blit_rot_dda's T.w and T.h are at most 2048) */
-static double nwc_cu[2048], nwc_cv[2048], nwc_ru[2048], nwc_rv[2048];
-/* a new blit: nothing kept (its transform's slot may hold another transform now) */
-static inline void nwc_reset(void) { nwc.cx_set = 0; nwc.cy_set = 0; nwc_blit++; }
+/* (round 14: the tables made at the first blit that needs them, as many columns and rows as the target has - 320 x 240
+ * on the screen: 11 KB, not the 80 KB of 2048 each in the program's image, which an 8 MB PC's game start missed) */
+static uint32_t nwc_blit = 1, *nwc_cst, *nwc_rst;
+static double *nwc_cu, *nwc_cv, *nwc_ru, *nwc_rv;
+static int nwc_wc, nwc_hc;                       /* the columns and rows they hold (blit_rot_dda's T.w, T.h <= 2048) */
+static int nwc_grow(int w, int h) {
+    uint8_t *pc = NULL, *pr = NULL;
+    if (w < nwc_wc) w = nwc_wc;
+    if (h < nwc_hc) h = nwc_hc;
+    if (w > nwc_wc && !(pc = (uint8_t *)calloc((size_t)w, 2 * sizeof(double) + sizeof(uint32_t)))) return 0;
+    if (h > nwc_hc && !(pr = (uint8_t *)calloc((size_t)h, 2 * sizeof(double) + sizeof(uint32_t)))) { free(pc); return 0; }
+    if (pc) {
+        free(nwc_cu);
+        nwc_cu = (double *)pc; nwc_cv = nwc_cu + w; nwc_cst = (uint32_t *)(nwc_cv + w);
+        nwc_wc = w;
+    }
+    if (pr) {
+        free(nwc_ru);
+        nwc_ru = (double *)pr; nwc_rv = nwc_ru + h; nwc_rst = (uint32_t *)(nwc_rv + h);
+        nwc_hc = h;
+    }
+    return 1;
+}
+/* a new blit: nothing kept (its transform's slot may hold another transform now); 0 when the tables cannot be made
+ * for the target (the double code draws the blit) */
+static inline int nwc_reset(void) {
+    nwc.cx_set = 0; nwc.cy_set = 0; nwc_blit++;
+    return (T.w <= nwc_wc && T.h <= nwc_hc) || nwc_grow(T.w, T.h);
+}
 static inline double rot_cmul(double a, double d) {
     const uint64_t ab = dbits(a);
     return ab == 0x3FF0000000000000ull ? d : ab == 0xBFF0000000000000ull ? -d : a * d;
@@ -2574,7 +2818,7 @@ static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, in
     if (!q->ok) return 1;                           /* the double code returns: nothing is drawn */
     if (!q->fx) return 0;
 #if UT_FIXED_PATHS
-    nwc_reset();
+    if (!nwc_reset()) return 0;
 #endif
     /* (v << 50 of a negative v through unsigned: the same bits, without C's undefined shift - UBSan, room sweep) */
     if (dint(ox, &iox) && iox > -2048 && iox < 2048) OX = (int64_t)((uint64_t)(int64_t)iox << 50);
@@ -2605,13 +2849,34 @@ static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, in
         /* the corners in 32.32: (cxo, cyo) + M (u - ox, v - oy), their offsets kept with the transform for the
          * sprite rectangle; then the box widened by 2^-16 */
         if (!q->bk_ok || q->bk[0] != iu0 || q->bk[1] != iu1 || q->bk[2] != iv0 || q->bk[3] != iv1 || q->bk_ox != OX || q->bk_oy != OY) {
-            const int64_t du0 = ((int64_t)iu0 << 50) - OX, du1 = ((int64_t)iu1 << 50) - OX;
-            const int64_t dv0 = ((int64_t)iv0 << 50) - OY, dv1 = ((int64_t)iv1 << 50) - OY;
-            const int64_t ax[2] = {mul_shr(q->g00, du0, 74), mul_shr(q->g00, du1, 74)};
-            const int64_t bx[2] = {mul_shr(q->g01, dv0, 74), mul_shr(q->g01, dv1, 74)};
-            const int64_t ay[2] = {mul_shr(q->g10, du0, 74), mul_shr(q->g10, du1, 74)};
-            const int64_t by[2] = {mul_shr(q->g11, dv0, 74), mul_shr(q->g11, dv1, 74)};
+            int64_t ax[2], bx[2], ay[2], by[2];
             int i, j;
+            if (!(OX & ((1ll << 50) - 1)) && !(OY & ((1ll << 50) - 1))) {
+                /* (round 14: a whole origin - every sprite's - makes u - ox and v - oy whole numbers k: mul_shr(g, k << 50,
+                 * 74) is g k / 2^24 toward zero, from 64 x 32 bits - the same values; a turned shot's transform is new
+                 * every frame, so these eight were made at nearly every blit: ~800 instructions of 64-bit products
+                 * without a 387, where they are the double code's eight products) */
+                const int32_t ku0 = iu0 - (int32_t)(OX >> 50), ku1 = iu1 - (int32_t)(OX >> 50);
+                const int32_t kv0 = iv0 - (int32_t)(OY >> 50), kv1 = iv1 - (int32_t)(OY >> 50);
+                ax[0] = mul_k24(q->g00, ku0); ax[1] = mul_k24(q->g00, ku1);
+                bx[0] = mul_k24(q->g01, kv0); bx[1] = mul_k24(q->g01, kv1);
+                ay[0] = mul_k24(q->g10, ku0); ay[1] = mul_k24(q->g10, ku1);
+                by[0] = mul_k24(q->g11, kv0); by[1] = mul_k24(q->g11, kv1);
+#ifdef UT_SELFCHECK
+                SELFCHECK(ax[0] == mul_shr(q->g00, ((int64_t)iu0 << 50) - OX, 74) && ax[1] == mul_shr(q->g00, ((int64_t)iu1 << 50) - OX, 74) &&
+                          bx[0] == mul_shr(q->g01, ((int64_t)iv0 << 50) - OY, 74) && bx[1] == mul_shr(q->g01, ((int64_t)iv1 << 50) - OY, 74) &&
+                          ay[0] == mul_shr(q->g10, ((int64_t)iu0 << 50) - OX, 74) && ay[1] == mul_shr(q->g10, ((int64_t)iu1 << 50) - OX, 74) &&
+                          by[0] == mul_shr(q->g11, ((int64_t)iv0 << 50) - OY, 74) && by[1] == mul_shr(q->g11, ((int64_t)iv1 << 50) - OY, 74),
+                          "turned box corners");
+#endif
+            } else {
+                const int64_t du0 = ((int64_t)iu0 << 50) - OX, du1 = ((int64_t)iu1 << 50) - OX;
+                const int64_t dv0 = ((int64_t)iv0 << 50) - OY, dv1 = ((int64_t)iv1 << 50) - OY;
+                ax[0] = mul_shr(q->g00, du0, 74); ax[1] = mul_shr(q->g00, du1, 74);
+                bx[0] = mul_shr(q->g01, dv0, 74); bx[1] = mul_shr(q->g01, dv1, 74);
+                ay[0] = mul_shr(q->g10, du0, 74); ay[1] = mul_shr(q->g10, du1, 74);
+                by[0] = mul_shr(q->g11, dv0, 74); by[1] = mul_shr(q->g11, dv1, 74);
+            }
             for (i = 0; i < 2; i++)
                 for (j = 0; j < 2; j++) {
                     int64_t px = ax[i] + bx[j], py = ay[i] + by[j];
@@ -3706,6 +3971,41 @@ static int turnkeep_draw(const uint8_t *pix, int w, int h, int tx, int ty, const
     }
     return 1;
 }
+#if UT_INT_DBLOPS
+/* (round 14) blit_image_q's alpha in 1/256 without a 387: (int)(alpha * 256 + 0.5) on the bits for 1/64 < alpha < 1 -
+ * alpha * 256 is a multiple of 2^-50 below 2^8 there, the sum (one half added) rounded to 53 bits as the double
+ * addition rounds it (to nearest, ties to even), then its whole part.  1: *a256 that; 0: alpha <= 1/64 (nothing is
+ * drawn); -1: any other alpha, for the double code (from 1 up, and NaN) */
+static inline int alpha256_i(double alpha, int *a256) {
+    const uint64_t b = dbits(alpha);
+    uint64_t v, r, h;
+    int sh;
+    if (b >> 63) return (b << 1) > (0x7FF0000000000000ull << 1) ? -1 : 0;    /* negative (or -0): <= 1/64; NaN */
+    if (b <= 0x3F90000000000000ull) return 0;                                   /* 0 .. 1/64 */
+    if (b >= 0x3FF0000000000000ull) return -1;
+    v = ((b & 0xFFFFFFFFFFFFFull) | (1ull << 52)) << ((int)(b >> 52) - 1017);   /* alpha * 256 in 2^-50 */
+    v += 1ull << 49;
+    sh = 63 - __builtin_clzll(v) - 52;                                           /* 0 .. 6: the rounding's unit */
+    if (sh > 0) {
+        r = v & ((1ull << sh) - 1);
+        h = 1ull << (sh - 1);
+        v -= r;
+        if (r > h || (r == h && ((v >> sh) & 1))) v += 1ull << sh;
+    }
+    *a256 = (int)(v >> 50);
+    return 1;
+}
+#endif
+/* fmod(rot, 360.0) == 0: rot a multiple of 360 (without a 387: a whole number below 2^24 on its bits, anything else
+ * below 2^24 is none) */
+static inline int turn_whole360(double rot) {
+#if UT_INT_DBLOPS
+    int d;
+    if (dint(rot, &d)) { SELFCHECK((d % 360 == 0) == (fmod(rot, 360.0) == 0), "whole turn"); return d % 360 == 0; }
+    if (((dbits(rot) >> 52) & 0x7FF) < 1023 + 24) { SELFCHECK(fmod(rot, 360.0) != 0, "whole turn"); return 0; }
+#endif
+    return fmod(rot, 360.0) == 0;
+}
 /* geo's fields are read only when geo_fixed filled them (fast set, rectangle not empty); GCC
  * cannot see that through the branches */
 #pragma GCC diagnostic push
@@ -3737,8 +4037,16 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
     if (__builtin_expect(!g_blit_cap, 1)) gfx_flush();
     if (done(alpha)) a256 = 256;      /* (int)(1.0 * 256 + 0.5); its bits, read from memory */
     else {
-        if (alpha <= 1.0 / 64) return;
-        a256 = (int)(alpha * 256 + 0.5);
+#if UT_INT_DBLOPS
+        const int ka = alpha256_i(alpha, &a256);
+        SELFCHECK(ka < 0 || (ka == !(alpha <= 1.0 / 64) && (!ka || a256 == (int)(alpha * 256 + 0.5))), "blit alpha");
+        if (!ka) return;
+        if (ka < 0)
+#endif
+        {
+            if (alpha <= 1.0 / 64) return;
+            a256 = (int)(alpha * 256 + 0.5);
+        }
     }
     /* (the 387 program on a 386 / 486, g_geo_int: geo_fixed too - its integers are the double code's, GEOM_CHECK.  Not
      * far_outside: its 64-bit products cost a 386 more than the double set-up it spares where most blits that get that
@@ -3747,7 +4055,8 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
     fast = dzero(rot) && (((UT_FIXED_PATHS || g_geo_int) && ba->iw && gt_whole() && geo_whole(&geo, tx, ty, w, h, ba)) ||
                               ((UT_FIXED_PATHS || g_geo_int) && geo_fixed_b(&geo, tx, ty, w, h, ba)) ||
                               ((UT_FIXED_PATHS || g_geo_int) && ba->iw && geo_frac_b(&geo, tx, ty, w, h, ba)) ||
-                              (UT_FIXED_PATHS && !ba->iw && geo_frac_h(&geo, tx, ty, w, h, ba)));
+                              (UT_FIXED_PATHS && !ba->iw && geo_frac_h(&geo, tx, ty, w, h, ba)) ||
+                              (UT_FIXED_PATHS && ba->iw && geo_scl_b(&geo, tx, ty, w, h, ba)));
     if (UT_FIXED_PATHS && !fast && dzero(rot) && far_outside(tx, ty, w, h, rl, rt, rw, rh, x, y, ox, oy, xs, ys)) {
 #ifdef GEOM_CHECK
         /* test build: the double code must agree that nothing lands on the target */
@@ -3796,7 +4105,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                 int32_t dv = (int32_t)(((c + 0.5 - by) / ay + 8192.0) * 65536.0), fv = geo_fq(&geo, 1, c, ba);
                 err |= (fabs(ax) == 1.0 ? (du >> 16) != (fu >> 16) : du != fu) || (fabs(ay) == 1.0 ? (dv >> 16) != (fv >> 16) : dv != fv);
             }
-            err |= (int32_t)((1.0 / ax) * 65536.0) != geo_step(geo.kx, geo.nx) || (int32_t)(65536.0 / ay) != geo_step(geo.ky, geo.ny);
+            err |= (int32_t)((1.0 / ax) * 65536.0) != geo_dstep(&geo, 0) || (int32_t)(65536.0 / ay) != geo_dstep(&geo, 1);
         }
         checked++;
         if (err && ++bad <= 20)
@@ -3838,7 +4147,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
         if (col != 0xFFFFFF) lut = tint_lut_m(col, gfx_used(g_blit_gid, pix, w, h));
         mode = a256 < 256 ? MODE_ALPHA : (lut ? MODE_LUT : MODE_DIRECT);
     }
-    if (fast || dzero(rot) || fmod(rot, 360.0) == 0) {
+    if (fast || dzero(rot) || turn_whole360(rot)) {
         /* axis aligned */
         double ax = 0, bx = 0, ay = 0, by = 0;
         int c0, c1, r0, r1, c, r, n, k, contiguous = 0, colbase = 0, c0n, r0n, r1n;
@@ -3899,14 +4208,14 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
             k->mode = mode; k->a256 = a256; k->lut = lut; k->dith = mode == MODE_ALPHA && DITHER_ALPHA;
             if (!contiguous) {
                 /* (the expressions of the loops below) */
-                if (fast) { k->uf0 = geo_fq(&geo, 0, c0n, ba); k->duf = geo_step(geo.kx, geo.nx); }
+                if (fast) { k->uf0 = geo_fq(&geo, 0, c0n, ba); k->duf = geo_dstep(&geo, 0); }
                 else {
                     double uu = (c0n + 0.5 - bx) / ax, du = 1.0 / ax;
                     k->uf0 = (int32_t)((uu + 8192.0) * 65536.0);
                     k->duf = (int32_t)(du * 65536.0);
                 }
             }
-            if (fast) { k->vf0 = geo_fq(&geo, 1, r0n, ba); k->dvf = geo_step(geo.ky, geo.ny); }
+            if (fast) { k->vf0 = geo_fq(&geo, 1, r0n, ba); k->dvf = geo_dstep(&geo, 1); }
             else {
                 k->vf0 = (int32_t)(((r0n + 0.5 - by) / ay + 8192.0) * 65536.0);
                 k->dvf = (int32_t)(65536.0 / ay);
@@ -3956,7 +4265,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
             int32_t uf, duf;
             if (fast) {
                 uf = geo_fq(&geo, 0, c0n, ba);
-                duf = geo_step(geo.kx, geo.nx);
+                duf = geo_dstep(&geo, 0);
             } else {
                 double uu = (c0n + 0.5 - bx) / ax, du = 1.0 / ax;
                 uf = (int32_t)((uu + 8192.0) * 65536.0);
@@ -3997,7 +4306,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
         }
         if (fast) {
             vf = geo_fq(&geo, 1, r0n, ba);
-            dvf = geo_step(geo.ky, geo.ny);
+            dvf = geo_dstep(&geo, 1);
         } else {
             vf = (int32_t)(((r0n + 0.5 - by) / ay + 8192.0) * 65536.0);
             dvf = (int32_t)(65536.0 / ay);
@@ -4139,6 +4448,11 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                 if (op) am_run_full_op(m, dst, base + (long)v * w, n);
                 else am_run_full(m, dst, base + (long)v * w, n);
             }
+        } else if (contiguous && g_runs && !opaque && (mode == MODE_ALPHA || mode == MODE_MASK_ALPHA) && DITHER_ALPHA) {
+            g_st_rowsw += r1 - r0;
+            if (mode == MODE_MASK_ALPHA)
+                rows_runs_dith(pix, w, ty, r0, r1, vf, dvf, iv0, iv1, colbase + c0, colbase + c1, colbase, a256 >> 4, NULL, fixed);
+            else rows_runs_dith(pix, w, ty, r0, r1, vf, dvf, iv0, iv1, colbase + c0, colbase + c1, colbase, a256 >> 4, lut, -1);
         } else
         for (r = r0; r < r1; r++, vf += dvf) {
             int v = (vf >> 16) - 8192;
@@ -5820,10 +6134,82 @@ static int wall_mem(void) {
     return 1;
 }
 static uint8_t wh_nd[4][4];                      /* by row and column mod 4: the columns to the next dot of the screen door */
+static uint8_t wall_lt[256];                    /* this side's strips' colour table (the identity without one), at a fixed address */
+/* a band: the strips that may show in it (k: its own first, then those under it), its rows and columns; lo: the
+ * deeper strips from lo down, by their captures */
+typedef struct WB {
+    const BlitCap *k[WH_LV];
+    int nl, r0, r1, c0, c1, lo;
+    int f[4];                                    /* the first dot at or after c0, by row mod 4 */
+    int ra, rn;                                  /* the rows [ra, ra + rn) where its own strip has a row */
+    int vl[WH_LV];                               /* by level: the source row (unclamped) of rq; -2^30: none yet */
+    const uint8_t *rq[WH_LV];                    /* by level: that source row's pixels */
+    uint8_t cov[WH_LV];                          /* by level: its strip on the band's columns: 0 none, 1 some, 2 all */
+} WBand;
+static int16_t wh_holes[WALL_W];
+/* cap_row(q->k[l], r), the pointer kept with the source row it was made for (the unclamped row: the same pointer) */
+static inline const uint8_t *wb_row(WBand *q, int l, int r) {
+    const BlitCap *const k = q->k[l];
+    const int v = (int)((int32_t)((uint32_t)k->vf0 + (uint32_t)(r - k->r0) * (uint32_t)k->dvf) >> 16) - 8192;
+    if (v != q->vl[l]) {
+        q->vl[l] = v;
+        q->rq[l] = k->pix + ((v < k->iv0 ? k->iv0 : v > k->iv1 ? k->iv1 : v) - k->ty) * k->w;
+    }
+    return q->rq[l];
+}
+/* the holes wh_holes[0, nh) of band q's row r (target row d): a level at a time from level 1, each level's row once,
+ * the holes it does not fill kept for the next; then (all six levels tabled) the deeper strips by their captures.
+ * Each filled hole gets the first texel from the top that is not 0, through wall_lt (a dithered strip's write).  (A
+ * level's pass is written out for each level: its column table at a fixed address, a register more on a 386) */
+#if WH_LV != 6
+#error "wall_holes passes levels 1 .. 5"
+#endif
+#define WH_LEVEL(L)                                                                                                    \
+    if ((L) < q->nl && nh > 0 && q->cov[L] && r >= q->k[L]->r0 && r < q->k[L]->r1) {                                 \
+        const uint8_t *const rpl = wb_row(q, (L), r);                                                                  \
+        int i, m = 0;                                                                                                  \
+        if (q->cov[L] == 2)                                                                                            \
+            for (i = 0; i < nh; i++) {                                                                                 \
+                const int cc = holes[i];                                                                               \
+                const uint8_t p = rpl[wh_cu[L][cc]];                                                                   \
+                if (p) d[cc] = wall_lt[p];                                                                             \
+                else holes[m++] = (int16_t)cc;                                                                         \
+            }                                                                                                          \
+        else                                                                                                           \
+            for (i = 0; i < nh; i++) {                                                                                 \
+                const int cc = holes[i], u = wh_cu[L][cc];                                                             \
+                uint8_t p;                                                                                             \
+                if (u >= 0 && (p = rpl[u]) != 0) d[cc] = wall_lt[p];                                                   \
+                else holes[m++] = (int16_t)cc;                                                                         \
+            }                                                                                                          \
+        nh = m;                                                                                                        \
+    }
+static void wall_holes(WBand *q, int s, int r, uint8_t *d, int nh) {
+    int16_t *const holes = wh_holes;
+    int c;
+    WH_LEVEL(1)
+    WH_LEVEL(2)
+    WH_LEVEL(3)
+    WH_LEVEL(4)
+    WH_LEVEL(5)
+    if (q->nl == WH_LV)
+        while (nh > 0) {
+            uint8_t p = 0;
+            int j;
+            c = holes[--nh];
+            for (j = q->lo; j >= 1 && !p; j--) {
+                const BlitCap *k = &ws[s][j].k;
+                if (ws[s][j].stamp == wh.stamp && c >= k->c0 && c < k->c1 && r >= k->r0 && r < k->r1)
+                    p = cap_row(k, r)[cap_cu(k, c)];
+            }
+            if (p) d[c] = wall_lt[p];
+        }
+}
 static void wall_side(int s) {
     WallStrip (*const wss)[64] = ws;
-    struct WB { const BlitCap *k[WH_LV]; int nl, r0, r1, c0, c1, lo, rs[WH_LV]; const uint8_t *rp[WH_LV]; } bb[WH_MAX], *q;
-    int nb = 0, h, c, r, rmin = 1 << 30, rmax = -1, thr = 0, dith = 0, j, l;
+    WBand bb[WH_MAX], *q;
+    int nb = 0, h, c, r, rmin = 1 << 30, rmax = -1, thr = 0, dith = 0, j, l, st[4], st_ok;
+    int16_t *const holes = wh_holes;
     const uint32_t *bs = NULL, *bd = NULL;
     const uint8_t *inv = G.inv565, *lut = NULL;
     for (h = 0; h < wh.n; h++) {
@@ -5838,7 +6224,8 @@ static void wall_side(int s) {
         for (l = 0; l < q->nl; l++) {
             const BlitCap *k = q->k[l];
             for (c = q->c0; c < q->c1; c++) wh_cu[l][c] = (int16_t)(c >= k->c0 && c < k->c1 ? cap_cu(k, c) : -1);
-            q->rs[l] = -1;
+            q->vl[l] = -0x40000000;
+            q->rq[l] = NULL;
         }
         if (q->r0 < rmin) rmin = q->r0;
         if (q->r1 > rmax) rmax = q->r1;
@@ -5859,10 +6246,97 @@ static void wall_side(int s) {
             for (d = 1; d <= 4 && !(bayer4[r][(c + d) & 3] < thr); d++) {}
             wh_nd[r][c] = (uint8_t)(d > 4 ? 4 : d);
         }
+    /* (round 14) dithered strips whose rows' dots are each a fixed step apart - 1, 2 or 4 columns, 0: none (alpha 1/2:
+     * every second column, a checkerboard) - are walked by that step, each band from its first dot in the row (f, as
+     * below: c0, else the next dot); each level's columns in the band classed once (cov: a level without any skipped,
+     * one with all without the test), each level's source row pointer kept while its source row does not change
+     * (wb_row), the colour table at a fixed address (wall_lt) - the same dots, the same texels, the same order of
+     * levels: asr255d's walls 182 -> 106 ms a frame in DOS.  A row of another pattern, or blended strips: the loop
+     * below as before */
+    st_ok = !bs;
+    for (r = 0; r < 4; r++) {
+        unsigned m = 0;
+        for (c = 0; c < 4; c++) m |= (unsigned)(bayer4[r][c] < thr) << c;
+        st[r] = m == 15 ? 1 : m == 5 || m == 10 ? 2 : m == 1 || m == 2 || m == 4 || m == 8 ? 4 : m == 0 ? 0 : -1;
+        if (st[r] < 0) st_ok = 0;
+    }
+    if (st_ok) {
+        int uni = 1;
+        if (lut) memcpy(wall_lt, lut, 256);
+        else for (c = 0; c < 256; c++) wall_lt[c] = (uint8_t)c;
+        for (h = 0; h < nb; h++) {
+            q = &bb[h];
+            for (r = 0; r < 4; r++) {
+                c = q->c0;
+                if (!(bayer4[r][c & 3] < thr)) c += wh_nd[r][c & 3];
+                q->f[r] = c;
+            }
+            /* each level's columns in the band: 0 none, 2 all, 1 some */
+            for (l = 0; l < q->nl; l++) {
+                int n = 0;
+                for (c = q->c0; c < q->c1; c++) n += wh_cu[l][c] >= 0;
+                q->cov[l] = (uint8_t)(n == 0 ? 0 : n == q->c1 - q->c0 ? 2 : 1);
+            }
+            /* the rows [ra, ra + rn) where its own strip has a row (none: its columns none) */
+            {
+                const BlitCap *k = q->k[0];
+                const int a = q->r0 > k->r0 ? q->r0 : k->r0, b = q->r1 < k->r1 ? q->r1 : k->r1;
+                q->ra = a;
+                q->rn = q->cov[0] && b > a ? b - a : 0;
+            }
+            /* (all bands on all rows of the side, their own strips on all their columns and rows - Asriel's tunnel:
+             * the loop without those tests) */
+            if (!(q->r0 == rmin && q->r1 == rmax && q->ra == rmin && q->rn == rmax - rmin && q->cov[0] == 2)) uni = 0;
+        }
+        for (r = rmin; r < rmax; r++) {
+            const int ph = r & 3, sp = st[ph];
+            uint8_t *const d = T.pix + r * T.w;
+            const int16_t *const cu = wh_cu[0];
+            if (!sp) continue;
+            for (q = bb; q < bb + nb; q++) {
+                const int ce = q->c1;
+                int nh = 0;
+                c = q->f[ph];
+                if (uni) {
+                    const uint8_t *const rp0 = wb_row(q, 0, r);
+                    if (sp == 2)                    /* (alpha 1/2: a constant step, a register more) */
+                        for (; c < ce; c += 2) {
+                            const uint8_t p = rp0[cu[c]];
+                            if (p) d[c] = wall_lt[p];
+                            else holes[nh++] = (int16_t)c;
+                        }
+                    else
+                        for (; c < ce; c += sp) {
+                            const uint8_t p = rp0[cu[c]];
+                            if (p) d[c] = wall_lt[p];
+                            else holes[nh++] = (int16_t)c;
+                        }
+                } else if ((unsigned)(r - q->r0) >= (unsigned)(q->r1 - q->r0) || c >= ce) continue;
+                else if ((unsigned)(r - q->ra) < (unsigned)q->rn) {
+                    const uint8_t *const rp0 = wb_row(q, 0, r);
+                    if (q->cov[0] == 2)
+                        for (; c < ce; c += sp) {
+                            const uint8_t p = rp0[cu[c]];
+                            if (p) d[c] = wall_lt[p];
+                            else holes[nh++] = (int16_t)c;
+                        }
+                    else
+                        for (; c < ce; c += sp) {
+                            const int u = cu[c];
+                            uint8_t p;
+                            if (u >= 0 && (p = rp0[u]) != 0) d[c] = wall_lt[p];
+                            else holes[nh++] = (int16_t)c;
+                        }
+                } else
+                    for (; c < ce; c += sp) holes[nh++] = (int16_t)c;
+                if (nh > 0 && q->nl > 1) wall_holes(q, s, r, d, nh);
+            }
+        }
+        return;
+    }
     for (r = rmin; r < rmax; r++) {
         uint8_t *d = T.pix + r * T.w;
         const uint8_t *brow = bayer4[r & 3], *nd = wh_nd[r & 3];
-        static int16_t holes[WALL_W];
         int c1st, nh;
         if (!(brow[0] < thr || brow[1] < thr || brow[2] < thr || brow[3] < thr)) continue;
         for (h = 0; h < nb; h++) {
@@ -5875,8 +6349,7 @@ static void wall_side(int s) {
             /* its own strip first (most dots), the holes after */
             {
                 const BlitCap *k = q->k[0];
-                q->rs[0] = r;
-                rp0 = q->rp[0] = r >= k->r0 && r < k->r1 ? cap_row(k, r) : NULL;
+                rp0 = r >= k->r0 && r < k->r1 ? cap_row(k, r) : NULL;
             }
             nh = 0;
             if (rp0) {
@@ -5907,32 +6380,44 @@ static void wall_side(int s) {
                     }
                 }
             } else for (c = c1st; c < ce; c += nd[c & 3]) holes[nh++] = (int16_t)c;
-            while (nh > 0) {
-                uint8_t p = 0;
-                c = holes[--nh];
-                for (l = 1; l < q->nl; l++) {
-                    const int u = wh_cu[l][c];
-                    if (u < 0) continue;
-                    if (q->rs[l] != r) {
-                        const BlitCap *k = q->k[l];
-                        q->rs[l] = r;
-                        q->rp[l] = r >= k->r0 && r < k->r1 ? cap_row(k, r) : NULL;
-                    }
-                    if (q->rp[l] && (p = q->rp[l][u]) != 0) break;
+            /* the holes, a level at a time: each level's row once, the holes it does not fill kept for the next (round
+             * 14: the same first texel from the top for each, as hole by hole down the levels - each of the ~10k holes
+             * a frame of asr255d paid every level's row test there) */
+            for (l = 1; l < q->nl && nh > 0; l++) {
+                const BlitCap *k = q->k[l];
+                const int16_t *cul = wh_cu[l];
+                const uint8_t *rpl;
+                int i, m = 0;
+                if (r < k->r0 || r >= k->r1) continue;
+                rpl = cap_row(k, r);
+                for (i = 0; i < nh; i++) {
+                    const int cc = holes[i], u = cul[cc];
+                    uint8_t p;
+                    if (u < 0 || !(p = rpl[u])) { holes[m++] = (int16_t)cc; continue; }
+                    if (lut) p = lut[p];
+                    if (bs) {
+                        const uint32_t v = bs[p] + bd[d[cc]];
+                        d[cc] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                    } else d[cc] = p;
                 }
-                if (!p && q->nl == WH_LV)
+                nh = m;
+            }
+            if (q->nl == WH_LV)
+                while (nh > 0) {
+                    uint8_t p = 0;
+                    c = holes[--nh];
                     for (j = q->lo; j >= 1 && !p; j--) {
                         const BlitCap *k = &wss[s][j].k;
                         if (wss[s][j].stamp == wh.stamp && c >= k->c0 && c < k->c1 && r >= k->r0 && r < k->r1)
                             p = cap_row(k, r)[cap_cu(k, c)];
                     }
-                if (!p) continue;
-                if (lut) p = lut[p];
-                if (bs) {
-                    const uint32_t v = bs[p] + bd[d[c]];
-                    d[c] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
-                } else d[c] = p;
-            }
+                    if (!p) continue;
+                    if (lut) p = lut[p];
+                    if (bs) {
+                        const uint32_t v = bs[p] + bd[d[c]];
+                        d[c] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                    } else d[c] = p;
+                }
         }
     }
 }

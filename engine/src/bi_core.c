@@ -1,6 +1,7 @@
 /* math, string and misc builtins */
 #include "bi.h"
 #include "gfx.h"
+#include "hsvfast.h"
 #include <time.h>
 
 /* ---------------------------------------------------------------- math */
@@ -193,8 +194,8 @@ BI(make_color_rgb) {
     int r = AI(argc, a, 0) & 255, g = AI(argc, a, 1) & 255, b = AI(argc, a, 2) & 255;
     ret_real(ret, r | (g << 8) | (b << 16));
 }
-BI(make_color_hsv) {
-    double h = AN(argc, a, 0) / 255.0 * 360.0, s = AN(argc, a, 1) / 255.0, v = AN(argc, a, 2) / 255.0;
+static int hsv_dbl(double H, double S, double V) {
+    double h = H / 255.0 * 360.0, s = S / 255.0, v = V / 255.0;
     double c = v * s, hh = fmod(h / 60.0, 6.0), x = c * (1 - fabs(fmod(hh, 2.0) - 1)), m = v - c;
     double r = 0, g = 0, b = 0;
     int ir, ig, ib;
@@ -208,7 +209,27 @@ BI(make_color_hsv) {
     ir = (int)((r + m) * 255 + 0.5);
     ig = (int)((g + m) * 255 + 0.5);
     ib = (int)((b + m) * 255 + 0.5);
-    ret_real(ret, (ir & 255) | ((ig & 255) << 8) | ((ib & 255) << 16));
+    return (ir & 255) | ((ig & 255) << 8) | ((ib & 255) << 16);
+}
+BI(make_color_hsv) {
+    const double H = AN(argc, a, 0), S = AN(argc, a, 1), V = AN(argc, a, 2);
+#if UT_INT_DBLOPS
+    {
+        /* (round 14, hsvfast.h: the hue's part in fixed point, the s and v part kept - Asriel's stars, a new hue every
+         * frame) */
+        static HsvSV sv[4];
+        const uint64_t bs = hsv_bits(S), bv = hsv_bits(V);
+        HsvSV *e = &sv[((uint32_t)(bs >> 44) ^ (uint32_t)(bv >> 42)) & 3];
+        int col;
+        if (!e->have || e->s != bs || e->v != bv) hsv_sv_make(e, S, V);
+        if (hsv_fast(e, H, &col)) {
+            SELFCHECK(col == hsv_dbl(H, S, V), "make_color_hsv");
+            ret_int(ret, col);
+            return;
+        }
+    }
+#endif
+    ret_real(ret, hsv_dbl(H, S, V));
 }
 BI(merge_color) {
     int c1 = AI(argc, a, 0), c2 = AI(argc, a, 1);
