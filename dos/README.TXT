@@ -1047,6 +1047,29 @@ What differs:
         starts (6.43: 1932, 6.41: 1868); every battle tested still
         runs to the end at about the same speed as with 16 MB.
 
+  * Version 6.45 (2026-12-10):
+      - Asriel's first fight much faster in the default game, and
+        Asgore, Glyde, Asriel's final form and Mettaton EX faster
+        without a 387.  At about a 386DX-40's speed, a frame (step,
+        draw and show):
+                                        with a 387       without a 387
+          With the 386 options:
+          Asriel's first fight         73 ->  65 ms    93 ->   83 ms
+          Glyde                       158 -> 158 ms   189 ->  182 ms
+          Asriel's final form          95 ->  95 ms   128 ->  124 ms
+          Mettaton EX                  48 ->  48 ms    74 ->   71 ms
+          In the default game:
+          Asriel's first fight        324 -> 186 ms   361 ->  214 ms
+          Asgore                       66 ->  66 ms   141 ->  127 ms
+      - The game and its pictures are the same as 6.44's, with or
+        without the 386 options.  The walls of Asriel's first fight
+        and his see-through afterimages are drawn by faster loops,
+        sprites at any size are set up without floating point, and
+        colours made from hue, saturation and value are worked out
+        in whole numbers without a 387.  On an 8 MB PC 1996 KB are
+        free when the game starts, with or without the 386 options
+        (6.44: 1868 with them, 1932 without).
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 
