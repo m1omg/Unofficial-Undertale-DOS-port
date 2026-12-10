@@ -5040,6 +5040,46 @@ static void re_fill(Instance *self) {
     vm_run(red.fill, self, g_other, 4, a, &r);
     rv_release(&r);
 }
+/* (round 15) step 7's loop in integers where its values are whole numbers - part, wp, x and room_width / 2 whole (the
+ * fight's 40, 20, x and 320): wp * i, the sums and the half are then whole numbers or halves, each the double the VM
+ * makes (spec 090), made from the integers (int_dbl; a half by the exponent); re_off from them where the view's scale is
+ * 1 or 0.5 and its offset whole (c = X g_xs + g_xo exact).  Without a 387 the doubles were ~20 soft-float operations a
+ * round, 40 rounds a frame.  1: the strips drawn and *pi the loop's end value (part); 0: the double loop decides */
+static int re_int(int spr, double sub, double part, double wp, double x, double rw2, int kept, uint32_t c, double ia,
+                  double *pi) {
+#if UT_FIXED_PATHS
+    static const double d999 = 999;
+    int ip, iw, ix, ir, gx = 0, k = 0, ng, n;
+    if (!dbl_get_int(&part, &ip) || ip < 0 || ip >= 4096 || !dbl_get_int(&wp, &iw) || iw <= 0 || iw >= 4096 ||
+        iw * ip >= (1 << 19) || !dbl_get_int(&x, &ix) || ix <= -(1 << 19) || ix >= (1 << 19) || !dbl_get_int(&rw2, &ir) ||
+        ir <= -(1 << 19) || ir >= (1 << 19))
+        return 0;
+    if (!g_lcell_on && (!dpow2(g_xs, &k, &ng) || ng || (k != 0 && k != -1) || !dbl_get_int(&g_xo, &gx) || gx <= -(1 << 19) ||
+                        gx >= (1 << 19)))
+        return 0;
+    if (!kept && !g_null_render)
+        for (n = 1; n < ip; n++) {                   /* (i = 0: wp * i is 0, not above 0 - nothing) */
+            const int wi = iw * n, L = wi + ix, XR = (ir + wi) - 6, XL = (ir - wi) + 6;
+            /* re_off: X g_xs + g_xo beyond the target's side (none while lcell is on) */
+            const int offr = !g_lcell_on && (k == 0 ? XR + gx > T.w + 2 : XR + 2 * gx > 2 * (T.w + 2));
+            const int offl = !g_lcell_on && (k == 0 ? XL + gx < -2 : XL + 2 * gx < -4);
+            double dl, dw, dy, di;
+            if (offr && offl) continue;
+            dl = int_dbl(L);
+            dw = int_dbl(wi);
+            di = int_dbl(n);
+            dy = int_dbl(-wi);                           /* 0 - wi / 2: -wi halved (wi >= 1: the exponent less one) */
+            ((DBits *)&dy)->w[1] -= 0x00100000u;
+            if (!offr) draw_sprite_general(spr, sub, dl, 0, dw, d999, int_dbl(XR), dy, dl, 0, di, di, 0, c, ia);
+            if (!offl) draw_sprite_general(spr, sub, dl, 0, dw, d999, int_dbl(XL), dy, dl, 0, int_dbl(-n), di, 0, c, ia);
+        }
+    *pi = int_dbl(ip);                                   /* (the loop ends at part: 0 when it is 0) */
+    return 1;
+#else
+    (void)spr; (void)sub; (void)part; (void)wp; (void)x; (void)rw2; (void)kept; (void)c; (void)ia; (void)pi;
+    return 0;
+#endif
+}
 static int native_roundedge_draw(Instance *self) {
     static const char *const nm[RE_N] = {"edge", "part", "w0", "h0", "col", "image", "rotspeed", "ftimer", "falpha"};
     static const char *const nn[RN_N] = {"wp", "hp", "lside", "rside", "side", "curx", "size", "color", "i"};
@@ -5092,12 +5132,13 @@ static int native_roundedge_draw(Instance *self) {
     rw2 = tx_dbl(R.w) / d2;
     x = self->x;
     kept = gfx_walls_kept(spr);                      /* (asked on every frame, drawn or not, as the first strip asks) */
-    for (i = 0; num_lt(&i, &part); i = i + 1) {
-        const double wi = wp * i, L = wi + x, Y = 0 - wi / d2, XR = (rw2 + wi) - d6, XL = (rw2 - wi) + d6;
-        if (kept || g_null_render || !(wi > 0)) continue;
-        if (!re_off(XR, i)) draw_sprite_general(spr, sub, L, 0, wi, d999, XR, Y, L, 0, i, i, 0, c, ia);
-        if (!re_off(XL, -i)) draw_sprite_general(spr, sub, L, 0, wi, d999, XL, Y, L, 0, -i, i, 0, c, ia);
-    }
+    if (!re_int(spr, sub, part, wp, x, rw2, kept, c, ia, &i))
+        for (i = 0; num_lt(&i, &part); i = i + 1) {
+            const double wi = wp * i, L = wi + x, Y = 0 - wi / d2, XR = (rw2 + wi) - d6, XL = (rw2 - wi) + d6;
+            if (kept || g_null_render || !(wi > 0)) continue;
+            if (!re_off(XR, i)) draw_sprite_general(spr, sub, L, 0, wi, d999, XR, Y, L, 0, i, i, 0, c, ia);
+            if (!re_off(XL, -i)) draw_sprite_general(spr, sub, L, 0, wi, d999, XL, Y, L, 0, -i, i, 0, c, ia);
+        }
     re_set(self, red.n[RN_I], i);
     /* 8, 9 */
     x = x + v[RE_ROTSPEED]->r;

@@ -73,6 +73,13 @@ static inline int64_t isc_smul62(int64_t a, int64_t b) {
     uint64_t r = isc_mul62(a < 0 ? 0 - (uint64_t)a : (uint64_t)a, b < 0 ? 0 - (uint64_t)b : (uint64_t)b);
     return (a < 0) != (b < 0) ? -(int64_t)r : (int64_t)r;
 }
+/* (round 15) isc_sincos_deg's values kept by the angle's bits without its sign (they are a function of |rot|; a negative
+ * angle only has the sine negated): a turned sprite's collision box and its draw ask the same angle in one frame -
+ * Asriel's stars turn every frame, ~18 of the 36 a frame asked twice.  A direct-mapped table (b: |rot|'s bits with
+ * the top bit set, 0 for none), held by gfx.c */
+#define ISC_KN 64
+typedef struct { uint64_t b; int64_t s, c; } IscKeep;
+extern IscKeep isc_keep[ISC_KN];
 /* sin and cos of rot degrees in 2^-62; 0 when |rot| >= 2^12 or not a number (the double code's radians, rounded, are then
  * within 2^-46 of the true angle too) */
 static int isc_sincos_deg(double rot, int64_t *s62, int64_t *c62) {
@@ -85,7 +92,14 @@ static int isc_sincos_deg(double rot, int64_t *s62, int64_t *c62) {
     uint64_t b = dbits(rot), m, R, r, x, z, ts, tc, sn, cs, t;
     int e = (int)((b >> 52) & 0x7FF), sh, q, k;
     const int neg = (int)(b >> 63);
+    const uint64_t kb = b | (1ull << 63);
+    IscKeep *const kp = &isc_keep[(((uint32_t)kb ^ (uint32_t)(kb >> 32)) * 0x9E3779B1u) >> 26];
     if (e >= 1023 + 12) return 0;                          /* |rot| >= 2^12, inf, NaN */
+    if (kp->b == kb) {
+        *s62 = neg ? -kp->s : kp->s;
+        *c62 = kp->c;
+        return 1;
+    }
     if (!e) R = 0;
     else {
         m = (b & 0xFFFFFFFFFFFFFull) | (1ull << 52);       /* |rot| = m 2^(e - 1075); R = |rot| 2^40 rounded */
@@ -115,6 +129,9 @@ static int isc_sincos_deg(double rot, int64_t *s62, int64_t *c62) {
     case 2: *s62 = -(int64_t)sn; *c62 = -(int64_t)cs; break;
     default: *s62 = -(int64_t)cs; *c62 = (int64_t)sn; break;
     }
+    kp->b = kb;
+    kp->s = *s62;
+    kp->c = *c62;
     if (neg) *s62 = -*s62;
     return 1;
 }

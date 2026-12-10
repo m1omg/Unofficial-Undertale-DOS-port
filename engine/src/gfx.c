@@ -1008,6 +1008,84 @@ static void __attribute__((noinline)) rows_runs_dith(const uint8_t *pix, int w, 
     else if (lut) RRD_ROWS(d0[t] = lut[s0[t]])
     else RRD_ROWS(d0[t] = s0[t])
 }
+/* (round 15) rows_runs_dith when no run is clipped (sa <= 0 and sb >= w: every blit of Asriel's afterimages, 23 a frame,
+ * ~6400 runs of ~1.4 dots): the same dots and values with less work a run - the runs taken whole, in the source's
+ * columns (x: the target's x - colbase, the row pointers moved by colbase), each from its first dot by arithmetic where
+ * its row's dots are 2 or 4 columns apart (x + ((f - x) & (step - 1)), f a dot's column mod the step; else the tables,
+ * turned by colbase), the colour table at a fixed address; rows without dots stepped over (thr 1: three in 4, thr 2 .. 4:
+ * one in 2), none at all (thr 0) not walked */
+static uint8_t rru_lt[256];
+#define RRU_RUNS(STEP, FIRST, DOT)                                                                                     \
+    for (; q < qe; q += 2) {                                                                                           \
+        int x = q[0];                                                                                                  \
+        const int xe = x + q[1];                                                                                       \
+        x += FIRST;                                                                                                    \
+        for (; x < xe; x += STEP) DOT;                                                                                 \
+    }
+#define RRU_ROWS(DOT)                                                                                                  \
+    for (; r < r1; r += rs, vf = (int32_t)((uint32_t)vf + dvs), d0 += dws) {                                           \
+        const int p = r & 3, sp = st[p], f = fs[p];                                                                    \
+        const uint16_t *q, *qe;                                                                                        \
+        const uint8_t *s0;                                                                                             \
+        int v;                                                                                                         \
+        if (!sp) continue;                                                                                             \
+        v = (vf >> 16) - 8192;                                                                                         \
+        if (v < iv0) v = iv0;                                                                                          \
+        if (v > iv1) v = iv1;                                                                                          \
+        v -= ty;                                                                                                       \
+        s0 = pix + v * w;                                                                                              \
+        (void)s0;                                                                                                      \
+        q = runs + 2 * srow[v];                                                                                        \
+        qe = runs + 2 * srow[v + 1];                                                                                   \
+        if (sp == 2) RRU_RUNS(2, (x ^ f) & 1, DOT)                                                                     \
+        else if (sp == 4) RRU_RUNS(4, (f - x) & 3, DOT)                                                                \
+        else if (sp == 1) RRU_RUNS(1, 0, DOT)                                                                          \
+        else {                                                                                                         \
+            const uint8_t *const ad = adj[p], *const nx = nxt[p];                                                      \
+            RRU_RUNS(nx[x & 3], ad[x & 3], DOT)                                                                        \
+        }                                                                                                              \
+    }
+static void __attribute__((noinline)) rows_runs_dith_u(const uint8_t *pix, int w, int ty, int r0, int r1,
+                                                       int32_t vf, int32_t dvf, int iv0, int iv1, int colbase, int thr,
+                                                       const uint8_t *lut, int mc) {
+    const uint32_t *const srow = g_srow;
+    const uint16_t *const runs = g_runs;
+    uint8_t *d0;
+    uint8_t adj[4][4], nxt[4][4];
+    int r, p, c, rs, a = -1, n = 0, odd = 0, st[4], fs[4];
+    uint32_t dvs;
+    long dws;
+    if (__builtin_expect(!dd_ok, 0)) dd_init();
+    for (p = 0; p < 4; p++) {
+        const unsigned m = dd_mask[thr][p];
+        /* (st: 0 no dots, 1, 2 or 4 their step, 3 another pattern) */
+        st[p] = m == 0 ? 0 : m == 15 ? 1 : m == 5 || m == 10 ? 2 : m == 1 || m == 2 || m == 4 || m == 8 ? 4 : 3;
+        fs[p] = ((m & 1 ? 0 : m & 2 ? 1 : m & 4 ? 2 : 3) + colbase) & 3;
+        for (c = 0; c < 4; c++) {
+            const int t = (c - colbase) & 3;             /* the target column of source column c, mod 4 */
+            nxt[p][c] = dd_next[thr][p][t];
+            adj[p][c] = (uint8_t)((m >> t) & 1 ? 0 : dd_next[thr][p][t]);
+        }
+        if (m) {
+            if (a < 0) a = p;
+            else if ((p - a) & 1) odd = 1;
+            n++;
+        }
+    }
+    if (!n) return;
+    rs = n == 1 ? 4 : !odd ? 2 : 1;                      /* the rows with dots: a mod 4, a mod 2, or any */
+    r = r0 + ((a - r0) & (rs - 1));
+    if (r >= r1) return;
+    vf = (int32_t)((uint32_t)vf + (uint32_t)(r - r0) * (uint32_t)dvf);
+    dvs = (uint32_t)dvf * (uint32_t)rs;
+    dws = (long)T.w * rs;
+    d0 = T.pix + (long)r * T.w - colbase;
+    if (mc >= 0) RRU_ROWS(d0[x] = (uint8_t)mc)
+    else if (lut) {
+        memcpy(rru_lt, lut, 256);
+        RRU_ROWS(d0[x] = rru_lt[s0[x]])
+    } else RRU_ROWS(d0[x] = s0[x])
+}
 /* the same when every row steps exactly one source row (unscaled, no clamped edge row): each row's
  * runs start where the previous row's ended, and the source pointer just advances */
 static void __attribute__((noinline)) rows_runs_unit(const uint8_t *src, int w, const uint32_t *srow, int nrows,
@@ -2037,7 +2115,8 @@ static void rot_xf_dbl(RotXf *e, double rot, double xs, double ys, double gxs, d
  * true values (tested against the C library over 4 million angles); the entries ca / (xs g_xs) etc. from the
  * reciprocals of the scales (one double division each, kept for the last few scales): within 2^-40.5 of the double
  * code's for scales from 1/16 to 16 and view scales from 1/4 to 4. */
-/* (isc_sincos_deg and its products: fixed.h) */
+/* (isc_sincos_deg and its products: fixed.h; its kept values here) */
+IscKeep isc_keep[ISC_KN];
 /* 1 / v by its bits, kept for the last few v (a swarm's tears share their scales) */
 static double rot_rcp(double v) {
     static uint64_t kb[4];
@@ -4450,7 +4529,10 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
             }
         } else if (contiguous && g_runs && !opaque && (mode == MODE_ALPHA || mode == MODE_MASK_ALPHA) && DITHER_ALPHA) {
             g_st_rowsw += r1 - r0;
-            if (mode == MODE_MASK_ALPHA)
+            if (colbase + c0 <= 0 && colbase + c1 >= w)
+                rows_runs_dith_u(pix, w, ty, r0, r1, vf, dvf, iv0, iv1, colbase, a256 >> 4,
+                                 mode == MODE_MASK_ALPHA ? NULL : lut, mode == MODE_MASK_ALPHA ? fixed : -1);
+            else if (mode == MODE_MASK_ALPHA)
                 rows_runs_dith(pix, w, ty, r0, r1, vf, dvf, iv0, iv1, colbase + c0, colbase + c1, colbase, a256 >> 4, NULL, fixed);
             else rows_runs_dith(pix, w, ty, r0, r1, vf, dvf, iv0, iv1, colbase + c0, colbase + c1, colbase, a256 >> 4, lut, -1);
         } else
@@ -6145,6 +6227,7 @@ typedef struct WB {
     int vl[WH_LV];                               /* by level: the source row (unclamped) of rq; -2^30: none yet */
     const uint8_t *rq[WH_LV];                    /* by level: that source row's pixels */
     uint8_t cov[WH_LV];                          /* by level: its strip on the band's columns: 0 none, 1 some, 2 all */
+    uint8_t l1ok;                                /* (round 15) level 1 on all the band's columns and all the side's rows */
 } WBand;
 static int16_t wh_holes[WALL_W];
 /* cap_row(q->k[l], r), the pointer kept with the source row it was made for (the unclamped row: the same pointer) */
@@ -6165,7 +6248,7 @@ static inline const uint8_t *wb_row(WBand *q, int l, int r) {
 #error "wall_holes passes levels 1 .. 5"
 #endif
 #define WH_LEVEL(L)                                                                                                    \
-    if ((L) < q->nl && nh > 0 && q->cov[L] && r >= q->k[L]->r0 && r < q->k[L]->r1) {                                 \
+    if ((L) >= l0 && (L) < q->nl && nh > 0 && q->cov[L] && r >= q->k[L]->r0 && r < q->k[L]->r1) {                   \
         const uint8_t *const rpl = wb_row(q, (L), r);                                                                  \
         int i, m = 0;                                                                                                  \
         if (q->cov[L] == 2)                                                                                            \
@@ -6184,7 +6267,7 @@ static inline const uint8_t *wb_row(WBand *q, int l, int r) {
             }                                                                                                          \
         nh = m;                                                                                                        \
     }
-static void wall_holes(WBand *q, int s, int r, uint8_t *d, int nh) {
+static inline __attribute__((always_inline)) void wall_holes(WBand *q, int s, int r, uint8_t *d, int nh, int l0) {
     int16_t *const holes = wh_holes;
     int c;
     WH_LEVEL(1)
@@ -6204,6 +6287,45 @@ static void wall_holes(WBand *q, int s, int r, uint8_t *d, int nh) {
             }
             if (p) d[c] = wall_lt[p];
         }
+}
+/* (round 15) row r (target row d, screen door phase ph, step sp) of the bands [q, qe), all of them uniform (wall_side:
+ * on all the side's rows, their own strips on all their columns and rows) - a function of its own, so that its band
+ * loop keeps its state in the 386's registers */
+static void __attribute__((noinline)) wall_uni_row(WBand *q, WBand *const qe, int s, int r, uint8_t *const d, int ph,
+                                                   int sp) {
+    const int16_t *const cu = wh_cu[0];
+    int16_t *const holes = wh_holes;
+    for (; q < qe; q++) {
+        const uint8_t *const rp0 = wb_row(q, 0, r);
+        const int ce = q->c1;
+        int c = q->f[ph], nh = 0, l0 = 1;
+        if (sp == 2 && q->l1ok) {
+            /* a hole tries level 1 at once - its row looked up at the band-row's first hole - as wall_holes' first
+             * pass would; the holes it leaves go on from level 2 */
+            const uint8_t *rp1 = NULL;
+            for (; c < ce; c += 2) {
+                uint8_t p = rp0[cu[c]];
+                if (!p) {
+                    if (!rp1) rp1 = wb_row(q, 1, r);
+                    if (!(p = rp1[wh_cu[1][c]])) { holes[nh++] = (int16_t)c; continue; }
+                }
+                d[c] = wall_lt[p];
+            }
+            l0 = 2;
+        } else if (sp == 2)                         /* (alpha 1/2: a constant step, a register more) */
+            for (; c < ce; c += 2) {
+                const uint8_t p = rp0[cu[c]];
+                if (p) d[c] = wall_lt[p];
+                else holes[nh++] = (int16_t)c;
+            }
+        else
+            for (; c < ce; c += sp) {
+                const uint8_t p = rp0[cu[c]];
+                if (p) d[c] = wall_lt[p];
+                else holes[nh++] = (int16_t)c;
+            }
+        if (nh > 0 && q->nl > l0) wall_holes(q, s, r, d, nh, l0);
+    }
 }
 static void wall_side(int s) {
     WallStrip (*const wss)[64] = ws;
@@ -6287,32 +6409,23 @@ static void wall_side(int s) {
             /* (all bands on all rows of the side, their own strips on all their columns and rows - Asriel's tunnel:
              * the loop without those tests) */
             if (!(q->r0 == rmin && q->r1 == rmax && q->ra == rmin && q->rn == rmax - rmin && q->cov[0] == 2)) uni = 0;
+            q->l1ok = (uint8_t)(q->nl > 1 && q->cov[1] == 2 && q->k[1]->r0 <= rmin && q->k[1]->r1 >= rmax);
         }
         for (r = rmin; r < rmax; r++) {
             const int ph = r & 3, sp = st[ph];
             uint8_t *const d = T.pix + r * T.w;
             const int16_t *const cu = wh_cu[0];
             if (!sp) continue;
+            if (uni) {
+                wall_uni_row(bb, bb + nb, s, r, d, ph, sp);
+                continue;
+            }
             for (q = bb; q < bb + nb; q++) {
                 const int ce = q->c1;
                 int nh = 0;
                 c = q->f[ph];
-                if (uni) {
-                    const uint8_t *const rp0 = wb_row(q, 0, r);
-                    if (sp == 2)                    /* (alpha 1/2: a constant step, a register more) */
-                        for (; c < ce; c += 2) {
-                            const uint8_t p = rp0[cu[c]];
-                            if (p) d[c] = wall_lt[p];
-                            else holes[nh++] = (int16_t)c;
-                        }
-                    else
-                        for (; c < ce; c += sp) {
-                            const uint8_t p = rp0[cu[c]];
-                            if (p) d[c] = wall_lt[p];
-                            else holes[nh++] = (int16_t)c;
-                        }
-                } else if ((unsigned)(r - q->r0) >= (unsigned)(q->r1 - q->r0) || c >= ce) continue;
-                else if ((unsigned)(r - q->ra) < (unsigned)q->rn) {
+                if ((unsigned)(r - q->r0) >= (unsigned)(q->r1 - q->r0) || c >= ce) continue;
+                if ((unsigned)(r - q->ra) < (unsigned)q->rn) {
                     const uint8_t *const rp0 = wb_row(q, 0, r);
                     if (q->cov[0] == 2)
                         for (; c < ce; c += sp) {
@@ -6329,7 +6442,7 @@ static void wall_side(int s) {
                         }
                 } else
                     for (; c < ce; c += sp) holes[nh++] = (int16_t)c;
-                if (nh > 0 && q->nl > 1) wall_holes(q, s, r, d, nh);
+                if (nh > 0 && q->nl > 1) wall_holes(q, s, r, d, nh, 1);
             }
         }
         return;
@@ -6428,6 +6541,50 @@ static void wall_down(void) {
     PROF_POP();
     wh.n = 0;
 }
+/* (round 15) asriel_wall's tests and the band's columns from integers where its doubles are whole numbers - the part's
+ * box, x and the scales whole (b->iw ..), the view's scale 1 or 0.5 and its offset whole: the first fight's strips at
+ * the battles' view.  The double code's values there are exact (sums of whole numbers, their products with 0.5, the
+ * halves less 0.5), so are its tests, and ceil(n - 0.5) = n, ceil((n - 1) / 2) = floor(n / 2); the part's width over
+ * |xscale| a whole number when it divides.  Without a 387 the doubles were ~27 soft-float operations a strip (asr255d:
+ * 32 strips a frame).  1: *pi, *pside, *pc0, *pc1 made; 0: the double code returns 0 too; -1: the double code decides */
+static int aw_int(int spr, const BlitArgs *b, int *pi, int *pside, int *pc0, int *pc1) {
+#if UT_FIXED_PATHS
+    const uint64_t ab = dbits(b->alpha);
+    int ixs, iys, ix, gx, k, ng, i, wp, lo, hi, n0, n1;
+    if (!b->iw || !dbl_get_int(&b->xs, &ixs) || !dbl_get_int(&b->ys, &iys) || !dwhole21(&b->x, &ix) ||
+        !dwhole21(&g_xo, &gx) || !dpow2(g_xs, &k, &ng) || ng || (k != 0 && k != -1))
+        return -1;
+    /* alpha > 0 (+inf too, not a NaN), rotation 0, rt == 0, rh >= the sprite's height, rw > 0 */
+    if (!((int64_t)ab > 0 && ab <= 0x7FF0000000000000ull) || !dzero(b->rot) || b->irt != 0 || b->irh < G.spr[spr].h ||
+        b->irw <= 0)
+        return 0;
+    /* |xs| > 0, == |ys|, whole in [1, 64) (g_xs > 0: a power of two) */
+    i = ixs < 0 ? -ixs : ixs;
+    if (!i || i != (iys < 0 ? -iys : iys) || i >= 64) return 0;
+    if (b->irw % i) return -1;
+    wp = b->irw / i;
+    if (ixs > 0) { lo = ix; hi = ix + wp; } else { lo = ix - wp; hi = ix; }
+    if (k == 0) {                                    /* X = n - 0.5 */
+        n0 = lo + gx;
+        n1 = hi + gx;
+        if (!(n0 >= -29999 && n1 <= 30000)) return 0;
+        *pc0 = n0;
+        *pc1 = n1;
+    } else {                                         /* X = (n - 1) / 2 */
+        n0 = lo + 2 * gx;
+        n1 = hi + 2 * gx;
+        if (!(n0 >= -59998 && n1 <= 60000)) return 0;
+        *pc0 = n0 >> 1;                              /* (floor: an arithmetic shift) */
+        *pc1 = n1 >> 1;
+    }
+    *pi = i;
+    *pside = ixs < 0;
+    return 1;
+#else
+    (void)spr; (void)b; (void)pi; (void)pside; (void)pc0; (void)pc1;
+    return -1;
+#endif
+}
 static int asriel_wall(int spr, double sub, BlitArgs *b) {
     double ax, wp, lo, hi;
     int c0, c1, r0, r1, i, side, nk, j;
@@ -6448,19 +6605,22 @@ static int asriel_wall(int spr, double sub, BlitArgs *b) {
     if (g_draw_inst->obj != aw.edge) return 0;
     if (g_lite) return asriel_edge_lite(spr, sub, b);
     if (T.w > WALL_W || !wall_mem()) return 0;
-    if (!(b->alpha > 0) || !dzero(b->rot) || !(b->rt == 0) || !(b->rh >= G.spr[spr].h) || !(b->rw > 0)) return 0;
-    ax = fabs(b->xs);
-    if (!(ax > 0) || !(ax == fabs(b->ys)) || !(g_xs > 0) || !dbl_get_int(&ax, &i) || i < 1 || i >= 64) return 0;
-    wp = b->rw / ax;
-    if (!(wp > 0)) return 0;
-    side = b->xs < 0;
-    if (b->xs > 0) { lo = b->x; hi = b->x + wp; } else { lo = b->x - wp; hi = b->x; }
-    /* the band's target columns, as the blit rounds its own box: ceil(X - 0.5) */
-    {
-        const double X0 = lo * g_xs + g_xo - 0.5, X1 = hi * g_xs + g_xo - 0.5;
-        if (!(X0 > -30000 && X1 < 30000)) return 0;
-        c0 = iceil(X0);
-        c1 = iceil(X1);
+    if ((j = aw_int(spr, b, &i, &side, &c0, &c1)) == 0) return 0;
+    if (j < 0) {
+        if (!(b->alpha > 0) || !dzero(b->rot) || !(b->rt == 0) || !(b->rh >= G.spr[spr].h) || !(b->rw > 0)) return 0;
+        ax = fabs(b->xs);
+        if (!(ax > 0) || !(ax == fabs(b->ys)) || !(g_xs > 0) || !dbl_get_int(&ax, &i) || i < 1 || i >= 64) return 0;
+        wp = b->rw / ax;
+        if (!(wp > 0)) return 0;
+        side = b->xs < 0;
+        if (b->xs > 0) { lo = b->x; hi = b->x + wp; } else { lo = b->x - wp; hi = b->x; }
+        /* the band's target columns, as the blit rounds its own box: ceil(X - 0.5) */
+        {
+            const double X0 = lo * g_xs + g_xo - 0.5, X1 = hi * g_xs + g_xo - 0.5;
+            if (!(X0 > -30000 && X1 < 30000)) return 0;
+            c0 = iceil(X0);
+            c1 = iceil(X1);
+        }
     }
     ws[side][i].stamp = 0;
     if (!wall_cap(spr, sub, b, &ws[side][i].k)) return 0;          /* (drawn as before) */
