@@ -75,6 +75,54 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
   opened (only `--cli` was run).
 
 
+## 6.46 in short
+B's round 15 (clean adec8a1..e626f8c) on adec8a1 (6.45), the last round for now: at the user's request the work is
+paused after 6.46 (what comes next is in the to-do list below).
+- Exact (the default game and the 386 options): 1b52691, spec 082: the uniform wall bands' rows in a function of their
+  own (wall_uni_row: the 386 keeps its state in registers), and in the step-2 dot loop a hole tries level 1 at once.
+  a69c5c8, spec 091's afterimage Draw: unclipped dithered blits walked by runs in source columns, each run's first dot
+  found by arithmetic (~13 instructions a run on the 386 instead of ~35), rows without dots stepped over, blits with no
+  dots (alpha below 1/16) skipped. 934e4dc, specs 090 and 082 without a 387: obj_roundedge's strip loop and
+  asriel_wall's tests and columns in integers where the values are whole (always in this fight: part 40, wp 20, x, 320);
+  the 387 program byte-identical. e626f8c, spec 091's stars: isc_sincos_deg's values kept by |rot|'s bits (64 entries,
+  1.5 KB, no-FPU only; the table holds |rot|'s values, stored before the sign is applied). e3bdf93: hsvfast.h's comment.
+- Not done: Asriel's walls' "two rows a pass" (the 386 dot loops have no register to spare; band-rows copied from two
+  rows up were +28 ms); the rest of asr255d (obj_asriel_body's Draw in the VM 13.6 / 19.6 ms, the writer 4.3 / 8.5);
+  asf256's stars (atan2, sqrt, sin and cos each a frame, ~6.7 ms, values that do not repeat; a faster sqrt and skipping
+  the step's two divisions by 20 at distances of 21 or more, ~0.5 ms each, not checked yet); Glyde (~3.7 ms a frame
+  rebuilding blend tables for ~4 new alphas a frame).
+Harness, ms a frame (387 / no FPU), 6.45 -> 6.46:
+- 386 options: asr255 65 -> 63 / 83 -> 78, asf256 96 -> 96 / 124 -> 122, muf56 43 -> 43 / 56 -> 55, nap20t 24 -> 24 / 39
+  -> 38; unchanged within ~1 ms: gly135 159 / 182, mem85 35 / 69, rip90 36 / 64, sans95 56 / 88, undx92 43 / 54, mex81
+  48 / 71, neo94 45 / 51, asg100 63 / 84, vul77 31 / 41, bara49 25 / 32, bara76 25 / 32, mtq48 24 / 30, pyr78 24 / 30,
+  dust24 33 / 40, tor22 28 / 33, nap20b 23 / 28.
+- Default options: asr255d 186 -> 164 / 214 -> 185; unchanged: asf256d 90 / 101, asg100d 66 / 127, dust24d 55 / 70,
+  rip90d 33 / 60, sans95d 34 / 42.
+Checks against 6.45's engine (run_646.sh, e626f8c against adec8a1):
+- hc: default and portable 592/592 identical; the natives against -nonative 592/592.
+- With the 386 options and the state switches: 592/592 identical, pictures and states (round 15 has no Reduced cut).
+- 15 long battles (22, 20, 24, 100, 101, 255, 256, 95, 81, 56, 92, 90, 94, 77 and 48; 1400-2600 frames): default
+  identical; portable (the last ten) identical; with the 386 options and the state switches identical too, pictures and
+  states.
+- The public tree's DOS programs are the timed build (dos646_e626f8c): fixed.h, gfx.c, hsvfast.h and natives.c as
+  clean's (main.c unchanged this round); SAVECONV.EXE unchanged; its Linux build against clean e626f8c: hc 592/592
+  identical.
+- No x87 in the no-FPU assembly (36 files); the image's 98 x87-looking bytes are data in .text; the same 213 library
+  members as 6.45.
+- DOS frame hashes (test builds printing FH to stdout, both programs, 6.45 against 6.46, -fhash 1 over the whole run):
+  all 23 windows identical in both programs, every frame: in the default game asr255d, asf256d, sans95d, gly135d,
+  mex81d, muf56d, mem85d, undx92d, rip90d, neo94d, bara49d, bara76d, mtq48d, pyr78d and vul77d; with the 386 options
+  sans95, gly135, mem85, rip90, neo94, muf56, mex81 and undx92.
+- 8 MB (DOSBox memsize=8): UTNOFPU at game start 1996 KB free in every window, with the 386 options and without (as
+  6.45); UNDERTAL 2252 (as 6.45); after 3 frames 1868 / 2124 (6.45: 1868 / 2188). All 17 windows run to the end with no
+  errors; without -debug within 0.3 ms of the 16 MB times except asf256 +1.4 and asf256d +1.0 (the memory guard giving
+  back caches) and neo94 -0.7 (the 16 MB run's layout step). With -debug the memory guard: asf256 10 times, 492 KB
+  (6.45: 10, 499); asf256d 8 times, 443 KB (11, 487); asr255 twice, 87 KB (2, 87); asr255d twice, 128 KB (2, 130); pyr78
+  once, 8 KB (1, 8); free at the end asf256 28 KB (24), asf256d 8 (0), asr255d 268 (272).
+- asg100 +0.9 and gly135 +0.8 ms with a 387 and neo94 +0.6 without in the timing runs, all of it step time: with -ftlog
+  both builds give the same (asg100 62.31 / 62.30, gly135 158.13 / 158.14 ms) or 6.46 is faster (neo94 51.82 / 50.63),
+  the build layout; bara76 -0.9 without a 387 is 6.45's layout step there gone again.
+
 ## 6.45 in short
 B's round 14 (clean a1420d0..adec8a1) on a1420d0 (6.44). For round 15, the last for now at the user's request (then 6.46
 and a pause), B works on Asriel's walls' remaining ~106 ms and the rest of asr255d, asf256's no-FPU gap and Glyde. The
@@ -825,11 +873,17 @@ allocated at first use).
      doubles, make_color_hsv in fixed point without a 387, the turned boxes' corners in 64 x 32 bits, the big tables
      made at their first use (8 MB: 1996 KB at game start). asr255d 324 -> 186 / 361 -> 214, asr255 73 -> 65 / 93 -> 83,
      asg100d 66 -> 66 / 141 -> 127, gly135 158 -> 158 / 189 -> 182, asf256 95 -> 95 / 128 -> 124 ms.
-   - Next (B's round 15, from 2026-12-10, the last for now at the user's request: then 6.46 and a pause): Asriel's
-     walls' remaining ~106 ms and the rest of asr255d (186 / 214), asf256's no-FPU gap (95 / 124: the stars' turned
-     set-ups, step events, collisions, the motion's atan2 and sqrt), Glyde (gly135 158 / 182). Memory floor: UTNOFPU
-     1996 KB at 8 MB's game start, with and without the 386 options. Still slow: Glyde (gly135 158 / 182), Asriel
-     (asr255 65 / 83, asf256 95 / 124, asr255d 186 / 214), Asgore without a 387 in the default game (asg100d 66 / 127).
+   - 6.46: Asriel's walls' uniform rows in a function of their own, the afterimages' dithered runs found by arithmetic,
+     the walls' strips in integers without a 387, the stars' integer sines kept by their bits. asr255d 186 -> 164 / 214
+     -> 185, asr255 65 -> 63 / 83 -> 78, asf256 96 -> 96 / 124 -> 122 ms.
+   - Paused at the user's request after 6.46 (2026-12-10). When work resumes: B's ideas for Asriel's walls (the dot
+     loops have no register to spare on the 386; band-rows copied from two rows up were +28 ms), the rest of asr255d
+     (164 / 185: obj_asriel_body's Draw in the VM, the writer, the strips' integer set-up), asf256 (96 / 122: atan2,
+     sqrt, sin and cos per star a frame; a faster sqrt and skipping two divisions by 20 at distances of 21 or more, each
+     ~0.5 ms, not yet checked), Glyde (gly135 159 / 182: ~3.7 ms a frame rebuilding blend tables for new alphas). Memory
+     floor: UTNOFPU 1996 KB at 8 MB's game start, with and without the 386 options. Still slow: Glyde (gly135 159 /
+     182), Asriel (asr255 63 / 78, asf256 96 / 122, asr255d 164 / 185), Asgore without a 387 in the default game
+     (asg100d 66 / 127).
    - Disk side (6.30, A): saves rewritten in place, save-folder files read once, music read 16 KB at a time. Room
      changes and battle starts still cost 0.4-0.7 s on a 386 (image tables, fonts: CPU) plus PCem's disk time.
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.

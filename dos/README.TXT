@@ -1070,6 +1070,24 @@ What differs:
         free when the game starts, with or without the 386 options
         (6.44: 1868 with them, 1932 without).
 
+  * Version 6.46 (2026-12-10):
+      - Asriel's first fight faster again, in the default game and
+        with the 386 options.  At about a 386DX-40's speed, a frame
+        (step, draw and show):
+                                        with a 387       without a 387
+          With the 386 options:
+          Asriel's first fight         65 ->  63 ms    83 ->   78 ms
+          Asriel's final form          96 ->  96 ms   124 ->  122 ms
+          In the default game:
+          Asriel's first fight        186 -> 164 ms   214 ->  185 ms
+      - The game and its pictures are the same as 6.45's, with or
+        without the 386 options.  Asriel's walls and his see-through
+        afterimages are drawn by faster loops again, the walls'
+        strips are worked out in whole numbers without a 387, and
+        the turn of each of Asriel's stars is worked out once a
+        frame instead of twice.  An 8 MB PC has as much memory free
+        as with 6.45 (1996 KB when the game starts).
+
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).
 

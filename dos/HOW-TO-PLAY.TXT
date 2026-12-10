@@ -1,4 +1,4 @@
-UNDERTALE DOS 6.45 - bring your own game data
+UNDERTALE DOS 6.46 - bring your own game data
 =============================================
 
 Run the installer for your system
