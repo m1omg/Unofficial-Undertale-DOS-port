@@ -20,3 +20,33 @@ compiled main script (its version line) without recompiling it: `python3.12 patc
 where OLD.bin is the bundle's `ut_dos_installer` entry (PyInstaller's CArchiveReader extracts it); edit the
 `subs` table first. A change of the installer's code or of the converter needs a real rebuild
 (`build_installer.sh`, see HANDOVER.md).
+
+## The Linux installer's libraries (6.46.1)
+
+PyInstaller copies some of the build PC's own system libraries into the Linux bundle. 6.24's build PC gave it a
+libz.so.1 compiled for AVX-512 and a libstdc++.so.6 / libgcc_s.so.1 compiled for AVX2 that need glibc 2.38, so
+the Linux installers of 6.24 to 6.46 closed at once on most PCs. `repack_libs.py` rewrites a bundle with entries
+dropped (`-NAME`) or replaced (`NAME=FILE`), every other entry's bytes kept:
+
+    objcopy --dump-section pydata=old.pkg UNDERTALE-DOS-Installer-Linux
+    python3 repack_libs.py old.pkg new.pkg -libstdc++.so.6 -libgcc_s.so.1 libz.so.1=/usr/lib/x86_64-linux-gnu/libz.so.1.3
+    objcopy --update-section pydata=new.pkg UNDERTALE-DOS-Installer-Linux NEW-Installer-Linux
+
+(6.46.1: the libz.so.1 of Ubuntu 24.04's zlib1g, a plain x86-64 build; the C++ runtime comes from the system.)
+
+## Checking an installer on other CPUs
+
+`cpucheck.sh INSTALLER [DOS_FOLDER]` runs the Linux installer under QEMU's emulated AMD Zen 2 (AVX2, no AVX-512)
+and Intel Nehalem (SSE4.2, no AVX): it must start on both, and `--check DOS_FOLDER` must pass on both (needs
+qemu-user). Run it before every release. `unpack.py` unpacks a bundle the way the bootloader does (no
+PyInstaller needed).
+
+`selftest.py` checks the converter's CPU-dependent steps against a DOS folder's GAME.DAT and GFX.DAT (the
+palette's colour map, the zlib-ng bytes of every graphic) and prints hashes of the Oklab maths and of a
+synthetic palette, to compare CPUs. It runs inside a test copy of the installer, in place of its main script:
+
+    python3.12 -c "import marshal; c = compile(open('selftest.py', 'rb').read(), 'ut_dos_installer.py', 'exec', dont_inherit=True, optimize=0); open('st.bin', 'wb').write(marshal.dumps(c))"
+    python3 repack_libs.py new.pkg test.pkg ut_dos_installer=st.bin
+    objcopy --update-section pydata=test.pkg NEW-Installer-Linux TEST-Installer-Linux
+    ./TEST-Installer-Linux DOS_FOLDER                    # on this CPU
+    ./cpucheck.sh --run TEST-Installer-Linux DOS_FOLDER  # on the emulated ones

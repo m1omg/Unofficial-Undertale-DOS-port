@@ -67,13 +67,50 @@ changes 30 bytes. GFX.DAT needs zlib-ng level 9. The installer refuses to instal
 ## How the v6.24 installers were built (on the user's PC)
 - Linux: python-build-standalone CPython **3.12.16** (3.13.5's Tk crashed with an xcb assertion; 3.13.12's
   libpython asks for an executable stack, which new glibc refuses), numpy 2.5.5, pillow 13.0.0,
-  zlib-ng 1.1.0, PyInstaller 6.22.3, FFmpeg 7.0.2 static. The result needs glibc >= 2.14.
+  zlib-ng 1.1.0, PyInstaller 6.22.3, FFmpeg 7.0.2 static. **PyInstaller also copied three of the build PC's own
+  libraries into it**: libz.so.1 compiled for AVX-512 (AVX-512 inside deflate() and inflate() themselves) and
+  libstdc++.so.6 / libgcc_s.so.1 compiled for AVX2 and needing glibc 2.38. So every Linux installer from 6.24 to
+  6.46 died at start ("Illegal instruction") on CPUs without AVX-512 (most PCs: every Ryzen before the 7000 series,
+  most Intel desktops) and could fail on glibc < 2.38. Every test ran on AVX-512 machines (the build PC, the cloud
+  sessions' Xeons), so nothing caught it until the user's PC (2026-12-11). Fixed in 6.46.1 (below); the real
+  needs are now an x86-64-v2 CPU (SSE4.2: numpy 2.5.5's baseline) and glibc 2.27 (numpy's and Pillow's wheels).
 - Windows: built under Wine with CPython 3.12.10, numpy 1.26.4 (numpy 2.x crashes under Wine), the same
   pillow, zlib-ng and PyInstaller, and FFmpeg 7.1.1 essentials.
 - Tests passed with both: a fresh install gave all five files IDENTICAL, an overwrite was refused without
   approval, and saves were kept. The Linux GUI was checked on Xvfb. The Windows GUI window has not been
   opened (only `--cli` was run).
 
+
+## 6.46.1 in short
+The Linux installer fixed (2026-12-11, session A); the game, the DOS programs, the data, the Windows installer and the
+package zip are 6.46's.
+- The user's PC (no AVX-512) could not open the 6.46 Linux installer: "Illegal instruction" in the bundled libz.so.1
+  (cause: "How the v6.24 installers were built", above). Every release since 6.25 repacked that bundle unchanged.
+- Fix (installer-update/repack_libs.py on 6.46's bundle): libz.so.1 replaced by Ubuntu 24.04's (zlib1g
+  1:1.3.dfsg-3.1ubuntu2.3: plain x86-64, glibc 2.14, no SSE4/AVX); libstdc++.so.6 and libgcc_s.so.1 dropped, so
+  the system's are used (numpy and libavif need GLIBCXX_3.4.21 / CXXABI_1.3.9: GCC 5 or newer). Every other byte
+  is 6.46's.
+- Checks, with the installer's inner process run under QEMU user mode (installer-update/cpucheck.sh):
+  - 6.46 crashes on EPYC-Rome (AMD Zen 2) and Nehalem, and on QEMU's "max" model (TCG has no AVX-512). 6.46.1
+    starts, opens its window (Xvfb; the full widget tree) and its --check passes on EPYC-Rome and Nehalem.
+  - installer-update/selftest.py, run in a test copy of the installer in place of its main script, on the real
+    Xeon (AVX-512; also limited to AVX2 and to SSE4.2 with NPY_DISABLE_CPU_FEATURES) and on emulated Zen 2 and
+    Nehalem: GAME.DAT's PALT colour map (65536 nearest colours in Oklab, i.e. pow and cbrt) recomputes
+    identical; all 6550 graphics of GFX.DAT recompress to the same bytes (zlib-ng level 9); a synthetic palette
+    (k-means) and quantization give one hash everywhere. numpy's AVX-512 pow/cbrt (SVML) differ from libm's in
+    the last bit (the raw Oklab hashes differ), but nothing written to the DAT files changes. (QEMU 8.2's AVX2
+    emulation miscounted one np.unique of 200000 values; the real CPU on numpy's AVX2 path counts right.)
+  - FFmpeg 7.0.2 (bundled): the music path (OGG to 22050 Hz IMA ADPCM) and WAV input give the same bytes on every
+    CPU tried (Xeon, Zen 2, Haswell, Sandy Bridge, Nehalem, qemu64). OGG input to 8-bit PCM (the sound-effect
+    path) does not: Sandy Bridge (AVX) and Nehalem/qemu64 (no AVX) each give other bytes than AVX2/FMA3 CPUs
+    (swresample's float kernels). That matters only if UNDERTALE's embedded sound effects are OGG (to-do 9).
+  - qemu64 (no SSE4.1): the installer starts and --check passes, but numpy 2.5.5 is built for x86-64-v2
+    ("baseline(X86_V2)") and dies on pinsrq when imported, so converting needs SSE4.2 (to-do 8).
+  - Windows installer: no Wine DLLs in it; its numpy 1.26.4, Pillow 13.0.0 and zlib-ng 1.1.0 binaries are
+    byte-identical to PyPI's wheels (so are the Linux one's: numpy 2.5.5, Pillow 13.0.0, zlib-ng 1.1.0); its
+    AVX-512 code (OpenBLAS, FFmpeg, numpy, Pillow, OpenSSL) is upstream's, behind run-time CPU checks.
+- The Linux installer now needs: x86-64 with SSE4.2; glibc 2.27 (Ubuntu 18.04, Debian 10, Mint 19, RHEL 8 or
+  newer); the system's libstdc++ and zlib (always there on a desktop).
 
 ## 6.46 in short
 B's round 15 (clean adec8a1..e626f8c) on adec8a1 (6.45), the last round for now: at the user's request the work is
@@ -794,6 +831,10 @@ allocated at first use).
 - Tests run silently (no sound) and headless. Don't wake the user's screen.
 - The user is often asleep while work runs: don't stop to ask questions then. Pick sensible defaults and report.
 - Keep the user's email and personal details out of anything public.
+- Everything we ship must run on other PCs, not only on the machines that built or tested it (the user,
+  2026-12-11, after 6.24-6.46's Linux installers needed AVX-512). No build-PC system libraries in bundles; nothing
+  compiled for the build CPU (-march=native, x86-64-v3/v4) unless it checks the CPU at run time. Before
+  releasing an installer, run installer-update/cpucheck.sh on it (emulated Zen 2 and Nehalem).
 
 ## Open ideas / to-do
 1. (Done 2026-12-03: engine source in `engine/`.)
@@ -889,3 +930,13 @@ allocated at first use).
 6. Open the Windows installer's window on real Windows and try a GOG or Windows `data.win` input.
 7. (Done 6.29: paged mode's stripes. They were the plane-at-a-time writes into the shown page, not a scroll
    timing effect; fixed by writing bands of rows. To confirm on the user's PCem ET4000.)
+8. The Linux installer's numpy 2.5.5 needs x86-64-v2 (SSE4.2), so it cannot convert on older CPUs (Core 2,
+   Athlon 64, Phenom II). To reach them, rebuild it with numpy 1.26.x (the Windows installer's: SSE3 baseline)
+   and check that the DAT files stay identical (selftest.py, then a real install with the game).
+9. Find out whether UNDERTALE's embedded sound effects (data.win's AUDO) are WAV or OGG. If any is OGG, SFX.DAT
+   comes out different on CPUs without AVX2/FMA3 (FFmpeg resamples OGG input in float there) and the installer
+   refuses to install; the fix would be a CPU-independent path for them (e.g. decode to s16 first), checked with
+   the game.
+10. A future rebuild of the Linux installer (build_installer.sh, on any PC) must not carry the build PC's libz,
+   libstdc++ or libgcc_s: drop them or put in plain x86-64 builds (installer-update/repack_libs.py, after the
+   build), then run cpucheck.sh.
