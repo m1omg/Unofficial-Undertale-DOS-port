@@ -13,7 +13,25 @@ Model: "bring your own data". **Never commit or upload anything from the game:**
 data.win/game.unx, no music, no CREDITS.TXT, no decompiled scripts, no screenshots of game assets. This repo
 is public. All rights to UNDERTALE belong to Toby Fox; GPL-3.0 covers only the engine.
 
-## What is in this repo now
+## 6.47 (2026-12-22)
+
+The release includes the optimized 8 MB engine and the experimental 4 MB
+build. See [measurements and verification](engine/NOTES_386.md). The data
+and save formats are unchanged. The older version summaries below describe
+the builds at the time of each release.
+
+- `make -C engine/src dos-package OUT=../out` builds both standard programs,
+  both compact programs, the save converter and the combined PLAY4 launcher.
+  The files under `engine/out/4MB/` use standalone names.
+- `dos/` and both installers use `PLAY.BAT` for the standard programs.
+  `PLAY4.BAT` selects `UT4FPU.EXE` or `UT4NOFPU.EXE`. All four share data
+  and saves. The compact pair relies on CWSDPMI paging. Check the keyboard
+  and sound interrupt code after changing DJGPP versions or options.
+- Both installers use the 6.46.1 bundles with the updated main script and
+  ten DOS files. The converter, Python dependencies and FFmpeg are unchanged.
+  See [installer update instructions](dos/make-data/installer-update/README.md).
+
+## Repository layout at 6.25
 - `dos/`: the 6.25 package. UNDERTAL.EXE (needs a 387/486DX), UTNOFPU.EXE (software FPU, for 386 without a
   387), SAVECONV.EXE, PLAY.BAT, SETUP.BAT, README.TXT (the user manual and full change log), HOW-TO-PLAY.TXT,
   THIRD-PARTY.TXT, licenses/.

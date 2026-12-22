@@ -25,6 +25,27 @@ class InstallerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside"):
             installer.prepare(self.game, self.game / "DOS game")
 
+    def test_both_launchers_share_the_same_data_and_keep_saves(self):
+        save = self.dest / "FILE0"
+        save.write_bytes(b"existing save")
+        (self.dest / "PLAY4.BAT").write_bytes(b"older launcher")
+        plan = installer.prepare(self.game, self.dest)
+        self.assertIn("PLAY4.BAT", plan.existing)
+
+        def fake_conversion(work):
+            for name in installer.EXPECTED:
+                (work / name).write_bytes(b"fixture")
+            return 0
+
+        instance = installer.Installation(plan, self.log.append)
+        with patch.object(instance, "convert", side_effect=fake_conversion):
+            self.assertEqual(instance.run(), 0, self.log)
+        for name in ("PLAY.BAT", "PLAY4.BAT", "UNDERTAL.EXE", "UTNOFPU.EXE",
+                     "UT4FPU.EXE", "UT4NOFPU.EXE", "HOW-TO-PLAY.TXT"):
+            self.assertEqual((self.dest / name).read_bytes(), (installer.HERE.parent / name).read_bytes())
+        self.assertEqual(set(installer.EXPECTED), {p.name for p in self.dest.glob("*.DAT")})
+        self.assertEqual(save.read_bytes(), b"existing save")
+
     def test_symlink_in_destination_requires_different_folder(self):
         (self.dest / "GAME.DAT").symlink_to(self.game / "game.unx")
         with self.assertRaisesRegex(ValueError, "safely replace"):

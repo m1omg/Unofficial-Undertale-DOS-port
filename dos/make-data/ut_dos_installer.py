@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install UNDERTALE DOS 6.46 using the player's original game data, or check an installed copy."""
+"""Install UNDERTALE DOS 6.47 using the player's original game data, or check an installed copy."""
 import argparse
 from dataclasses import dataclass
 import hashlib
@@ -17,10 +17,8 @@ from make_dos_data import EXPECTED, RecoveryError, compare_hashes, find_game
 from make_dos_data import output_files, publish, steam_paths
 
 HERE = Path(__file__).resolve().parent
-DOS_FILES = (
-    "UNDERTAL.EXE", "UTNOFPU.EXE", "SAVECONV.EXE", "PLAY.BAT",
-    "SETUP.BAT", "README.TXT", "HOW-TO-PLAY.TXT",
-)
+PROGRAMS = ("UNDERTAL.EXE", "UTNOFPU.EXE", "UT4FPU.EXE", "UT4NOFPU.EXE", "SAVECONV.EXE")
+DOS_FILES = (*PROGRAMS, "PLAY.BAT", "PLAY4.BAT", "SETUP.BAT", "README.TXT", "HOW-TO-PLAY.TXT")
 TITLE = "UNDERTALE DOS Installer"
 WORK_NAME = ".ut-dos-install-work"
 
@@ -253,9 +251,7 @@ class Installation:
                 self.log("Warning: credits.txt is missing. Copy it from your own game for the ending.")
             payload = Path(getattr(sys, "_MEIPASS", HERE)) / "dos-files"
             for name in DOS_FILES:
-                source = payload / name if getattr(sys, "frozen", False) else (
-                    HERE / name if name == "HOW-TO-PLAY.TXT" else HERE.parent / name
-                )
+                source = payload / name if getattr(sys, "frozen", False) else HERE.parent / name
                 shutil.copyfile(source, work / name)
 
             with self.lock:
@@ -275,10 +271,8 @@ class Installation:
         self.log(f"Installed in {plan.dest}")
         self.log(f'DOSBox: mount c "{plan.dest}", switch to C:, then run PLAY.BAT.')
         self.log("Real DOS PC: copy the installed folder to the PC, open it in DOS and run PLAY.BAT.")
+        self.log("On a 4 MB PC, try PLAY4.BAT on a writable drive. This mode uses disk paging.")
         return 0
-
-
-PROGRAMS = ("UNDERTAL.EXE", "UTNOFPU.EXE", "SAVECONV.EXE")
 
 
 def check_folder(folder, log, cancelled=None):

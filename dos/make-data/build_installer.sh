@@ -23,10 +23,9 @@ export WINEPREFIX="$project/wine" WINEDEBUG=-all
 
 # Build against clean inputs so the archive contains only the listed DOS files.
 mkdir -- "$scratch/payload"
-for name in UNDERTAL.EXE UTNOFPU.EXE SAVECONV.EXE PLAY.BAT SETUP.BAT README.TXT; do
+for name in UNDERTAL.EXE UTNOFPU.EXE UT4FPU.EXE UT4NOFPU.EXE SAVECONV.EXE PLAY.BAT PLAY4.BAT SETUP.BAT README.TXT HOW-TO-PLAY.TXT; do
     cp -- "$base/$name" "$scratch/payload/"
 done
-cp -- "$src/HOW-TO-PLAY.TXT" "$scratch/payload/"
 
 winpath() {
     local path=$1

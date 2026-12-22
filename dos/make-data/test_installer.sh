@@ -49,7 +49,7 @@ check_install() {
     grep "ffmpeg version ${expected_version}" "$log"
     test "$(grep -c ' IDENTICAL' "$log")" -eq 5
     test ! -e "$dest/.ut-dos-install-work"
-    for name in UNDERTAL.EXE UTNOFPU.EXE SAVECONV.EXE PLAY.BAT SETUP.BAT README.TXT HOW-TO-PLAY.TXT; do
+    for name in UNDERTAL.EXE UTNOFPU.EXE UT4FPU.EXE UT4NOFPU.EXE SAVECONV.EXE PLAY.BAT PLAY4.BAT SETUP.BAT README.TXT HOW-TO-PLAY.TXT; do
         cmp -- "$release/$name" "$dest/$name"
     done
     cmp -- "$assets/credits.txt" "$dest/CREDITS.TXT"

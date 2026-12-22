@@ -1,0 +1,10 @@
+PCem CPU,RAM MiB,Video mode,Scene,Group,First frame,Stop (exclusive),Original ms/frame,Optimized ms/frame,Time saved (%)
+486DX2-66,8,13h,Asriel final form,256,1160,1260,108.26,92.2,14.8
+486DX2-66,8,vga,Asriel final form,256,1650,1770,55.66,43.04,22.7
+386DX-40 + 387,8,vga,Glyde,135,1290,1410,166.33,144.31,13.2
+386DX-40 + 387,8,13h,Asriel tunnel,255,1680,1800,289.21,211.87,26.7
+386DX-40 + 387,8,vga,Asriel final form,256,1650,1770,157.71,113.72,27.9
+386DX-40 (no 387),8,vga,Glyde,135,1290,1410,164.54,142.28,13.5
+386DX-40 (no 387),8,13h,Asriel tunnel,255,1680,1800,287.4,209.82,27.0
+386DX-40 (no 387),8,13h,Asriel final form,256,1160,1260,256.3,211.97,17.3
+386DX-40 (no 387),8,vga,Asriel final form,256,1650,1770,165.18,113.06,31.6

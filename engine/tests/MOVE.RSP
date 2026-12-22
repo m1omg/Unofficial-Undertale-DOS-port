@@ -1,0 +1,1 @@
+-seed 7 -profile fast -novsync -mode 13h -lite -stilltext 1 -fasttext 1 -386flowey -snowlite -ftlog FT.TXT -sound -rate 11025 -statfrom 560 -frames 900 -input MOVE.TXT -warp room_tundra_town 510 -catchup

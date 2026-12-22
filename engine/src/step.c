@@ -7,8 +7,7 @@ uint32_t g_spr_gen;
 double g_current_time_ms;
 int g_fps = 30;
 
-static Instance **tmpbuf;
-static int tmpcap;
+enum { LOCAL_INSTANCES = 64 };
 
 void step_init(void) { }
 
@@ -17,42 +16,35 @@ void step_init(void) { }
  * (g_live_ev); a list can change while events run, so the next object is looked up again after
  * every one. */
 
-/* snapshot of instances of exactly object o (not descendants) */
-static int snap_obj(int o, Instance ***out, int base) {
+/* Snapshot the active instances of this object before running any event.
+ * Each caller owns its list, so nested events cannot overwrite it. */
+static int snap_obj(int o, Instance **local, Instance ***out) {
+    Object *ob = &G.obj[o];
+    Instance **lst = ob->count <= LOCAL_INSTANCES ? local : inst_list_alloc(ob->count);
     Instance *in;
     int n = 0;
-    Object *ob = &G.obj[o];
-    if (base + ob->count + 1 > tmpcap) {
-        tmpcap = (base + ob->count + 1) * 2;
-        tmpbuf = (Instance **)xrealloc(tmpbuf, sizeof(Instance *) * tmpcap);
-    }
     for (in = ob->first; in; in = in->onext)
-        if (!in->marked && in->active) tmpbuf[base + n++] = in;
-    *out = tmpbuf + base;
+        if (!in->marked && in->active) lst[n++] = in;
+    if (!n && lst != local) inst_free_list(lst);
+    *out = n ? lst : NULL;
     return n;
 }
 
 static void run_slot(int slot, const LiveList *live) {
     int pos = 0, o = -1;
     for (;;) {
-        Instance **l;
+        Instance *local[LOCAL_INSTANCES], **lst;
         int n;
         Handler *h;
         pos = live_after(live, o, pos);
         if (pos >= live->n) break;
         o = live->obj[pos];
-        n = snap_obj(o, &l, 0);
+        n = snap_obj(o, local, &lst);
         if (!n) continue;
-        /* copy since nested events may reuse the buffer */
-        {
-            Instance *local[64];
-            Instance **lst = n <= 64 ? local : (Instance **)xmalloc(sizeof(Instance *) * n);
-            memcpy(lst, l, sizeof(Instance *) * n);
-            h = obj_handler(o, slot);
-            if (__builtin_expect(g_vm_cold, 0)) vm_run_event_cold(h, o, lst, n);   /* the Flowey fight, -objprof (vm.c) */
-            else vm_run_event(h, o, lst, n);
-            if (lst != local) free(lst);
-        }
+        h = obj_handler(o, slot);
+        if (__builtin_expect(g_vm_cold, 0)) vm_run_event_cold(h, o, lst, n);
+        else vm_run_event(h, o, lst, n);
+        if (lst != local) inst_free_list(lst);
     }
 }
 
@@ -65,16 +57,14 @@ static void run_keys(int kind) {
     int j, e, pos = 0, o = -1;
     for (;;) {
         Object *ob;
-        Instance **l, *local[64], **lst;
+        Instance *local[LOCAL_INSTANCES], **lst;
         int n;
         pos = live_after(live, o, pos);
         if (pos >= live->n) break;
         o = live->obj[pos];
         ob = &G.obj[o];
-        n = snap_obj(o, &l, 0);
+        n = snap_obj(o, local, &lst);
         if (!n) continue;
-        lst = n <= 64 ? local : (Instance **)xmalloc(sizeof(Instance *) * n);
-        memcpy(lst, l, sizeof(Instance *) * n);
         for (e = 0; e < ob->nsub[kind]; e++) {
             int key = ob->sub[kind][e].sub, fire;
             if (kind == 0) fire = key == 1 ? any_key_down() : key == 0 ? !any_key_down() : key_down(key);
@@ -89,7 +79,7 @@ static void run_keys(int kind) {
                 event_perform_handler(in, in, &G.handlers[ob->sub[kind][e].h]);
             }
         }
-        if (lst != local) free(lst);
+        if (lst != local) inst_free_list(lst);
     }
 }
 
@@ -224,8 +214,7 @@ extern int g_noop_inv;
 extern int g_geo_int;                                  /* gfx.c: the 387 is slow next to the CPU (a 386 / 486) */
 extern int g_ffast_on;
 int inst_far_apart(Instance *a, Instance *b);
-int inst_bbox_valid(const Instance *in);
-int inst_room_side_moved(Instance *in, int w, int h);  /* collide.c: inst_bbox_valid(in) ? 0 : inst_room_side(in, w, h) */
+int inst_room_side_moved(Instance *in, int w, int h);
 int flite_hit(Instance *a, Instance *b);               /* collide.c: Lite's Flowey fight, anything against the heart */
 extern int g_flite_col, g_flite_cmp;
 int flite_cmp(Instance *a, Instance *b, int fh);
@@ -247,7 +236,7 @@ static inline __attribute__((always_inline)) void do_outside_(const int fight) {
     reach_bat = !g_reach_rejects && R.index == battle_room;
     g_noop_inv = -1;
     for (;;) {
-        Instance **l, *local[64], **lst;
+        Instance *local[LOCAL_INSTANCES], **lst;
         int n, rr, ncls, park;
         Handler *h;
         pos = live_after(live, o, pos);
@@ -258,13 +247,11 @@ static inline __attribute__((always_inline)) void do_outside_(const int fight) {
          * particles made one each a frame, ~9% of a 386DX-40's frame) */
         rr = g_reach_rejects ? 1 : !reach_bat ? 0 : (UT_FIXED_PATHS || g_geo_int) ? 1 : G.obj[o].nsub[SUB_COLLISION] ? 0 : 2;
         h = obj_handler(o, slot);
-        n = snap_obj(o, &l, 0);
+        n = snap_obj(o, local, &lst);
         if (!n) continue;
         /* the fight drawn the fast way: an event that would change nothing is not tested for (natives.c, spec 069) */
         ncls = fight && g_ffast_on ? noop_class(h) : 0;
         park = fight && o == g_park_obj;
-        lst = n <= 64 ? local : (Instance **)xmalloc(sizeof(Instance *) * n);
-        memcpy(lst, l, sizeof(Instance *) * n);
         for (j = 0; j < n; j++) {
             Instance *in = lst[j];
             BBox bb;
@@ -290,7 +277,7 @@ static inline __attribute__((always_inline)) void do_outside_(const int fight) {
             else out = in->x < 0 || in->x > R.w || in->y < 0 || in->y > R.h;
             if (out) { event_perform_handler(in, in, h); g_noop_inv = -1; }
         }
-        if (lst != local) free(lst);
+        if (lst != local) inst_free_list(lst);
     }
 }
 
@@ -305,20 +292,19 @@ static inline __attribute__((always_inline)) void do_collisions_(const int fight
     g_noop_inv = -1;
     for (;;) {
         Object *ob;
-        Instance **l, **lst;
+        Instance *local[LOCAL_INSTANCES], **lst;
         int n;
         pos = live_after(live, o, pos);
         if (pos >= live->n) break;
         o = live->obj[pos];
         ob = &G.obj[o];
-        n = snap_obj(o, &l, 0);
+        n = snap_obj(o, local, &lst);
         if (!n) continue;
-        lst = (Instance **)xmalloc(sizeof(Instance *) * n);
-        memcpy(lst, l, sizeof(Instance *) * n);
         for (e = 0; e < ob->nsub[SUB_COLLISION]; e++) {
             int target = ob->sub[SUB_COLLISION][e].sub;
             Handler *h = &G.handlers[ob->sub[SUB_COLLISION][e].h];
             Instance **others;
+            int single_ready = 0;
             int no, k, ncls = 0, all = -1;      /* all: the event changes nothing for any instance now (-1: not asked) */
             no = inst_collect(target, &others);
             if (fight && g_ffast_on && no && (ncls = noop_class(h)) != 0) {
@@ -355,7 +341,12 @@ static inline __attribute__((always_inline)) void do_collisions_(const int fight
                         if (!inst_bbox_cached(a)) break;
                         have_a = 1;
                     }
-                    if (!inst_bbox_cached(b)) continue;
+                    /* A group of shots often tests one target. Its box stays
+                     * valid until a collision event can run game code. */
+                    if (!single_ready) {
+                        if (!inst_bbox_cached(b)) continue;
+                        single_ready = no == 1;
+                    }
                     if (a->bi_ok && b->bi_ok) {
                         if (a->bi_l > b->bi_r || b->bi_l > a->bi_r || a->bi_t > b->bi_b || b->bi_t > a->bi_b) continue;
                     } else {
@@ -382,13 +373,13 @@ static inline __attribute__((always_inline)) void do_collisions_(const int fight
                     event_perform_handler(a, b, h);
                     all = -1;
                     g_noop_inv = -1;
-                    have_a = 0;
+                    have_a = single_ready = 0;
                     if (a->marked) break;
                 }
             }
             if (others) inst_free_list(others);
         }
-        free(lst);
+        if (lst != local) inst_free_list(lst);
     }
 }
 

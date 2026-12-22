@@ -1,4 +1,4 @@
-# Unofficial UNDERTALE DOS port - 6.46.1 (bring your own game data)
+# Unofficial UNDERTALE DOS port 6.47
 
 An unofficial MS-DOS runtime for UNDERTALE, made for 386/486-era PCs with VGA.
 **All rights to UNDERTALE belong to Toby Fox.** This repository contains no game
@@ -8,33 +8,42 @@ MUSIC11.DAT) and checks them against the verified hashes (the same data files si
 
 ## Install
 
-Download from the [Releases](../../releases) page:
+Download an installer or the manual package from [release 6.47](https://github.com/m1omg/Unofficial-Undertale-DOS-port/releases/tag/v6.47).
 
-* **Windows:** `UNDERTALE-DOS-Installer-Windows.exe`
-* **Linux x86-64:** `UNDERTALE-DOS-Installer-Linux` (`chmod +x` first). Use 6.46.1 or newer: the Linux
-  installers of 6.24 to 6.46 close at once ("Illegal instruction") on PCs without AVX-512. It needs an x86-64
-  CPU with SSE4.2 (Intel Core i3/i5/i7 or newer, AMD FX or Ryzen) and glibc 2.27 or newer (Ubuntu 18.04,
-  Debian 10, Linux Mint 19 or newer).
+* **Windows x86-64** — `UNDERTALE-DOS-Installer-Windows.exe`
+* **Linux x86-64** — `UNDERTALE-DOS-Installer-Linux`. Run `chmod +x UNDERTALE-DOS-Installer-Linux` first.
+  Requires SSE4.2 and glibc 2.27 or newer. This build retains the 6.46.1 fix for PCs without AVX-512.
+* **Manual install** — `UNDERTALE-DOS-6.47-BYOD-package.zip` includes the DOS programs and the
+  Python converter. See [HOW-TO-PLAY.TXT](dos/HOW-TO-PLAY.TXT) for dependencies and commands.
 
 Pick your UNDERTALE folder and a destination, press Install, and wait until all
 five files say IDENTICAL. Then run `PLAY.BAT` in DOSBox or copy the folder to a
 DOS PC. Existing saves in the destination are kept.
 
-Already have 6.24 to 6.45? Run the new installer on the same folder (it keeps saves and settings), or copy
-UNDERTAL.EXE, UTNOFPU.EXE, SAVECONV.EXE and README.TXT from the package zip over yours: the data files are
-the same. 6.46.1 changes only the Linux installer: its game and DOS programs are 6.46's.
+Already have verified data from 6.24 or newer? Back up your saves, then copy
+the EXE, BAT and TXT files from the package into the installed folder.
+The data and save formats are unchanged.
 
 To check a copy of the game (a CF card, floppies), use the installer's **Check a DOS folder...** button
 (or `--check FOLDER`); on the DOS PC, SETUP's **Check the game files**.
 
-Without the installers: `dos/make-data/make_dos_data.py` (Python 3.11+, NumPy,
-Pillow, zlib-ng, FFmpeg 7.x) - see `dos/HOW-TO-PLAY.TXT`.
+## Playing in DOS
 
-## Requirements (DOS)
+Use a 386DX or better with VGA and an optional Sound Blaster. Both builds
+share the same data and saves. The installers include both.
 
-386DX or better (UTNOFPU.EXE runs without a math coprocessor), 8 MB RAM
-minimum, VGA, optional Sound Blaster. Full details, controls and the change log
-are in `dos/README.TXT`.
+| RAM | With a 387, 486DX or later | Without a math coprocessor |
+|---|---|---|
+| 8 MB or more | `PLAY 387` | `PLAY NOFPU` |
+| 4 MB, experimental | `PLAY4` | `PLAY4 NOFPU` |
+
+On a plain 386, try `PLAY4 NOFPU -nosound` for extra speed. Leave several MB
+free on a writable drive for disk paging. Room loads can pause for seconds.
+Some demanding fights still run at around 6 FPS on an emulated 386DX-40.
+
+In nine 8 MB PCem samples, frame times fell by 13–32% compared with 6.46.
+See the [timings and limitations](engine/NOTES_386.md), [DOS manual](dos/README.TXT)
+and [build instructions](engine/README.md).
 
 Verified input: Linux Steam UNDERTALE 1.08. Windows `data.win` is accepted; if
 the hashes differ the installer stops and says so.

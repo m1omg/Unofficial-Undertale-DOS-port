@@ -1053,7 +1053,7 @@ void vm_run_event(Handler *h, int obj, Instance **list, int n) {
 }
 
 /* the byte code of code entry ci (vm_exec: no C translation took it) */
-static void vm_exec_body(int ci, RValue *result) {
+static UT_HOT void vm_exec_body(int ci, RValue *result) {
     static const void *const disp[256] = {
 #define L(n) [OP_##n] = &&L_##n
         L(NOP), L(PUSHI8), L(PUSHI8_2), L(PUSHI16), L(PUSHC), L(PUSHS), L(PUSHUNDEF),

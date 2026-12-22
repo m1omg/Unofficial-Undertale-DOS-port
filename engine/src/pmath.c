@@ -101,10 +101,24 @@ double pm_fmod(double x, double y) {
     return dmake(sign | (r >> (1 - eb)));
 }
 
+/* n / d and the remainder for a 64-bit n whose high word is below d: one instruction on a 386
+ * (the compiler would call a library routine for the 64-bit division) */
+static inline u32 div64_32(u64 n, u32 d, u32 *rem) {
+#if defined(__i386__) && defined(__GNUC__)
+    u32 q, r;
+    __asm__("divl %4" : "=a"(q), "=d"(r) : "0"((u32)n), "1"((u32)(n >> 32)), "rm"(d) : "cc");
+    *rem = r;
+    return q;
+#else
+    *rem = (u32)(n % d);
+    return (u32)(n / d);
+#endif
+}
+
 /* ------------------------------------------------------------------ sqrt (correctly rounded) */
 double pm_sqrt(double x) {
-    u64 a = dbits(x), m, q64;
-    u32 q, r, hi, lo;
+    u64 a = dbits(x), m, sq;
+    u32 q, r, rem, d;
     int e, i;
     if (!(a << 1)) return x;
     if ((a << 1) > (INF64 << 1)) return dmake(a | QBIT64);
@@ -116,41 +130,24 @@ double pm_sqrt(double x) {
     e -= 1023;
     if (e & 1) m <<= 1;                         /* m in [2^52, 2^54), the exponent now even */
     e >>= 1;
-    /* the root of m * 2^54 has 54 bits: 53 and a rounding bit.  The first 27 bit by bit (two
-     * bits of the number per bit of the root, in 32-bit registers): */
-    hi = (u32)(m >> 32);
-    lo = (u32)m;
-    q = r = 0;
-    for (i = 20; i >= 0; i -= 2) {              /* the 22 bits of hi */
-        u32 t = (q << 2) | 1;
-        r = (r << 2) | ((hi >> i) & 3);
-        q <<= 1;
-        if (r >= t) { r -= t; q |= 1; }
-    }
-    for (i = 30; i >= 0; i -= 2) {              /* the 32 bits of lo */
-        u32 t = (q << 2) | 1;
-        r = (r << 2) | ((lo >> i) & 3);
-        q <<= 1;
-        if (r >= t) { r -= t; q |= 1; }
-    }
-    /* q = floor(sqrt(m)) (27 bits), r = m - q^2 <= 2q.  The 54-bit root of m * 2^54 is
-     * 2^27 sqrt(m) = 2^27 q + 2^26 r / q - (a little): one division, then at most a few
-     * steps down, checked against the exact square. */
-    {
-        u64 mh = m >> 10, ml = m << 54, sh, sl;     /* m * 2^54 as 128 bits */
-        q64 = ((u64)q << 27) + (((u64)r << 26) / q);
-        for (;;) {
-            u32 q1 = (u32)(q64 >> 32), q0 = (u32)q64;
-            u64 p00 = (u64)q0 * q0, p01 = (u64)q0 * q1, mid = (p00 >> 32) + ((p01 << 1) & 0xFFFFFFFFull);
-            sl = (mid << 32) | (u32)p00;
-            sh = (u64)q1 * q1 + (p01 >> 31) + (mid >> 32);
-            if (sh < mh || (sh == mh && sl <= ml)) break;
-            q64--;
-        }
-    }
-    /* q64 in [2^53, 2^54).  A root is never exactly half way between two doubles: the rounding
-     * bit alone decides. */
-    m = (q64 >> 1) + (q64 & 1);
+    /* The 27-bit integer root. For t = sqrt(m)/2^26 in [1,2), the seed
+     * 3/4 + 5*t*t/16 is within 1/16 relative error (plus truncation).
+     * Newton squares the relative error and divides by twice the current
+     * ratio. Each integer step stays >= floor(sqrt(m)) and after three
+     * steps is at most one higher. All quotients fit in a 386 divl. */
+    q = (3u << 24) + (((u32)(m >> 28) * 5u) >> 2);
+    for (i = 0; i < 3; i++)
+        q = (q + div64_32(m, q, &rem)) >> 1;
+    sq = (u64)q * q;
+    if (sq > m) { q--; sq -= 2 * q + 1; }
+    r = (u32)(m - sq);                         /* 0 <= r <= 2q */
+    /* For the 54-bit root, try Q = q*2^27 + d, with d = floor(r*2^26/q).
+     * Q^2 - m*2^54 = d^2 - rem*2^28. As d <= 2^27 and q >= 2^26,
+     * Q can overshoot by at most one. Only an odd Q can round differently
+     * after that correction. An exact halfway case is impossible. */
+    d = div64_32((u64)r << 26, q, &rem);
+    m = ((u64)q << 26) + (d >> 1);
+    if ((d & 1) && (u64)d * d <= ((u64)rem << 28)) m++;
     return dmake(((u64)(e + 1022) << 52) + m);
 }
 
@@ -178,19 +175,6 @@ static inline void mul64(u64 a, u64 b, u64 *hi, u64 *lo) {
 static inline u64 mulhi(u64 a, u64 b) {
     u32 a0 = (u32)a, a1 = (u32)(a >> 32), b0 = (u32)b, b1 = (u32)(b >> 32);
     return (u64)a1 * b1 + (u32)(((u64)a0 * b1) >> 32) + (u32)(((u64)a1 * b0) >> 32);
-}
-/* n / d and the remainder for a 64-bit n whose high word is below d: one instruction on a 386
- * (the compiler would call a library routine for the 64-bit division) */
-static inline u32 div64_32(u64 n, u32 d, u32 *rem) {
-#if defined(__i386__) && defined(__GNUC__)
-    u32 q, r;
-    __asm__("divl %4" : "=a"(q), "=d"(r) : "0"((u32)n), "1"((u32)(n >> 32)), "rm"(d) : "cc");
-    *rem = r;
-    return q;
-#else
-    *rem = (u32)(n % d);
-    return (u32)(n / d);
-#endif
 }
 /* floor((nh * 2^64 + nl) / d) for nh < d, d with its top bit set */
 static u64 div128(u64 nh, u64 nl, u64 d) {

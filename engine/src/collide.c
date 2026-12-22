@@ -710,13 +710,16 @@ static inline int bbox_valid_(const Instance *in) {
            dbl_same(&in->bc_xs, &in->image_xscale) && dbl_same(&in->bc_ys, &in->image_yscale) &&
            dbl_same(&in->bc_ang, &in->image_angle);
 }
-int inst_bbox_valid(const Instance *in) { return bbox_valid_(in); }
-/* the outside test's question for an instance (step.c): 0 if its box is cached and right, else inst_room_side - in one
- * call, the box's 32-bit compares where the reach is below 2^28 (a monster's dust: ~1000 moving particles a step) */
+/* For the outside event, answer directly from a valid integer box.
+ * Otherwise try the cheaper reach test and leave uncertain cases to step.c. */
 int inst_room_side_moved(Instance *in, int w, int h) {
     int64_t r;
     int x, y;
-    if (bbox_valid_(in) || !reach_at(in, &x, &y, &r)) return 0;
+    if (bbox_valid_(in)) {
+        if (!in->bi_ok) return 0;
+        return in->bi_r < 0 || in->bi_l > w || in->bi_b < 0 || in->bi_t > h ? -1 : 1;
+    }
+    if (!reach_at(in, &x, &y, &r)) return 0;
     if (!((uint64_t)r >> 28)) {
         /* (x, y in [-2^30, 2^30): no 32-bit overflow) */
         const int32_t r2 = (int32_t)r + 2;

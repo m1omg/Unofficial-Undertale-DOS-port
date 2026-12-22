@@ -1,5 +1,30 @@
 # Updating the installers without rebuilding them
 
+## Packaging 6.47
+
+The Linux and Windows bundles retain the 6.46.1 runtimes. Both installers now
+include `UT4FPU.EXE`, `UT4NOFPU.EXE` and `PLAY4.BAT`. Use a clean staging
+directory containing only the ten files in `ut_dos_installer.DOS_FILES`.
+From `dos/make-data`, prepare the payload and compile the installer entry
+with the same Python minor version as the old bundles.
+
+    mkdir payload
+    python3 -B -c "import shutil, ut_dos_installer as u; [shutil.copy2(u.HERE.parent / n, 'payload') for n in u.DOS_FILES]"
+    python3.12 -B -c "import marshal, pathlib; p = pathlib.Path('ut_dos_installer.py'); pathlib.Path('entry.bin').write_bytes(marshal.dumps(compile(p.read_bytes(), p.name, 'exec', dont_inherit=True, optimize=0)))"
+
+Run the commands below from `installer-update/` with `../payload` and
+`ut_dos_installer=../entry.bin`. The updated entry uses the same imports as
+6.46.1. When updating a seven-file bundle, `repack.py` adds the three compact
+files using the original platform's directory separators and entry types.
+It only adds them when the new installer entry is also supplied.
+
+Check all ten installed files against the payload. Run `cpucheck.sh` with
+a verified DOS folder. On a host whose own glibc requires AVX or AVX-512,
+set `QEMU_LD_PREFIX` to a baseline x86-64 Linux root containing its loader
+and system libraries. The host's dynamic loader must run on the emulated CPU.
+
+## Replacing existing entries
+
 The installers (`UNDERTALE-DOS-Installer-Linux`, `-Windows.exe`) are PyInstaller one-file programs that carry
 the DOS files (`dos-files/`: UNDERTAL.EXE, UTNOFPU.EXE, SAVECONV.EXE, PLAY.BAT, SETUP.BAT, README.TXT,
 HOW-TO-PLAY.TXT) next to Python, NumPy, Pillow, zlib-ng and FFmpeg. While the data and the converter stay the

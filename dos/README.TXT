@@ -1,5 +1,18 @@
-EXPERIMENTAL OPTIMIZED BUILD
-============================
+UNDERTALE DOS 6.47
+==================
+
+  PLAY    Standard build for a 386DX or better with at least 8 MB.
+  PLAY4   Experimental build for 4 MB with disk paging. The programs are
+          UT4FPU.EXE (387 or better) and UT4NOFPU.EXE (software math).
+          Both launchers use the same game data and saves.
+
+On a 386 without a 387, use PLAY NOFPU or PLAY4 NOFPU. For extra speed
+on 4 MB, try PLAY4 NOFPU -nosound. On a 486DX, try PLAY4 -nosound.
+PLAY4 selects 320x200 VGA, reduced scenery, 11025 Hz audio, faster text
+and the 386 Flowey preset. To use your own settings on 4 MB, start the
+appropriate UT4 program directly. Add -setup to open its settings menu.
+Allow several MB of free space on a writable disk for CWSDPMI.SWP.
+There can be pauses when entering a room or loading new graphics.
 
 This folder holds an experimental, faster build of the runtime.  It plays
 exactly the same game - frames, sound and saves were checked identical to
@@ -20,8 +33,7 @@ What differs:
     the settings menu.
   * Runs on a 386DX-33/40 with 8 MB of RAM (16 MB makes battles smoother).
     On a 486 or Pentium it is simply faster.
-  * GAME.DAT has a new format.  Use the programs and GAME.DAT from this
-    folder together; they do not mix with the regular build's files.
+  * Version 6.47 uses the same five verified data files as 6.46.
     GFX.DAT, SFX.DAT, MUSIC.DAT, CREDITS.TXT, saves and UNDERTAL.CFG are
     the same as in the regular build, and both versions here share them.
   * Game code is read from GAME.DAT when it is first needed: a few small
@@ -1087,6 +1099,20 @@ What differs:
         the turn of each of Asriel's stars is worked out once a
         frame instead of twice.  An 8 MB PC has as much memory free
         as with 6.45 (1996 KB when the game starts).
+
+  * Version 6.47 (2026-12-22):
+      - Quicker VGA updates, sprite drawing, collision checks and math
+        without a 387. Correcting the DOS stack reservation frees 384 KB.
+      - On an emulated 386DX-40 without a 387, with 8 MB and sound off,
+        Asriel's final form took 113 ms per frame instead of 165 ms in
+        one 120-frame test. Glyde took 142 ms instead of 165 ms.
+      - PLAY4 adds an optional 4 MB build. It limits the caches and lets
+        CWSDPMI page out inactive code. The -catchup switch adjusts how
+        the game skips frames after a slow draw.
+      - With sound on a 4 MB emulated 386DX-40, walking in Snowdin ran
+        at about 12 displayed frames per second. Glyde and Flowey ran at
+        about 6. The same tests on a 486DX2-66 reached 28, 24 and 20.
+        The whole game has not been tested on 4 MB.
 
 The rest of this file describes the regular build and applies here too
 (except the minimum requirements above).

@@ -45,7 +45,12 @@ BI(power) { ret_real(ret, pow(AN(argc, a, 0), AN(argc, a, 1))); }
  * it is skipped for the next 4096. */
 extern int g_ffast_on;
 typedef struct { uint32_t lo, hi; double r; } TrigMemo;
-static TrigMemo tmemo[2][512][2];
+#ifdef UT_COMPACT
+#define TRIG_SETS 128
+#else
+#define TRIG_SETS 512
+#endif
+static TrigMemo tmemo[2][TRIG_SETS][2];
 static unsigned tm_calls, tm_found, tm_off, tm_init;
 double gm_trig(int fn, double x) {
     uint32_t lo, hi;
@@ -61,7 +66,7 @@ double gm_trig(int fn, double x) {
         int f, i;
         double z = 0.0;
         for (f = 0; f < 2; f++)
-            for (i = 0; i < 512; i++) {
+            for (i = 0; i < TRIG_SETS; i++) {
                 tmemo[f][i][0].lo = tmemo[f][i][0].hi = tmemo[f][i][1].lo = tmemo[f][i][1].hi = 0;
                 tmemo[f][i][0].r = tmemo[f][i][1].r = f ? cos(z) : sin(z);
             }
@@ -70,7 +75,7 @@ double gm_trig(int fn, double x) {
     memcpy(&lo, &x, 4);
     memcpy(&hi, (const char *)&x + 4, 4);
     h = lo * 0x9E3779B1u ^ hi * 0x85EBCA77u;
-    s = tmemo[fn][(h ^ (h >> 15)) & 511];
+    s = tmemo[fn][(h ^ (h >> 15)) & (TRIG_SETS - 1)];
     if (++tm_calls == 256) {
         /* (kept on in the last Flowey fight, ffast.c: there a miss costs a few thousand cycles and
          * the pipes and the background find most of theirs) */
@@ -103,7 +108,7 @@ void gm_sincos(double x, double *sn, double *cs) {
     memcpy(&lo, &x, 4);
     memcpy(&hi, (const char *)&x + 4, 4);
     h = lo * 0x9E3779B1u ^ hi * 0x85EBCA77u;
-    h = (h ^ (h >> 15)) & 511;
+    h = (h ^ (h >> 15)) & (TRIG_SETS - 1);
     a = tmemo[0][h];
     b = tmemo[1][h];
     if (((a[0].lo == lo && a[0].hi == hi) || (a[1].lo == lo && a[1].hi == hi)) &&

@@ -1,5 +1,6 @@
 /* Software mixer: 8-bit PCM effects + IMA ADPCM music streams.  Runs in the main loop. */
 #include "gm.h"
+#include "plat.h"
 #include "prof.h"
 #include <unistd.h>
 #include <sys/types.h>
@@ -329,20 +330,7 @@ size_t audio_release(size_t bytes) {
     return done;
 }
 static void sfx_evict(size_t need) {
-    while (sfx_mem + need > sfx_budget) {
-        int i, j, best = -1;
-        uint32_t bl = 0xFFFFFFFFu;
-        for (i = 0; i < G.nsnd; i++) {
-            int busy = 0;
-            if (!G.snd[i].data) continue;
-            for (j = 0; j < MAXV; j++) if (V[j].active && V[j].snd == i) busy = 1;
-            if (!busy && sfx_lru[i] < bl) { bl = sfx_lru[i]; best = i; }
-        }
-        if (best < 0) return;
-        free(G.snd[best].data);
-        G.snd[best].data = NULL;
-        sfx_mem -= sfx_size[best];
-    }
+    while (sfx_mem + need > sfx_budget && sfx_evict_one()) {}
 }
 
 /* the AltSfx file an effect loaded now is read from (its index), -1: SFX.DAT */
@@ -584,7 +572,12 @@ int audio_play(int snd, int prio, int loop) {
     if (!audio_ok || snd < 0 || snd >= G.nsnd) return -1;
     sd = &G.snd[snd];
     if (sd->kind == 0) return -1;
-    if (sd->kind == 1 && !load_sfx(snd)) return -1;
+    /* Muted effects still run their full timeline. Nothing needs their
+     * PCM bytes until mixing starts (including after a sound toggle). */
+    if (sd->kind == 1 && !sd->data) {
+        if (!sfx_file || !sd->length) return -1;
+        if (plat_sound_active() && !load_sfx(snd)) return -1;
+    }
     for (i = 0; i < nvoices; i++) if (!V[i].active) { best = i; break; }
     if (best < 0) {
         /* steal lowest priority, oldest */
@@ -745,8 +738,12 @@ void audio_advance(int frames) {
             if ((v->gframes -= c) == 0) v->gain = v->gtarget;
         }
         len = V_SAMPLES(v, sd);
-        if (!len || (!v->stream && !sd->data)) { v->active = 0; continue; }
-        step = (uint32_t)((double)V_RATE(v, sd) / g_audio_rate * v->pitch * 65536.0);
+        if (!len) { v->active = 0; continue; }
+        /* Normal pitch at the output rate or twice it is an exact whole
+         * step, avoiding software floating point every silent frame. */
+        if (done(v->pitch) && V_RATE(v, sd) == (uint32_t)g_audio_rate) step = 65536;
+        else if (done(v->pitch) && V_RATE(v, sd) == 2u * g_audio_rate) step = 131072;
+        else step = (uint32_t)((double)V_RATE(v, sd) / g_audio_rate * v->pitch * 65536.0);
         pos = (uint64_t)step * (uint32_t)frames + v->frac;
         v->frac = (uint32_t)(pos & 0xFFFF);
         pos = (pos >> 16) + v->idx;
@@ -783,6 +780,7 @@ void audio_mix(int16_t *out, int frames) {
             uint32_t step, len;
             if (!v->active || v->paused) continue;
             sd = &G.snd[v->snd];
+            if (!v->stream && !sd->data && !load_sfx(v->snd)) { v->active = 0; continue; }
             if (v->gframes > 0) {
                 v->gain += v->gstep;
                 if (--v->gframes == 0) v->gain = v->gtarget;

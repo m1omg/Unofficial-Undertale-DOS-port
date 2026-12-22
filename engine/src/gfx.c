@@ -121,10 +121,14 @@ uint8_t rgb_index(int r, int g, int b) {
 uint8_t col_index(uint32_t c) { return rgb_index(c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF); }
 uint32_t index_col(uint8_t i) { return pal_r[i] | (pal_g[i] << 8) | (pal_b[i] << 16); }
 
-/* premultiplied blend tables: entry = r<<22 | g<<11 | b, channel sums never exceed 255.  A table
+/* premultiplied blend tables: entry = r<<24 | b<<13 | g<<3. The sums fit in 8 bits per channel. A table
  * depends on the alpha alone (the palette is fixed), so how many are kept changes no pixel; fading
  * bullets (the True Lab's) use 20+ alphas a frame, which made 4 kept tables rebuild every few blits */
+#ifdef UT_COMPACT
+#define NBLEND 8
+#else
 #define NBLEND 32
+#endif
 /* (the tables made at the first blend - 64 KB the game's start keeps for an 8 MB PC: the 386 quality dithers most of
  * its alphas; without the memory, one table made again for each alpha) */
 typedef struct { int a; uint32_t use; uint32_t s[256], d[256]; } BlendTab;
@@ -137,6 +141,15 @@ static const uint32_t *bl_s, *bl_d;
  * dithered blit (the 386 quality) never reads them, and Asgore's 90 fading particles - each its own alpha, past the
  * 32 kept tables - had two tables of 256 made for every one of them, every frame (~25 % of that battle's drawing) */
 static int bl_pend = -1;          /* the alpha asked for and not made yet (-1: none) */
+/* Keep green's high six bits in place and red and blue's high five exactly
+ * 16 bits above their RGB565 positions. Each contribution is truncated to
+ * a byte *before* adding the two colours, as in the original blend. */
+static inline uint32_t blend_part(uint32_t rg, uint32_t b) {
+    return (rg & 0xFF000000u) | ((b << 5) & 0x1FE000u) | ((rg >> 5) & 0x7F8u);
+}
+static inline unsigned blend_565(uint32_t v) {
+    return ((v >> 16) & 0xF81F) | (v & 0x07E0);
+}
 static void blend_make(int a);
 static void blend_setup(int a) { bl_pend = -1; blend_make(a); }
 static inline void blend_later(int a) { bl_pend = a; }
@@ -152,22 +165,24 @@ static void blend_make(int a) {
         btab[i].use = ++bclock; bl_s = btab[i].s; bl_d = btab[i].d;
         return;
     }
-    for (i = 0; i < nblend; i++)
-        if (btab[i].use && btab[i].a == a) { btab[i].use = ++bclock; bl_s = btab[i].s; bl_d = btab[i].d; return; }
     for (i = 1; i < nblend; i++) if (btab[i].use < btab[best].use) best = i;
     if ((unsigned)a <= 256) bslot[a] = (uint8_t)(best + 1);
     btab[best].a = a;
     btab[best].use = ++bclock;
     for (i = 0; i < 256; i++) {
-        btab[best].s[i] = (uint32_t)(((pal_r[i] * a) >> 8) << 22 | ((pal_g[i] * a) >> 8) << 11 | ((pal_b[i] * a) >> 8));
-        btab[best].d[i] = (uint32_t)(((pal_r[i] * (256 - a)) >> 8) << 22 | ((pal_g[i] * (256 - a)) >> 8) << 11 |
-                                     ((pal_b[i] * (256 - a)) >> 8));
+        /* Red and green share a multiply. A channel times a weight in [0,256]
+         * fits in 16 bits, and subtracting from the full weight cannot borrow
+         * across lanes. Keep the low bits until after the subtraction. */
+        const uint32_t rg = ((uint32_t)pal_r[i] << 16) | pal_g[i], blue = pal_b[i];
+        const uint32_t sr = rg * a, sb = blue * a;
+        btab[best].s[i] = blend_part(sr, sb);
+        btab[best].d[i] = blend_part((rg << 8) - sr, (blue << 8) - sb);
     }
     bl_s = btab[best].s;
     bl_d = btab[best].d;
 }
 static inline uint8_t blend_sum(uint32_t v) {
-    return G.inv565[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+    return G.inv565[blend_565(v)];
 }
 /* requires blend_setup(a) to have been called for this alpha */
 static inline uint8_t blend_idx(uint8_t s, uint8_t d, int a) {
@@ -182,7 +197,11 @@ static inline uint8_t blend_idx(uint8_t s, uint8_t d, int a) {
  * occurs never costs its 256 blends; once a map has served AM_FULL pixels the missing rows are
  * built and the loops drop the per-pixel "row there?" test.  Maps are taken only by large blits
  * (the True Lab fog is a full-screen translucent sprite: 1.85M -> 0.6M instructions a frame). */
+#ifdef UT_COMPACT
+#define NAMAP 1
+#else
 #define NAMAP 2
+#endif
 #define AM_MIN_AREA 4096
 #define AM_FULL 200000
 typedef struct { int a; uint32_t use; uint8_t *m; uint32_t px; int nok; uint8_t ok[256], miss[256]; } AMap;
@@ -347,7 +366,11 @@ static void am_run(AMap *am, uint8_t *dst, const uint8_t *sp, int n, const uint8
 }
 
 /* tint lookup tables (cache) */
+#ifdef UT_COMPACT
+#define NTINT 32
+#else
 #define NTINT 64
+#endif
 /* (have: the entries made so far - a table is made entry by entry as blits need them: a tinted blit of a sprite reads
  * only the indices its image holds (gfx_used), and Asriel's stars change their colour every frame, ~21 tables of 255
  * nearest-colour searches a frame for images of ~20 colours.  Each entry is made by the same formula, so an entry has
@@ -409,13 +432,18 @@ static const uint8_t *tint_lut(uint32_t col) { return tint_lut_m(col, tint_all);
 /* the palette indices an image holds (a static one: GFX.DAT's), kept by its id in 1024 slots */
 /* (6.39: the tables of round 7 made at their first use, as 6.24 did for the big ones - not in every room's memory on an
  * 8 MB PC; if one cannot be made, the path drawn before it, the same pictures) */
+#ifdef UT_COMPACT
+#define USED_COUNT 128
+#else
+#define USED_COUNT 1024
+#endif
 static struct GUsed { int gid1; uint32_t m[8]; } *gused;
 static const uint32_t *gfx_used(int gid, const uint8_t *pix, int w, int h) {
     struct GUsed *e;
     int n;
     if (gid < 0 || gid >= gfx_static || !pix) return tint_all;
-    if (!gused && !(gused = (struct GUsed *)calloc(1024, sizeof *gused))) return tint_all;   /* (all entries: as before) */
-    e = &gused[gid & 1023];
+    if (!gused && !(gused = (struct GUsed *)calloc(USED_COUNT, sizeof *gused))) return tint_all;   /* (all entries: as before) */
+    e = &gused[gid & (USED_COUNT - 1)];
     if (e->gid1 != gid + 1) {
         memset(e->m, 0, sizeof e->m);
         for (n = 0; n < w * h; n++) e->m[pix[n] >> 5] |= 1u << (pix[n] & 31);
@@ -445,23 +473,25 @@ void gfx_init(void) {
     gfx_static = n;
     gfx_cap = n + 512;
     {
-        /* the directory in one read (24 bytes an image; was 3000 stdio reads) */
-        uint8_t *dir = (uint8_t *)xmalloc((size_t)n * 24 + 1);
+        /* Expand the packed directory backwards in its final allocation.
+         * sizeof(Gfx) >= 24, so unread records are never overwritten. */
+        uint8_t *dir = (uint8_t *)G.gfx;
         if (df_read(gfx_file, 12, dir, n * 24) != n * 24) fatal("bad GFX.DAT directory");
-    for (i = 0; i < n; i++) {
-        uint8_t *e = dir + (size_t)i * 24;
-        Gfx *g = &G.gfx[i];
-        memcpy(&g->off, e, 4);
-        memcpy(&g->csize, e + 4, 4);
-        memcpy(&g->w, e + 8, 2);
-        memcpy(&g->h, e + 10, 2);
-        memcpy(&g->tx, e + 12, 2);
-        memcpy(&g->ty, e + 14, 2);
-        memcpy(&g->bw, e + 16, 2);
-        memcpy(&g->bh, e + 18, 2);
-        g->kind = e[20];
-    }
-        free(dir);
+        for (i = n; i-- > 0; ) {
+            uint8_t e[24];
+            Gfx *g = &G.gfx[i];
+            memcpy(e, dir + (size_t)i * 24, sizeof e);
+            memset(g, 0, sizeof *g);
+            memcpy(&g->off, e, 4);
+            memcpy(&g->csize, e + 4, 4);
+            memcpy(&g->w, e + 8, 2);
+            memcpy(&g->h, e + 10, 2);
+            memcpy(&g->tx, e + 12, 2);
+            memcpy(&g->ty, e + 14, 2);
+            memcpy(&g->bw, e + 16, 2);
+            memcpy(&g->bh, e + 18, 2);
+            g->kind = e[20];
+        }
     }
     /* the 640x480 frame (300 KB) is made when a 640 frame is first drawn: the 386/486 quality
      * profile draws every room at 320x240 and never needs it.  Nothing draws before the first
@@ -515,6 +545,7 @@ size_t gfx_budget_bytes(void) { return gfx_budget; }
  * and the old two pixel-by-pixel passes cost about a second on a 386 when a battle started. */
 static uint16_t *span_tmp;
 static uint32_t span_tmpcap;
+static int dot_gid = -1;                 /* rows_dots borrows span_tmp until the next build_spans */
 /* 1 if a pixel is 0 (transparent).  DJGPP's memchr tests a byte at a time in C: ~30 ms for one 320x240 background
  * on a 386DX-40 (rig, room entries); here 8 bytes a step with the zero-byte test of build_spans */
 static __attribute__((unused)) int pix_has_zero(const uint8_t *p, size_t n) {
@@ -533,6 +564,7 @@ static size_t build_spans(Gfx *g) {
     uint32_t k = 0, n;
     const uint8_t *p;
     if (!g->pix || (g->flags & 2)) return 0;
+    dot_gid = -1;
     g->srow = (uint32_t *)xmalloc(sizeof(uint32_t) * (g->h + 1));
     for (y = 0, p = g->pix; y < g->h; y++, p += w) {
         int x = 0;
@@ -851,7 +883,7 @@ static const uint8_t bayer4[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9
  * (bayer4 below thr), dd_next[c] the columns from c to the next dot (4 when the row has none: never used).  A dithered
  * loop steps from dot to dot instead of testing every pixel: the same pixels (Asriel's afterimages at alpha 0.06 ..
  * 0.48 write one pixel in 16 .. 7 in 16) */
-static uint8_t dd_mask[17][4], dd_next[17][4][4], dd_ok;
+static uint8_t dd_mask[17][4], dd_next[17][4][4], dd_order[16], dd_ok;
 static void dd_init(void) {
     int t, r, c, d;
     for (t = 0; t <= 16; t++)
@@ -863,6 +895,8 @@ static void dd_init(void) {
                 dd_next[t][r][c] = (uint8_t)(d > 4 ? 4 : d);
             }
         }
+    for (r = 0; r < 4; r++)
+        for (c = 0; c < 4; c++) dd_order[bayer4[r][c]] = (uint8_t)(4 * r + c);
     dd_ok = 1;
 }
 
@@ -1008,6 +1042,57 @@ static void __attribute__((noinline)) rows_runs_dith(const uint8_t *pix, int w, 
     else if (lut) RRD_ROWS(d0[t] = lut[s0[t]])
     else RRD_ROWS(d0[t] = s0[t])
 }
+int g_blit_gid = -1;               /* image id of the pixels being blitted, set by callers (or -1) */
+
+/* A repeated, unscaled sprite with short opaque runs (the rainbow afterimages). Sort its nonzero
+ * pixels into the 16 cells of the Bayer pattern, storing (destination offset, palette index) pairs.
+ * Translation permutes the cells, so a threshold of t needs only t lists. The tint can change on
+ * every draw. Reuse build_spans' scratch space, never allocating or retaining the source image. */
+static int __attribute__((noinline)) rows_dots(const uint8_t *pix, int w, int h, int r0, int colbase, int thr,
+                                               const uint8_t *lut) {
+    static int candidate = -1, seen, pitch;
+    static uint16_t *ends[16];
+    const int gid = g_blit_gid;
+    const Gfx *g;
+    int stride, i;
+    uint8_t *dst;
+    if ((unsigned)gid >= (unsigned)gfx_static || T.pix != g_screen.pix) return 0;
+    g = &G.gfx[gid];
+    if (g->pix != pix || g->w != w || g->h != h || !g_srow || g->srow != g_srow || g_srow[h] < 128 ||
+        (unsigned)(h - 1) * T.w + w > 65536u) return 0;
+    stride = ((w + 3) >> 2) * ((h + 3) >> 2);
+    if ((unsigned)stride > span_tmpcap / 16) return 0;
+    if (dot_gid != gid || pitch != T.w) {
+        int y;
+        if (candidate != gid) { candidate = gid; seen = 0; }
+        if (++seen < 5) return 0;
+        seen = 0;
+        pitch = T.w;
+        for (i = 0; i < 16; i++) ends[i] = span_tmp + 2 * stride * i;
+        for (y = 0; y < h; y++) {
+            const uint8_t *row = pix + y * w;
+            uint16_t **rowend = ends + (y & 3) * 4;
+            int x;
+            for (x = 0; x < w; x++) if (row[x]) {
+                uint16_t *p = rowend[x & 3];
+                p[0] = (uint16_t)(y * pitch + x);
+                p[1] = row[x];
+                rowend[x & 3] = p + 2;
+            }
+        }
+        dot_gid = gid;
+    }
+    dst = T.pix + r0 * T.w - colbase;
+    for (i = 0; i < thr; i++) {
+        const int phase = dd_order[i];
+        const int cell = (((phase >> 2) - r0) & 3) * 4 + ((phase + colbase) & 3);
+        const uint16_t *p = span_tmp + 2 * stride * cell, *end = ends[cell];
+        #pragma GCC unroll 4
+        for (; p < end; p += 2) dst[p[0]] = lut[p[1]];
+    }
+    return 1;
+}
+
 /* (round 15) rows_runs_dith when no run is clipped (sa <= 0 and sb >= w: every blit of Asriel's afterimages, 23 a frame,
  * ~6400 runs of ~1.4 dots): the same dots and values with less work a run - the runs taken whole, in the source's
  * columns (x: the target's x - colbase, the row pointers moved by colbase), each from its first dot by arithmetic where
@@ -1056,6 +1141,9 @@ static void __attribute__((noinline)) rows_runs_dith_u(const uint8_t *pix, int w
     uint32_t dvs;
     long dws;
     if (__builtin_expect(!dd_ok, 0)) dd_init();
+    if (!thr) return;
+    if (lut && dvf == 65536 && (vf >> 16) - 8192 == ty && iv0 <= ty && iv1 >= ty + (r1 - r0) - 1 &&
+        rows_dots(pix, w, r1 - r0, r0, colbase, thr, lut)) return;
     for (p = 0; p < 4; p++) {
         const unsigned m = dd_mask[thr][p];
         /* (st: 0 no dots, 1, 2 or 4 their step, 3 another pattern) */
@@ -1144,7 +1232,6 @@ static void __attribute__((noinline)) rows_opaque(const uint8_t *pix, int w, int
  * pixel.  For each parity pair the decimated image and its opaque runs are built once, and the blit
  * becomes an unscaled run copy.  Used only where the general loop would sample with no clamping at
  * the edges, so the pixels written are the same. */
-int g_blit_gid = -1;               /* image id of the pixels being blitted, set by callers (or -1) */
 unsigned long g_st_halfbuilds, g_st_halfbytes;
 /* ---- the soul at half size.  The battle soul (spr_heart and its colours, 16x16) drawn at half size by the
  * sampling above takes every second pixel: depending on where the heart stands (which parity is sampled) its
@@ -1693,7 +1780,11 @@ typedef struct {
     int64_t bk_ox, bk_oy, bmn[2], bmx[2];   /* least and greatest corner offsets from (cxo, cyo), 32.32 */
 #endif
 } RotXf;
+#ifdef UT_COMPACT
+#define NROTXF 32
+#else
 #define NROTXF 128                /* 64 sets of 2 (a swarm of 67 butterflies keeps its angles for 15 frames) */
+#endif
 extern Instance *g_draw_inst;     /* draw.c: the instance whose Draw event (or default draw) runs */
 static RotXf rotxf[NROTXF];
 unsigned long g_st_rotxf_miss;    /* (statistics) transforms computed */
@@ -1762,9 +1853,9 @@ static int geo_frac_b(Geo *q, int tx, int ty, int w, int h, const BlitArgs *rest
     q->kx = kxs + gt_kx; q->nx = nxs;
     q->ky = kys + gt_ky; q->ny = nys;
     /* bx = (x - ox xs) g_xs + g_xo, by alike */
-    t = gf_scale((int64_t)b->iox << 32, kxs);
+    t = gf_scale((int64_t)b->iox * (1ll << 32), kxs);
     q->bx32 = gf_scale(X - (nxs ? -t : t), gt_kx) + (int64_t)((uint64_t)gt_xo << 8);
-    t = gf_scale((int64_t)b->ioy << 32, kys);
+    t = gf_scale((int64_t)b->ioy * (1ll << 32), kys);
     q->by32 = gf_scale(Y - (nys ? -t : t), gt_ky) + (int64_t)((uint64_t)gt_yo << 8);
     {   /* (x a multiple of 2^-12 makes X one of 2^20: dfix asked only then - Memoryhead's rows, 0.5 ms without a 387) */
         int64_t t2;
@@ -1772,10 +1863,10 @@ static int geo_frac_b(Geo *q, int tx, int ty, int w, int h, const BlitArgs *rest
         q->ey = !((uint32_t)Y & 0xFFFFFu) && dfix(b->y, &t2);
     }
     /* the box: X0 = ax u0 + bx ..., c0 = ceil(X0 - 1/2) ... */
-    t = gf_scale((int64_t)u0 << 32, q->kx); X0 = (q->nx ? -t : t) + q->bx32;
-    t = gf_scale((int64_t)u1 << 32, q->kx); X1 = (q->nx ? -t : t) + q->bx32;
-    t = gf_scale((int64_t)v0 << 32, q->ky); Y0 = (q->ny ? -t : t) + q->by32;
-    t = gf_scale((int64_t)v1 << 32, q->ky); Y1 = (q->ny ? -t : t) + q->by32;
+    t = gf_scale((int64_t)u0 * (1ll << 32), q->kx); X0 = (q->nx ? -t : t) + q->bx32;
+    t = gf_scale((int64_t)u1 * (1ll << 32), q->kx); X1 = (q->nx ? -t : t) + q->bx32;
+    t = gf_scale((int64_t)v0 * (1ll << 32), q->ky); Y0 = (q->ny ? -t : t) + q->by32;
+    t = gf_scale((int64_t)v1 * (1ll << 32), q->ky); Y1 = (q->ny ? -t : t) + q->by32;
     if (X0 > X1) { t = X0; X0 = X1; X1 = t; }
     if (Y0 > Y1) { t = Y0; Y0 = Y1; Y1 = t; }
     if (!geo_cex(X0 - (1ll << 31), q->ex, &q->c0) || !geo_cex(X1 - (1ll << 31), q->ex, &q->c1) ||
@@ -2172,7 +2263,11 @@ static void rot_xf_need_dbl(RotXf *e) {
  * way.  An entry is a function of the five values alone (rot_xf_int and rot_xf_dbl compute from them; the box's
  * corner offsets carry their own key), so the copy is the entry the instance would make.  Glyde's shots: ~60 turned
  * blits a frame by ~10 numbers - a group made on one frame shares the angles, scales and alphas of its age. */
+#ifdef UT_COMPACT
+#define NROTXF2 16
+#else
 #define NROTXF2 64
+#endif
 static RotXf *rotxf2;
 static uint8_t rotxf2_lru[NROTXF2 / 2];
 static void rot_xf_make(RotXf *e, double rot, double xs, double ys);
@@ -2582,7 +2677,7 @@ static const uint8_t *rw_rowp[2048];          /* src + iv * w for the rows the w
         p = rw_rowp[vv >> (FF)][uu >> (FF)];                                                                \
         if (p) STORE;                                                                                       \
     }
-static __attribute__((noinline)) uint8_t *rot_walk24(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalk *k) {
+static UT_HOT __attribute__((noinline)) uint8_t *rot_walk24(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalk *k) {
     uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv;
     const uint32_t mask = k->mask;
     const unsigned F = k->F;
@@ -2608,7 +2703,7 @@ static __attribute__((noinline)) uint8_t *rot_walk24(uint8_t *dp, uint8_t *de, i
  * not 0 blended as ROT_PX24 does it - bl_s of lt[p] plus bl_d of the target, through inv565.  (Glyde's shots at alpha:
  * ~30000 pixels a frame, ~30 instructions each inside blit_rot_dda on a 386) */
 typedef struct { int32_t su, sv; uint32_t mask; unsigned F; const uint8_t *lt; const uint32_t *bs, *bd; AMap *am; int jt; } RotWalkA;
-static __attribute__((noinline)) uint8_t *rot_walk24a(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalkA *k) {
+static UT_HOT __attribute__((noinline)) uint8_t *rot_walk24a(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalkA *k) {
     uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv;
     const uint32_t mask = k->mask;
     const unsigned F = k->F;
@@ -2616,7 +2711,7 @@ static __attribute__((noinline)) uint8_t *rot_walk24a(uint8_t *dp, uint8_t *de, 
     const uint32_t *const bs = k->bs, *const bd = k->bd;
 #define RW24A_STORE {                                                                                       \
         const uint32_t v_ = bs[lt[p]] + bd[*dp];                                                            \
-        *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];                        \
+        *dp = inv[blend_565(v_)];                                                                          \
     }
     if (F == 24) RW24_LOOP(24, RW24A_STORE)
     else RW24_LOOP(F, RW24A_STORE)
@@ -2639,7 +2734,7 @@ static __attribute__((noinline)) uint8_t *rot_walk24am(uint8_t *dp, uint8_t *de,
         if (am->ok[s2]) *dp = m[(s2 << 8) | *dp];                                                           \
         else {                                                                                              \
             const uint32_t v_ = bs[s2] + bd[*dp];                                                           \
-            *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];                    \
+            *dp = inv[blend_565(v_)];                                                                      \
             if (++am->miss[s2] >= 64) am_row(am, (int)s2);                                                  \
         }                                                                                                   \
     }
@@ -2665,7 +2760,7 @@ static __attribute__((noinline)) uint8_t *rot_walk24am(uint8_t *dp, uint8_t *de,
         else if (sv < 0) { t = ((vv & fm) - band) / (0u - (uint32_t)sv); if (t < n) n = t; }                   \
         n++;                                                                                                    \
     } while (0)
-static __attribute__((noinline)) uint8_t *rot_walk24s(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalk *k) {
+static UT_HOT __attribute__((noinline)) uint8_t *rot_walk24s(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalk *k) {
     uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv, n, t;
     const uint32_t mask = k->mask, fm = (1u << k->F) - 1, band = mask & (0u - mask);
     const unsigned F = k->F;
@@ -2689,7 +2784,7 @@ static __attribute__((noinline)) uint8_t *rot_walk24s(uint8_t *dp, uint8_t *de, 
     *pv = (int32_t)vv;
     return dp;
 }
-static __attribute__((noinline)) uint8_t *rot_walk24as(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalkA *k) {
+static UT_HOT __attribute__((noinline)) uint8_t *rot_walk24as(uint8_t *dp, uint8_t *de, int32_t *pu, int32_t *pv, const RotWalkA *k) {
     uint32_t uu = (uint32_t)*pu, vv = (uint32_t)*pv, n, t;
     const uint32_t mask = k->mask, fm = (1u << k->F) - 1, band = mask & (0u - mask);
     const unsigned F = k->F;
@@ -2710,7 +2805,7 @@ static __attribute__((noinline)) uint8_t *rot_walk24as(uint8_t *dp, uint8_t *de,
                 /* (as rot_walk24am: the long way, counted, until the colour's row is made) */
                 for (; q < qe && !am->ok[s2]; q++) {
                     const uint32_t v_ = b2 + bd[*q];
-                    *q = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+                    *q = inv[blend_565(v_)];
                     if (++am->miss[s2] >= 64) am_row(am, (int)s2);
                 }
                 if (q < qe) {
@@ -2720,7 +2815,7 @@ static __attribute__((noinline)) uint8_t *rot_walk24as(uint8_t *dp, uint8_t *de,
             } else
                 for (; q < qe; q++) {
                     const uint32_t v_ = b2 + bd[*q];
-                    *q = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+                    *q = inv[blend_565(v_)];
                 }
         }
         dp += n;
@@ -2788,7 +2883,7 @@ static __attribute__((noinline)) uint8_t *rot_walk24ja(uint8_t *dp, uint8_t *de,
             if (am && am->ok[s2]) *dp = am->m[(s2 << 8) | *dp];
             else {
                 const uint32_t v_ = bs[s2] + bd[*dp];
-                *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+                *dp = inv[blend_565(v_)];
                 if (am && ++am->miss[s2] >= 64) am_row(am, (int)s2);
             }
         }
@@ -2880,7 +2975,7 @@ static uint8_t *rk_canvas;
 #define xs (ba->xs)
 #define ys (ba->ys)
 #define rot (ba->rot)
-static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, int h, int tx, int ty, const double *uv,
+static UT_HOT __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, int h, int tx, int ty, const double *uv,
                         const BlitArgs *restrict ba, int mode, const uint8_t *lut, uint8_t fixed, int a256) {
     RotXf *q;
     int iu0, iu1, iv0, iv1, iox, ioy, c0, c1, r0, r1, r, c, nrow, have_c = 0, ax = 0, ax_hr = -1;
@@ -3318,11 +3413,11 @@ static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, in
                         if (opq) { AX_LOOP(*dp_ = map[p]) }
                         else if (mode == MODE_ALPHA) {
                             AX_LOOP({ uint32_t v_ = bs[lt[p]] + bd[*dp_];
-                                      *dp_ = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)]; })
+                                      *dp_ = inv[blend_565(v_)]; })
                         } else {
                             const uint32_t fs = bs[fixed];
                             AX_LOOP({ uint32_t v_ = fs + bd[*dp_];
-                                      *dp_ = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)]; })
+                                      *dp_ = inv[blend_565(v_)]; })
                         }
 #undef AX_LOOP
                     }
@@ -3391,7 +3486,7 @@ static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, in
                             p = src[iv * w + iu];
                             if (p) {
                                 const uint32_t v_ = bs[blt[p]] + bd[*dp];
-                                *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+                                *dp = inv[blend_565(v_)];
                             }
                         }
                         dp++;
@@ -3402,11 +3497,11 @@ static __attribute__((noinline)) int blit_rot_walk(const uint8_t *pix, int w, in
 #else
                 else if (mode == MODE_ALPHA) {
                     ROT_PX24({ uint32_t v_ = bs[lt[p]] + bd[*dp];
-                               *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)]; })
+                               *dp = inv[blend_565(v_)]; })
                 } else {
                     const uint32_t fs = bs[fixed];
                     ROT_PX24({ uint32_t v_ = fs + bd[*dp];
-                               *dp = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)]; })
+                               *dp = inv[blend_565(v_)]; })
                 }
 #endif
 #undef ROT_PX24
@@ -3703,14 +3798,14 @@ static void rk_draw(const RotKeep *e, int dx, int dy, int mode, const uint8_t *l
         case MODE_ALPHA:
             for (k = 0; k < n; k++) {
                 const uint32_t v_ = bs[lut ? lut[s2[k]] : s2[k]] + bd[d[k]];
-                d[k] = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+                d[k] = inv[blend_565(v_)];
             }
             break;
         default: {
             const uint32_t fs = bs[fixed];
             for (k = 0; k < n; k++) {
                 const uint32_t v_ = fs + bd[d[k]];
-                d[k] = inv[((v_ >> 25) << 11) | (((v_ >> 13) & 63) << 5) | ((v_ >> 3) & 31)];
+                d[k] = inv[blend_565(v_)];
             }
         }
         }
@@ -4089,7 +4184,7 @@ static inline int turn_whole360(double rot) {
  * cannot see that through the branches */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
-static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const BlitArgs *restrict ba) {
+static UT_HOT void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const BlitArgs *restrict ba) {
     /* the parameters are read where they are used: local copies made the 387 program store and load all twelve
      * doubles at the start of every blit */
 #define rl (ba->rl)
@@ -4512,8 +4607,11 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                 return;
             }
         }
-        /* (the contiguous rows below blend whether or not alpha is dithered elsewhere) */
-        if (mode == MODE_ALPHA) am = am_get(a256, (long)n * (r1 - r0));
+        /* A dithered scaled blit or a dithered run never consults an alpha
+         * map. Leave the two 64 KB maps for pixels that really blend.
+         * Contiguous rows without a run list still blend at every quality. */
+        if (mode == MODE_ALPHA && (!DITHER_ALPHA || (contiguous && !(g_runs && !opaque))))
+            am = am_get(a256, (long)n * (r1 - r0));
         if (contiguous && mode == MODE_ALPHA && am && am->nok == 256 && !lut && !(g_runs && !opaque)) {
             /* an alpha blit through a complete map (Hotland's lava: ~1700 rows of 20 pixels a frame): the rows of the
              * loop below without its tests and multiplications on each - the same calls on the same pixels */
@@ -4604,7 +4702,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                             const uint8_t *inv = G.inv565;
                             for (q = 0; q < m; q++) {
                                 uint32_t vv = bs[lut ? lut[s2[q]] : s2[q]] + bd[d2[q]];
-                                d2[q] = inv[((vv >> 25) << 11) | (((vv >> 13) & 63) << 5) | ((vv >> 3) & 31)];
+                                d2[q] = inv[blend_565(vv)];
                             }
                         }
                         break;
@@ -4656,7 +4754,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                             uint8_t p = sp[k];
                             if (p) {
                                 uint32_t v = bs[lut[p]] + bd[dst[k]];
-                                dst[k] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                                dst[k] = inv[blend_565(v)];
                             }
                         }
                     } else {
@@ -4664,7 +4762,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                             uint8_t p = sp[k];
                             if (p) {
                                 uint32_t v = bs[p] + bd[dst[k]];
-                                dst[k] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                                dst[k] = inv[blend_565(v)];
                             }
                         }
                     }
@@ -4749,6 +4847,22 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                 bs = bl_s; bd = bl_d;
                 if (am) {
                     const uint8_t *m = am->m;
+                    if (am->nok == 256) {
+                        if (lut) {
+                            #pragma GCC unroll 4
+                            for (k = 0; k < n; k++) {
+                                const unsigned p = src[cm[k]];
+                                if (p) dst[k] = m[((unsigned)lut[p] << 8) | dst[k]];
+                            }
+                        } else {
+                            #pragma GCC unroll 4
+                            for (k = 0; k < n; k++) {
+                                const unsigned p = src[cm[k]];
+                                if (p) dst[k] = m[(p << 8) | dst[k]];
+                            }
+                        }
+                        break;
+                    }
                     for (k = 0; k < n; k++) {
                         unsigned p = src[cm[k]];
                         if (!p) continue;
@@ -4765,7 +4879,7 @@ static void blit_image_q(const uint8_t *pix, int w, int h, int tx, int ty, const
                     uint8_t p = src[cm[k]];
                     if (p) {
                         uint32_t v = bs[lut ? lut[p] : p] + bd[dst[k]];
-                        dst[k] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                        dst[k] = inv[blend_565(v)];
                     }
                 }
                 break;
@@ -5977,6 +6091,38 @@ static inline const uint8_t *cap_row(const BlitCap *k, int r) {
  * in the innermost loops; made at the first use, through a pointer, they cost asr255d 7.7 ms, the default game's) */
 #define WALL_W 640
 static int16_t wc_cu[3][WALL_W];
+/* The final wall with dithered alpha: three copies of one source row, spaced 60 texels apart.
+ * Check the captured columns, including clamping, before replacing the separate hole pass.
+ * The 1/2 screen door visits every second column, advancing by twice the column step. */
+static int __attribute__((noinline)) wall_three(BlitCap *const *ks, int c0, int c1, int r0, int r1) {
+    const BlitCap *k = ks[0];
+    const uint8_t *lut = k->lut;
+    int j, r, c, u0 = wc_cu[0][0], step;
+    if (c1 - c0 < 2 || !lut || r0 < k->r0 || r1 > k->r1) return 0;
+    for (j = 1; j < 3; j++) {
+        const BlitCap *b = ks[j];
+        if (b->pix != k->pix || b->w != k->w || b->ty != k->ty || b->iv0 != k->iv0 || b->iv1 != k->iv1 ||
+            b->r0 != k->r0 || b->r1 < r1 || b->vf0 != k->vf0 || b->dvf != k->dvf) return 0;
+    }
+    step = wc_cu[0][1] - u0;
+    if (step < -2 || step > 2 || !step) return 0;
+    for (c = 0; c < c1 - c0; c++) {
+        const int u = u0 + c * step;
+        if (u < 120 || wc_cu[0][c] != u || wc_cu[1][c] != u - 60 || wc_cu[2][c] != u - 120) return 0;
+    }
+    for (r = r0; r < r1; r++) {
+        const uint8_t *const row = cap_row(k, r);
+        uint8_t *const d = T.pix + r * T.w;
+        int skip = (c0 ^ r) & 1;
+        int u = u0 + skip * step;
+        #pragma GCC unroll 4
+        for (c = c0 + skip; c < c1; c += 2, u += step * 2) {
+            uint8_t p = row[u];
+            if (p || (p = row[u - 60]) || (p = row[u - 120])) d[c] = lut[p];
+        }
+    }
+    return 1;
+}
 static void wall_comp(BlitCap *const *ks, int nk, int c0, int c1, int r0, int r1) {
     const BlitCap *k0 = ks[0];
     const int dith = k0->dith, thr = dith ? k0->a256 >> 4 : 16;
@@ -5990,6 +6136,7 @@ static void wall_comp(BlitCap *const *ks, int nk, int c0, int c1, int r0, int r1
     if (k0->mode == MODE_ALPHA && !dith) { blend_later(k0->a256); blend_need(); bs = bl_s; bd = bl_d; }
     for (j = 0; j < nk; j++)
         for (c = c0; c < c1; c++) wc_cu[j][c - c0] = (int16_t)(c >= ks[j]->c0 && c < ks[j]->c1 ? cap_cu(ks[j], c) : -1);
+    if (nk == 3 && dith && thr == 8 && wall_three(ks, c0, c1, r0, r1)) return;
     for (r = 0; r < 4; r++)
         for (c = 0; c < 4; c++) {
             for (d1 = 1; d1 <= 4 && !(bayer4[r][(c + d1) & 3] < thr); d1++) {}
@@ -6025,7 +6172,7 @@ static void wall_comp(BlitCap *const *ks, int nk, int c0, int c1, int r0, int r1
                     if (lut) p = lut[p];
                     if (bs) {
                         const uint32_t v = bs[p] + bd[d[c]];
-                        d[c] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                        d[c] = inv[blend_565(v)];
                     } else d[c] = p;
                 }
             while (nh > 0) {
@@ -6038,7 +6185,7 @@ static void wall_comp(BlitCap *const *ks, int nk, int c0, int c1, int r0, int r1
                 if (lut) p = lut[p];
                 if (bs) {
                     const uint32_t v = bs[p] + bd[d[c]];
-                    d[c] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                    d[c] = inv[blend_565(v)];
                 } else d[c] = p;
             }
         }
@@ -6086,6 +6233,22 @@ static int wall_lite2(int spr, double sub, const BlitArgs *b, int c0, int c1, in
     for (c = c0; c < c1; c++) wl_cu[c] = (int16_t)cap_cu(&k, c);
     gfx_flush();
     PROF_PUSH(P_BLIT);
+    /* The common unclipped 320-wide battle band covers ten columns. */
+    if (lut && !((r0 | r1) & 1) && c1 - c0 == 10) {
+        const int16_t *const u = wl_cu + c0;
+        const int pitch = T.w;
+        for (r = r0; r < r1; r += 2) {
+            const uint8_t *rp = cap_row(&k, r);
+            uint8_t *d = T.pix + r * pitch + c0;
+            #pragma GCC unroll 10
+            for (c = 0; c < 10; c++) {
+                const uint8_t p = rp[u[c]];
+                if (p) d[c] = d[pitch + c] = lut[p];
+            }
+        }
+        PROF_POP();
+        return 1;
+    }
     for (r = r0; r < r1; ) {
         const uint8_t *rp = cap_row(&k, r);
         uint8_t *d = T.pix + r * T.w;
@@ -6327,6 +6490,94 @@ static void __attribute__((noinline)) wall_uni_row(WBand *q, WBand *const qe, in
         if (nh > 0 && q->nl > l0) wall_holes(q, s, r, d, nh, l0);
     }
 }
+/* A checkerboard shared by all bands of a side. Walk down each column, with the
+ * source rows of the current strip and the ones below it in a rolling table. */
+static int __attribute__((noinline)) wall_columns(const WBand *bb, int nb, int s, int ra, int end) {
+    const uint8_t *row[8][240];
+    int h, j, l, r, c;
+    const int pitch = T.w, n = end - ra;
+    uint8_t *const pix = T.pix;
+    /* Check every dependency before touching the destination. The six
+     * most recent strips fit in the eight slots, even after wraparound. */
+    if (n < 1 || n > 240) return 0;
+    for (h = 0; h < nb; h++) {
+        const WBand *q = bb + h;
+        if (q->nl > h + 1) return 0;
+        for (l = 0; l < q->nl; l++)
+            if (q->k[l] != bb[h - l].k[0]) return 0;
+    }
+    for (h = 0; h < nb; h++) {
+        const WBand *q = bb + h;
+        const BlitCap *k = q->k[0];
+        const uint8_t **cur = row[h & 7];
+        const uint32_t first = (uint32_t)k->vf0 + (uint32_t)(ra - k->r0) * (uint32_t)k->dvf;
+        const int v = ((int32_t)first >> 16) - 8192;
+        /* The fractional carry steps down at most one row, without a
+         * multiply per sample. Use cap_row for clamps, wrap or larger steps. */
+        const unsigned delta = ((first & 65535u) + (unsigned)(n - 1) * (unsigned)k->dvf) >> 16;
+        if ((unsigned)k->dvf <= 65536 && v >= k->iv0 && v + (int)delta <= k->iv1 && v + (int)delta < 24576) {
+            unsigned step = (unsigned)k->dvf, frac = first & 65535;
+            const uint8_t *src = k->pix + (v - k->ty) * k->w;
+            for (r = 0; r < n; r++) {
+                cur[r] = src;
+                frac += step;
+                if (frac >= 65536) { src += k->w; frac -= 65536; }
+            }
+        } else {
+            for (r = 0; r < n; r++) cur[r] = cap_row(k, ra + r);
+        }
+        for (c = q->c0; c < q->c1; c++) {
+            const int u0 = wh_cu[0][c];
+            int pos, nh = 0;
+            r = (c ^ ra) & 1;
+            pos = (ra + r) * pitch + c;
+            /* The first two visible strips resolve nearly all pixels. Keep
+             * the rows that need a deeper layer out of the inner loop. */
+            for (l = 1; l < q->nl && wh_cu[l][c] < 0; l++) {}
+            if (l == q->nl && q->lo < 1) {
+                #pragma GCC unroll 4
+                for (; r < n; r += 2, pos += 2 * pitch) {
+                    const uint8_t p = cur[r][u0];
+                    if (p) pix[pos] = wall_lt[p];
+                }
+                continue;
+            }
+            {
+                const uint8_t **lower = l < q->nl ? row[(h - l) & 7] : cur;
+                const int u1 = l < q->nl ? wh_cu[l][c] : u0;
+                #pragma GCC unroll 4
+                for (; r < n; r += 2, pos += 2 * pitch) {
+                    uint8_t p = cur[r][u0];
+                    if (p || (p = lower[r][u1])) pix[pos] = wall_lt[p];
+                    else wh_holes[nh++] = (int16_t)r;
+                }
+            }
+            for (l++; l < q->nl && nh; l++) {
+                const int u = wh_cu[l][c];
+                const uint8_t **lower = row[(h - l) & 7];
+                int i, m = 0;
+                if (u < 0) continue;
+                for (i = 0; i < nh; i++) {
+                    const int y = wh_holes[i], p = lower[y][u];
+                    if (p) pix[(ra + y) * pitch + c] = wall_lt[p];
+                    else wh_holes[m++] = (int16_t)y;
+                }
+                nh = m;
+            }
+            if (q->lo > 0) while (nh) {
+                uint8_t p = 0;
+                r = ra + wh_holes[--nh];
+                for (j = q->lo; j >= 1 && !p; j--) {
+                    const BlitCap *b = &ws[s][j].k;
+                    if (ws[s][j].stamp == wh.stamp && c >= b->c0 && c < b->c1 && r >= b->r0 && r < b->r1)
+                        p = cap_row(b, r)[cap_cu(b, c)];
+                }
+                if (p) pix[r * pitch + c] = wall_lt[p];
+            }
+        }
+    }
+    return 1;
+}
 static void wall_side(int s) {
     WallStrip (*const wss)[64] = ws;
     WBand bb[WH_MAX], *q;
@@ -6411,6 +6662,7 @@ static void wall_side(int s) {
             if (!(q->r0 == rmin && q->r1 == rmax && q->ra == rmin && q->rn == rmax - rmin && q->cov[0] == 2)) uni = 0;
             q->l1ok = (uint8_t)(q->nl > 1 && q->cov[1] == 2 && q->k[1]->r0 <= rmin && q->k[1]->r1 >= rmax);
         }
+        if (uni && thr == 8 && wall_columns(bb, nb, s, rmin, rmax)) return;
         for (r = rmin; r < rmax; r++) {
             const int ph = r & 3, sp = st[ph];
             uint8_t *const d = T.pix + r * T.w;
@@ -6474,7 +6726,7 @@ static void wall_side(int s) {
                         if (lut) p = lut[p];
                         {
                             const uint32_t v = bs[p] + bd[d[c]];
-                            d[c] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                            d[c] = inv[blend_565(v)];
                         }
                     }
                 } else if (lut) {
@@ -6510,7 +6762,7 @@ static void wall_side(int s) {
                     if (lut) p = lut[p];
                     if (bs) {
                         const uint32_t v = bs[p] + bd[d[cc]];
-                        d[cc] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                        d[cc] = inv[blend_565(v)];
                     } else d[cc] = p;
                 }
                 nh = m;
@@ -6528,7 +6780,7 @@ static void wall_side(int s) {
                     if (lut) p = lut[p];
                     if (bs) {
                         const uint32_t v = bs[p] + bd[d[c]];
-                        d[c] = inv[((v >> 25) << 11) | (((v >> 13) & 63) << 5) | ((v >> 3) & 31)];
+                        d[c] = inv[blend_565(v)];
                     } else d[c] = p;
                 }
         }

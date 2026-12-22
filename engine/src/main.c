@@ -27,7 +27,13 @@ void input_load_script(const char *path);
  * before that happens, the caches give back their least recently used items, until the free memory (pages the
  * host has not handed out, plus what malloc holds unused) is MEM_GUARD_KB again.  Only what is kept in memory
  * changes, never what is drawn or played (an image given back is read again when it is needed). */
+#ifdef UT_COMPACT
+/* With a swap file the physical free count often reads zero. Evicting a
+ * full 384 KB then drops hot code pages and forces repeated disk reads. */
+#define MEM_GUARD_KB 96
+#else
 #define MEM_GUARD_KB 384
+#endif
 unsigned long g_st_memguard, g_st_memguard_n;   /* debug: bytes the guard had the caches give back, times */
 /* What the guard sees is the DPMI host's free memory alone (one cheap call): malloc never gives memory back to the
  * host, and asking malloc for its free space (mallinfo) walks the whole heap, ~300 ms on a 386 with a thousand
@@ -689,6 +695,8 @@ int main(int argc, char **argv) {
     char path[300];
     uint32_t next_tick, last_fps_t, fps_frames = 0;
     uint32_t t_a, t_b, t_c, t_d, st_step = 0, st_draw = 0, st_pres = 0, st_n = 0, t_start;
+    uint32_t last_present = 0;
+    int catchup = 0;
     int skip_draw = 0, skipped = 0, fight_skip = 0, tick_rem = 0, tick_ms = 33;
     int32_t pace_lag = 0;
     uint32_t t_end = 0;
@@ -738,6 +746,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-sound")) { g_plat.nosound = 0; opt_sound = 1; }
         else if (!strcmp(argv[i], "-nolfb")) g_plat.nolfb = 1;
         else if (!strcmp(argv[i], "-fast")) opt_fast = 1;
+        else if (!strcmp(argv[i], "-catchup")) catchup = 1;
         else if (!strcmp(argv[i], "-lores")) opt_lores_set = 1;
         else if (!strcmp(argv[i], "-nolores")) opt_lores_set = 0;
         else if (!strcmp(argv[i], "-seed") && i + 1 < argc) { extern uint32_t g_fixed_seed; g_fixed_seed = (uint32_t)atoi(argv[++i]); }
@@ -973,6 +982,9 @@ int main(int argc, char **argv) {
     if (g_text_still < 0 || g_text_still > 2) g_text_still = 0;
     if (g_text_fast < 0 || g_text_fast > 2) g_text_fast = 0;
     if (g_snow_simple < 0 || g_snow_simple > 2) g_snow_simple = 0;
+#ifdef UT_COMPACT
+    if (!opt_profile) opt_profile = "fast";
+#endif
     mem_note("start");
     sprintf(path, "%sGAME.DAT", g_data_dir);
     if (!game_load(path)) {
@@ -1044,22 +1056,29 @@ int main(int argc, char **argv) {
         extern void audio_set_budget(size_t b);
         unsigned long fr = plat_mem_free();
         size_t gb, sb, cb;
+#ifdef UT_COMPACT
+        /* Bound the caches even when a DPMI host counts virtual memory as free. */
+        cb = 160u * 1024;
+        gb = 384u * 1024;
+        sb = 96u * 1024;
+#else
         long avail;
         /* byte code is loaded from GAME.DAT as it is run and kept up to this much: a room needs
          * 50-250 KB, a long session with all of its dialogue code about 1 MB */
         cb = fr / 12;
         if (cb < 256u * 1024) cb = 256u * 1024;
         if (cb > 1536u * 1024) cb = 1536u * 1024;
-        if (opt_codecache >= 0) cb = (size_t)opt_codecache * 1024;
-        code_set_budget(cb);
         /* leave room for instances, strings and the ds_maps the game builds at startup */
-        avail = (long)fr - 2304l * 1024 - (long)cb;
+        avail = (long)fr - 2304l * 1024 - (opt_codecache >= 0 ? (long)opt_codecache * 1024 : (long)cb);
         if (avail < 2l * 1024 * 1024) avail = 2l * 1024 * 1024;
         gb = (size_t)(avail * 0.65);
         sb = (size_t)(avail * 0.20);
         if (gb > 10u * 1024 * 1024) gb = 10u * 1024 * 1024;
         if (sb > 3u * 1024 * 1024) sb = 3u * 1024 * 1024;
         if (sb < 512u * 1024) sb = 512u * 1024;
+#endif
+        if (opt_codecache >= 0) cb = (size_t)opt_codecache * 1024;
+        code_set_budget(cb);
         if (opt_gfxcache >= 0) gb = (size_t)opt_gfxcache * 1024;
         gfx_set_budget(gb);
         audio_set_budget(sb);
@@ -1171,8 +1190,13 @@ int main(int argc, char **argv) {
             if (g_motion && !fight_skip) {
                 /* even: strictly 1 of every pace_n frames */
                 if (!pace_draw_even()) skip_draw = 1;
-            } else if (skipped < (fight_skip ? FIGHT_SKIP : opt_maxskip) && pace_lag > tick_ms)
+            } else if (skipped < (fight_skip ? FIGHT_SKIP : opt_maxskip) && pace_lag > tick_ms) {
                 skip_draw = 1;
+                /* PLAY4: limit time spent on unseen steps after a slow draw.
+                 * The Flowey fight and explicit -skip keep their own rules. */
+                if (catchup && !fight_skip && !opt_skip_user && skipped && t_a - last_present >= 42u)
+                    skip_draw = 0;
+            }
         }
         if (opt_forceskip > 1 && g_frame % opt_forceskip) skip_draw = 1;
         if ((int)g_frame < opt_skipuntil) skip_draw = 1;
@@ -1213,7 +1237,10 @@ int main(int argc, char **argv) {
         st_draw += t_c - t_b;
         st_pres += t_d - t_c;
         st_n++;
-        if (!skip_draw) st_drawn++;
+        if (!skip_draw) {
+            st_drawn++;
+            last_present = t_d;
+        }
         if (opt_dump && g_frame % opt_dump == 0 && (int)g_frame >= opt_dumpfrom && !skip_draw) dump_frame();
         if (opt_fhash && g_frame % opt_fhash == 0 && !skip_draw) frame_hash();
         if ((int)g_frame == opt_f11test) {
@@ -1308,7 +1335,14 @@ int main(int argc, char **argv) {
              * rather than drawn again at once: there the game's speed comes first) */
             if ((int32_t)(plat_time_ms() - next_tick) > (fight_skip ? FIGHT_SKIP + 3 : 4) * 1000 / speed)
             {
-                next_tick = plat_time_ms() - (fight_skip ? (FIGHT_SKIP + 2) * 1000 / speed : 0);
+                int debt = 0;
+                if (fight_skip) debt = (FIGHT_SKIP + 2) * 1000 / speed;
+                /* When drawing itself takes over five ticks, dropping all
+                 * debt forces another expensive draw immediately. Keep two
+                 * ticks to catch up, except after loading or changing rooms. */
+                else if (catchup && !opt_skip_user && !g_motion && R.index == pace_rm0 &&
+                         g_st_loads + g_st_tcbuilds + g_io[2].n == pace_ld0) debt = 2 * tick_ms;
+                next_tick = plat_time_ms() - debt;
                 pace_dropped = 1;           /* (the game fell behind its time) */
             }
             while ((int32_t)(plat_time_ms() - next_tick) < 0) plat_idle();

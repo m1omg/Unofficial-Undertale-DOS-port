@@ -1,0 +1,40 @@
+PCem CPU,RAM MiB,VGA,Sound Blaster 16,Scene,Window,First frame,Stop (exclusive),Displayed FPS,Steps per second,95th percentile gap (ms),Longest gap (ms)
+486DX2-66,4,13h,on,Glyde,Room entry,960,1010,13.9,14.8,71,1658
+486DX2-66,4,13h,on,Glyde,Play,1010,1350,23.8,28.1,78,281
+486DX2-66,4,13h,on,Glyde,Attack,1190,1350,21.7,29.2,84,166
+486DX2-66,4,13h,on,Flowey,Room entry,510,560,6.4,11.9,1141,1489
+486DX2-66,4,13h,on,Flowey,Play,560,900,19.9,26.7,80,1319
+486DX2-66,4,13h,on,Flowey,Last 100 frames,800,900,26.5,29.7,67,85
+486DX2-66,4,13h,on,Snowdin standing,Room entry,510,560,10.9,11.5,100,2085
+486DX2-66,4,13h,on,Snowdin standing,Play,560,900,30.3,30.3,34,44
+386DX-40 + 387,4,13h,on,Snowdin standing,Room entry,510,560,5.4,6.9,1025,4335
+386DX-40 + 387,4,13h,on,Snowdin standing,Play,560,900,30.0,30.3,37,91
+486DX2-66,4,13h,on,Snowdin town,Room entry,510,560,11.3,11.8,78,2124
+486DX2-66,4,13h,on,Snowdin town,Play,560,900,27.7,28.6,41,709
+386DX-40 + 387,4,13h,on,Snowdin town,Room entry,510,560,5.8,7.1,323,4250
+386DX-40 + 387,4,13h,on,Snowdin town,Play,560,900,12.2,22.6,163,1302
+386DX-40 (no 387),4,13h,off,Glyde,Room entry,960,1010,4.7,10.2,431,2779
+386DX-40 (no 387),4,13h,off,Glyde,Play,1010,1350,7.3,20.2,258,494
+386DX-40 (no 387),4,13h,off,Glyde,Attack,1190,1350,5.5,16.8,258,301
+386DX-40 (no 387),4,13h,on,Glyde,Room entry,960,1010,3.0,7.5,3190,3190
+386DX-40 (no 387),4,13h,on,Glyde,Play,1010,1350,6.4,15.8,297,574
+386DX-40 (no 387),4,13h,on,Glyde,Attack,1190,1350,5.1,11.5,300,574
+386DX-40 (no 387),4,13h,off,Toriel,Room entry,960,1010,7.8,11.1,325,2687
+386DX-40 (no 387),4,13h,off,Toriel,Play,1010,1350,16.7,25.3,154,472
+386DX-40 (no 387),4,13h,off,Toriel,Attack,1190,1350,9.6,23.5,200,472
+386DX-40 (no 387),4,13h,on,Toriel,Room entry,960,1010,6.9,9.5,496,3015
+386DX-40 (no 387),4,13h,on,Toriel,Play,1010,1350,14.7,24.3,169,500
+386DX-40 (no 387),4,13h,on,Toriel,Attack,1190,1350,9.7,22.5,193,223
+386DX-40 (no 387),4,13h,off,Asriel tunnel,Room entry,960,1010,1.6,3.8,2435,7677
+386DX-40 (no 387),4,13h,off,Asriel tunnel,Play,1680,1830,5.2,19.0,202,206
+386DX-40 (no 387),4,13h,on,Flowey,Room entry,510,560,0.7,5.5,4742,4742
+386DX-40 (no 387),4,13h,on,Flowey,Play,560,900,6.3,17.3,609,2485
+386DX-40 (no 387),4,13h,on,Flowey,Last 100 frames,800,900,2.2,21.7,623,623
+386DX-40 (no 387),4,13h,off,Snowdin standing,Room entry,510,560,6.4,6.8,373,4519
+386DX-40 (no 387),4,13h,off,Snowdin standing,Play,560,900,30.3,30.3,37,38
+386DX-40 (no 387),4,13h,on,Snowdin standing,Room entry,510,560,5.0,6.4,1326,4608
+386DX-40 (no 387),4,13h,on,Snowdin standing,Play,560,900,27.3,30.3,57,91
+386DX-40 (no 387),4,13h,on,Snowdin town,Room entry,510,560,5.0,6.4,1327,4599
+386DX-40 (no 387),4,13h,on,Snowdin town,Play,560,900,11.5,23.8,127,1760
+386DX-40 (no 387),4,13h,off,Snowdin town,Room entry,510,560,6.4,6.8,361,4525
+386DX-40 (no 387),4,13h,off,Snowdin town,Play,560,900,13.0,25.0,126,1532

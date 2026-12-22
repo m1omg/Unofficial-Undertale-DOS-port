@@ -97,10 +97,20 @@ int game_load(const char *path) {
     r.p = p;
     n = ru32(&r);
     G.nstr = n;
+    /* On DOS a pointer fits the 32-bit file offset it replaces. The string
+     * blob and its directory remain resident for the same lifetime. */
+#if UINTPTR_MAX == UINT32_MAX
+    G.str = (GMStr **)(p + 4);
+#else
     G.str = (GMStr **)xmalloc(sizeof(GMStr *) * n);
+#endif
     {
         const uint8_t *blob = p + 4 + 4 * n;
-        for (i = 0; i < n; i++) G.str[i] = (GMStr *)(blob + ((const uint32_t *)(p + 4))[i]);
+        for (i = 0; i < n; i++) {
+            uint32_t off;
+            memcpy(&off, p + 4 + 4 * i, sizeof off);
+            G.str[i] = (GMStr *)(blob + off);
+        }
     }
 
     mem_note("strings");

@@ -20,6 +20,17 @@ while p < len(toc):
 extra = dict(a.split('=', 1) for a in sys.argv[4:])
 extra = {k.encode(): open(v, 'rb').read() for k, v in extra.items()}
 payload = {f: open(os.path.join(sys.argv[3], f), 'rb').read() for f in os.listdir(sys.argv[3])}
+# 6.46.1 has seven DOS entries. Only add the three new ones when also
+# updating the installer's file list. Copy the platform's separator and type.
+if b'ut_dos_installer' in extra:
+    names = {e[5] for e in entries}
+    for new, old in [('UT4FPU.EXE', 'UNDERTAL.EXE'), ('UT4NOFPU.EXE', 'UTNOFPU.EXE'), ('PLAY4.BAT', 'PLAY.BAT')]:
+        if new not in payload:
+            continue
+        original = next(e for e in entries if e[5].replace(b'\\', b'/') == b'dos-files/' + old.encode())
+        name = original[5][:-len(old)] + new.encode()
+        if name not in names:
+            entries.append([0, 0, 0, 1, original[4], name])
 out = bytearray(); newtoc = []; replaced = []
 for off, clen, ulen, cflag, tc, name in entries:
     n = name.decode('utf-8')

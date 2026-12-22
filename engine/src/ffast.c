@@ -72,7 +72,6 @@ extern uint32_t g_frame;
 /* gfx.c */
 const uint8_t *gfx_ffast_tint(uint32_t col);
 void gfx_ffast_charge(long bytes);
-size_t gfx_budget_bytes(void);
 
 /* ------------------------------------------------------------ integer views of doubles */
 /* v * 2^16, truncated toward zero, for |v| < 2^15; 0 = cannot (too big, inf, nan) */
@@ -174,18 +173,12 @@ void ffast_flush(void) {
     dd_rp = NULL;
     dd_rpcap = 0;
 }
-/* The cache's size: the same on every PC with 8 MB or more (the graphics budget is then 1.3 MB or
- * more, and the full-size images are needed only to make new copies), so which sprites are drawn
- * from copies, and the picture, do not depend on the memory.  Smaller budgets get a smaller share. */
+/* An eviction can switch a sprite from a quantised copy to an exact
+ * blit. Use the same cap on every machine, even if the general graphics
+ * budget shrinks mid-fight. Copies are allocated only as needed. */
 #define CACHE_KB 768
 /* a copy's header as counted (its size in memory differs between 16-, 32- and 64-bit programs) */
 #define XENT_ACCT 100
-static uint32_t cache_cap(void) {
-    size_t b = gfx_budget_bytes() / 5 * 3;
-    if (b > CACHE_KB * 1024u) b = CACHE_KB * 1024u;
-    if (b < 128u * 1024) b = 128u * 1024;
-    return (uint32_t)b;
-}
 
 /* A copy is made only for a transform asked for twice within 64 frames: what changes every frame
  * (the TV's static jitters in size, a vine grows) is drawn exactly and does not push out the
@@ -220,7 +213,7 @@ static void insert(XEnt *e) {
      * body is drawn on a few frames only (the composite copies it back on the others), while what
      * passes by (the vines of an attack, each at its own angle) is drawn every frame and would push
      * the body's copies out, each one an image to read and unpack again */
-    while (ent_n && ent_bytes + e->acct > cache_cap()) {
+    while (ent_n && ent_bytes + e->acct > CACHE_KB * 1024u) {
         XEnt *v = lru.lprev;
         /* (Lite: the body is drawn again only rarely - its copies are not kept back; the room goes to the images of
          * the TV and the bullets, which an 8 MB PC otherwise read from the disk again and again) */

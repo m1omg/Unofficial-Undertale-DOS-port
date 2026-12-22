@@ -24,8 +24,14 @@
 
 PlatOpts g_plat = {0, 0, 22050, 0, 0, 0, 0x220, 5, 1, 5, 2};
 
-/* keep the whole program in physical memory: ISRs touch our data */
+/* On compact builds let CWSDPMI page cold code and data. Lock the interrupt
+ * routines and everything they touch before installing the vectors. */
+#ifdef UT_COMPACT
+int _crt0_startup_flags = 0;
+#define LOCK_DATA(v) _go32_dpmi_lock_data((void *)&(v), sizeof(v))
+#else
 int _crt0_startup_flags = _CRT0_FLAG_LOCK_MEMORY;
+#endif
 
 /* ------------------------------------------------------------- big blocks: pages from the DPMI host
  * (2026-11-28) malloc never gives memory back to the DPMI host, and the game's big blocks - a room's tile list and
@@ -322,9 +328,8 @@ static int p16_now = 1;              /* VGA 640x480: look at the frame's colours
 static const uint8_t *pv_fb;         /* the last frame presented (-vramdump's EXPECT.PPM) */
 static int pv_w, pv_h, pv_pr, pv_osd;
 
-/* DJGPP reserves 512 KB of stack by default.  The deepest use measured (-stackcheck: playthrough,
- * battle, Snowdin) is 18 KB, since scripts run on the VM's own frame stack; 128 KB keeps a wide
- * margin and gives 384 KB back to a 4 MB PC. */
+/* Keep this in sync with stubedit's minstack in the Makefile. Scripts use a separate VM stack.
+ * The largest C stack use seen with -stackcheck in the battle tests was 29 KB. */
 unsigned int _stklen = 128 * 1024;
 
 static uint8_t *shadow[2];
@@ -347,39 +352,40 @@ static int last_w = -1;
 static uclock_t osd_until;      /* on-screen message visible until */
 static int osd_on;              /* message visible in the current present */
 
-/* do two rows differ?  `repe cmpsl` compares 32 bits per step and stops at the first difference -
- * about twice as fast as a load/xor loop on a 386 (DJGPP's memcmp is a byte loop) */
-/* the 4-byte words [*x0, *x1) of a row that hold every difference between a and b (len a multiple
- * of 4); 0 if none.  Only the changed part of a row needs to reach the card: on an ISA card a
- * byte costs about a microsecond, and a battle changes a few small areas of a still screen. */
-static int row_span(const uint8_t *a, const uint8_t *b, int len, int *x0, int *x1) {
-    const uint32_t *p = (const uint32_t *)a, *q = (const uint32_t *)b;
-    const void *s = a, *d = b;
-    int n = len >> 2, left, i, j;
-    /* the first difference with the string compare (most rows are unchanged: as row_differs) */
+/* Index of the first different 4-byte word, or n if all n words match.
+ * The count alone cannot distinguish equality from a change at the last
+ * word. Use the zero flag from the final comparison in both cases. */
+static inline int row_first(const void *a, const void *b, int n) {
+    int same, left = n;
     __asm__ __volatile__("cld\n\trepe cmpsl"
-                         : "=c"(left), "+S"(s), "+D"(d)
-                         : "0"(n)
-                         : "cc", "memory");
-    if (!left && (!n || ((const uint32_t *)s)[-1] == ((const uint32_t *)d)[-1])) return 0;
-    i = n - left - 1;
-    j = n;
-    while (j > i + 1 && p[j - 1] == q[j - 1]) j--;
+                         : "=@cce"(same), "+c"(left), "+S"(a), "+D"(b)
+                         : : "memory");
+    return same ? n : n - left - 1;
+}
+/* The 4-byte words [*x0, *x1) enclosing every difference. Rows are 320 or
+ * 640 bytes. Outside the span the shadow page already holds the right bytes. */
+static int row_span(const uint8_t *a, const uint8_t *b, int len, int *x0, int *x1) {
+    int n = len >> 2, i = row_first(a, b, n), left;
+    if (i == n) return 0;
+    /* Include the known mismatch at i. The backward compare must stop
+     * there or sooner. Restore forward string direction before returning. */
+    left = n - i;
+    a += len - 4;
+    b += len - 4;
+    __asm__ __volatile__("std\n\trepe cmpsl\n\tcld"
+                         : "+c"(left), "+S"(a), "+D"(b) : : "cc", "memory");
     *x0 = i * 4;
-    *x1 = j * 4;
+    *x1 = (i + left + 1) * 4;
     return 1;
 }
 static int row_differs(const void *a, const void *b, int len) {
-    int left;
-    const void *s = a, *d = b;
-    int n = len >> 2;
-    __asm__ __volatile__("cld\n\trepe cmpsl"
-                         : "=c"(left), "+S"(s), "+D"(d)
-                         : "0"(n)
-                         : "cc", "memory");
-    /* the last compared pair decides when the count ran out */
-    if (left) return 1;
-    return n && ((const uint32_t *)s)[-1] != ((const uint32_t *)d)[-1];
+    return row_first(a, b, len >> 2) != (len >> 2);
+}
+static inline void shadow_span(uint8_t *d, const uint8_t *s, int x0, int x1) {
+    unsigned n = (x1 - x0) >> 2;
+    d += x0;
+    s += x0;
+    __asm__ __volatile__("cld\n\trep movsl" : "+c"(n), "+D"(d), "+S"(s) : : "memory");
 }
 
 const char *plat_name(void) {
@@ -1080,6 +1086,35 @@ static void osd_row(uint8_t *row, int y, int W) {
     }
 }
 
+/* Split one 320-pixel row into four VGA planes. Each pair of dwords contains
+ * 0,1,2,3 and 4,5,6,7. Exchanging AH and DL pairs 0,4 and 1,5 for two word
+ * stores. The upper halves give 2,6 and 3,7 the same way. All stores are to
+ * the staging planes in RAM. The transfers to the card are unchanged. */
+static void split_planes(int row, const uint8_t *src, int x0, int x1) {
+    uint8_t *dst = planes[0] + row * 80;
+    int x;
+    /* 32 pixels per iteration. Rounding the edges out is safe here: these
+     * are complete 320-byte shadow rows and only the requested span is sent. */
+    for (x = (x0 & ~31) >> 2; 4 * x < x1; x += 8) {
+#define PLANE_PAIR(S, D) \
+        "movl " #S "(%0,%1,4), %%eax\n\t" \
+        "movl " #S "+4(%0,%1,4), %%edx\n\t" \
+        "xchgb %%ah, %%dl\n\t" \
+        "movw %%ax, " #D "(%2,%1)\n\t" \
+        "movw %%dx, " #D "+%c3(%2,%1)\n\t" \
+        "shrl $16, %%eax\n\t" \
+        "shrl $16, %%edx\n\t" \
+        "xchgb %%ah, %%dl\n\t" \
+        "movw %%ax, " #D "+%c4(%2,%1)\n\t" \
+        "movw %%dx, " #D "+%c5(%2,%1)\n\t"
+        __asm__ __volatile__(PLANE_PAIR(0, 0) PLANE_PAIR(8, 2) PLANE_PAIR(16, 4) PLANE_PAIR(24, 6)
+            : : "r"(src), "r"(x), "r"(dst), "i"(sizeof *planes),
+                "i"(2 * sizeof *planes), "i"(3 * sizeof *planes)
+            : "eax", "edx", "cc", "memory");
+#undef PLANE_PAIR
+    }
+}
+
 /* plat_present's copy for slow (ISA) cards, span_mode: the changed rows go in runs, and a run whose
  * changes stay in a narrow band of columns sends only that band (the same picture: checked by
  * -vramdump in every mode).  The 320-wide frame on a 640x480 screen keeps the plain copy. */
@@ -1104,19 +1139,8 @@ static void present_spans(int page, const uint8_t *fb, int w, uint8_t *sh, int f
                 if (dirty) {
                     if (x0 < ux0) ux0 = x0;
                     if (x1 > ux1) ux1 = x1;
-                    memcpy(d, s, 320);
+                    shadow_span(d, s, x0, x1);
                     if (osd_on) osd_row(d, y, 320);
-                    if (vid_mode == VID_MODEX) {
-                        const uint32_t *sd = (const uint32_t *)d;
-                        uint8_t *b0 = planes[0] + y * 80, *b1 = planes[1] + y * 80, *b2 = planes[2] + y * 80, *b3 = planes[3] + y * 80;
-                        for (x = 0; x < 80; x++) {
-                            uint32_t v = sd[x];
-                            b0[x] = (uint8_t)v;
-                            b1[x] = (uint8_t)(v >> 8);
-                            b2[x] = (uint8_t)(v >> 16);
-                            b3[x] = (uint8_t)(v >> 24);
-                        }
-                    }
                 }
             }
             if (dirty && run0 < 0) run0 = y;
@@ -1125,6 +1149,8 @@ static void present_spans(int page, const uint8_t *fb, int w, uint8_t *sh, int f
                 if (vid_mode == VID_MODEX) {
                     unsigned base = 0xA0000 + page * 19200u + run0 * 80;
                     int b0 = ux0 >> 2, nb = (ux1 - ux0) >> 2;
+                    for (r = run0; r < y; r++)
+                        split_planes(r, sh + r * 320, wide ? 0 : ux0, wide ? 320 : ux1);
                     for (p = 0; p < 4; p++) {
                         outportw(0x3C4, ((1 << p) << 8) | 0x02);
                         if (wide) movedata(_my_ds(), (unsigned)(planes[p] + run0 * 80), _dos_ds, base, (y - run0) * 80);
@@ -1151,7 +1177,7 @@ static void present_spans(int page, const uint8_t *fb, int w, uint8_t *sh, int f
                 if (dirty) {
                     if (x0 < ux0) ux0 = x0;
                     if (x1 > ux1) ux1 = x1;
-                    memcpy(d, s, 640);
+                    shadow_span(d, s, x0, x1);
                     if (osd_on) osd_row(d, y, 640);
                 }
             }
@@ -2270,7 +2296,7 @@ static void present_pring(const uint8_t *fb, int w, int h, int full) {
     flip_t = uclock();
 }
 static void present200(int page, const uint8_t *fb, int w, int h, uint8_t *sh, int full) {
-    int o, run0 = -1, ux0 = 320, ux1 = 0, x, p, r, y0 = 0, direct = 0;
+    int o, run0 = -1, ux0 = 320, ux1 = 0, p, r, y0 = 0, direct = 0;
     const uint8_t *map = NULL;
     if (ring_active()) { present200_ring(fb, w, h, full); return; }
     ega_ax = ega_ay = 0;
@@ -2290,19 +2316,8 @@ static void present200(int page, const uint8_t *fb, int w, int h, uint8_t *sh, i
             if (dirty) {
                 if (x0 < ux0) ux0 = x0;
                 if (x1 > ux1) ux1 = x1;
-                memcpy(d, s, 320);
+                shadow_span(d, s, x0, x1);
                 if (osd_on) osd_row(d, o, 320);
-                if (vid_mode == VID_MODEY) {
-                    const uint32_t *sd = (const uint32_t *)d;
-                    uint8_t *b0 = planes[0] + o * 80, *b1 = planes[1] + o * 80, *b2 = planes[2] + o * 80, *b3 = planes[3] + o * 80;
-                    for (x = 0; x < 80; x++) {
-                        uint32_t v = sd[x];
-                        b0[x] = (uint8_t)v;
-                        b1[x] = (uint8_t)(v >> 8);
-                        b2[x] = (uint8_t)(v >> 16);
-                        b3[x] = (uint8_t)(v >> 24);
-                    }
-                }
             }
         }
         if (dirty && run0 < 0) run0 = o;
@@ -2316,6 +2331,7 @@ static void present200(int page, const uint8_t *fb, int w, int h, uint8_t *sh, i
             } else if (vid_mode == VID_MODEY) {
                 unsigned base = 0xA0000 + page * plane_page + run0 * 80;
                 int b0 = a >> 2, nb = n >> 2;
+                for (r = run0; r < o; r++) split_planes(r, sh + r * 320, a, a + n);
                 for (p = 0; p < 4; p++) {
                     outportw(0x3C4, ((1 << p) << 8) | 0x02);
                     if (wide) movedata(_my_ds(), (unsigned)(planes[p] + run0 * 80), _dos_ds, base, (o - run0) * 80);
@@ -2373,7 +2389,7 @@ static void present_vga16(const uint8_t *fb, int w, uint8_t *sh, int full) {
             if (!full && sig == vsig[y] && !osd_band(y, 320) && !row_span(d, s, 320, &x0, &x1)) continue;
             if (full || sig != vsig[y] || osd_band(y, 320)) { x0 = 0; x1 = 320; }
             vsig[y] = sig;
-            memcpy(d, s, 320);
+            shadow_span(d, s, x0, x1);
             if (osd_on) osd_row(d, y, 320);
             if (sig) {
                 for (x = 0; x < 320; x++) rowbuf[2 * x] = rowbuf[2 * x + 1] = d[x];
@@ -2394,7 +2410,7 @@ static void present_vga16(const uint8_t *fb, int w, uint8_t *sh, int full) {
             int x0 = 0, x1 = 640;
             if (!full && !osd_band(y, 640) && !row_span(d, s, 640, &x0, &x1)) continue;
             if (full || osd_band(y, 640)) { x0 = 0; x1 = 640; }
-            memcpy(d, s, 640);
+            shadow_span(d, s, x0, x1);
             if (osd_on) osd_row(d, y, 640);
             ega_planes(d, y, x0 >> 3, (x1 + 7) >> 3, vga16_st[0][0], vga16_st[1][0], vga16_st[2][0], vga16_st[3][0]);
             vga16_send(y, 1, x0 >> 3, (x1 + 7) >> 3);
@@ -2543,17 +2559,7 @@ void plat_present(const uint8_t *fb, int w, int h, int flowey_low) {
                 if (dirty) {
                     memcpy(d, s, 320);
                     if (osd_on) osd_row(d, y, 320);
-                    if (vid_mode == VID_MODEX) {
-                        const uint32_t *sd = (const uint32_t *)d;
-                        uint8_t *b0 = planes[0] + y * 80, *b1 = planes[1] + y * 80, *b2 = planes[2] + y * 80, *b3 = planes[3] + y * 80;
-                        for (x = 0; x < 80; x++) {
-                            uint32_t v = sd[x];
-                            b0[x] = (uint8_t)v;
-                            b1[x] = (uint8_t)(v >> 8);
-                            b2[x] = (uint8_t)(v >> 16);
-                            b3[x] = (uint8_t)(v >> 24);
-                        }
-                    }
+                    if (vid_mode == VID_MODEX) split_planes(y, d, 0, 320);
                 }
             }
             if (dirty && run0 < 0) run0 = y;
@@ -3043,12 +3049,16 @@ static void kbc_fix(void) {
     if (ie) enable();
 }
 static void kb_install(void) {
+#ifdef UT_COMPACT
+    if (_go32_dpmi_lock_code(kb_isr, 1024) || LOCK_DATA(scan_u) || LOCK_DATA(e0_flag) || LOCK_DATA(e1_left))
+        fatal("Cannot lock keyboard interrupt");
+#endif
     kbc_fix();
     build_keymap();
     _go32_dpmi_get_protected_mode_interrupt_vector(9, &old_kb);
     new_kb.pm_offset = (unsigned long)kb_isr;
     new_kb.pm_selector = _go32_my_cs();
-    _go32_dpmi_allocate_iret_wrapper(&new_kb);
+    if (_go32_dpmi_allocate_iret_wrapper(&new_kb)) fatal("Cannot allocate keyboard interrupt wrapper");
     _go32_dpmi_set_protected_mode_interrupt_vector(9, &new_kb);
     kb_installed = 1;
 }
@@ -3238,7 +3248,12 @@ static void sb_pause(int p) {
     else dsp_write(p ? 0xD0 : 0xD4);
 }
 
-static void ring_silence_stale(void);
+#ifdef UT_COMPACT
+#define IRQ_HELPER static inline __attribute__((always_inline))
+#else
+#define IRQ_HELPER static
+#endif
+IRQ_HELPER void ring_silence_stale(void);
 static void sb_isr(void) {
     __asm__ __volatile__("cld");   /* the string copies below must not run backwards (iret restores it) */
     if (sb_16bit) inportb(sb_base + 0xF);
@@ -3296,7 +3311,7 @@ static void dma_program(void) {
 }
 
 /* current DMA playback position in frames */
-static uint32_t dma_pos(void) {
+IRQ_HELPER uint32_t dma_pos(void) {
     int lo, hi, count, count2;
     uint32_t bytes = (uint32_t)buf_frames * frame_bytes;
     if (!sb_16bit) {
@@ -3336,7 +3351,7 @@ static uint32_t dma_pos_main(void) {
  * queued sound (a slow room load), the card then plays silence - the sound pauses - instead of
  * going round the ring again and repeating old sound.  Skipped while plat_audio_submit writes.
  * (sb_lead <= half the ring, so a half played since the last interrupt holds no new sound.) */
-static void ring_silence_stale(void) {
+IRQ_HELPER void ring_silence_stale(void) {
     uint32_t play = dma_pos(), ahead = (write_pos + buf_frames - play) % buf_frames, a, n;
     if (ahead > (uint32_t)cur_lead + 1024) ahead = 0;  /* the card has passed everything written */
     /* not asked for sound since the last interrupt (half a ring ago, more than is ever queued):
@@ -3358,9 +3373,19 @@ static void ring_silence_stale(void) {
         uint32_t k = (uint32_t)buf_frames - a, bytes, o;
         if (k > n) k = n;
         bytes = k * frame_bytes;
+#ifdef UT_COMPACT
+        /* No calls into pageable libc from the interrupt. The ring is in
+         * conventional memory. Preserve ES for the DJGPP interrupt wrapper. */
+        o = dma_phys + a * frame_bytes;
+        __asm__ __volatile__("push %%es\n\tmovw %w3, %%es\n\trep stosb\n\tpop %%es"
+                             : "+D"(o), "+c"(bytes)
+                             : "a"(ring_quiet[0]), "r"(_dos_ds)
+                             : "memory");
+#else
         for (o = 0; o < bytes; o += sizeof ring_quiet)
             dosmemput(ring_quiet, bytes - o < sizeof ring_quiet ? bytes - o : sizeof ring_quiet,
                       dma_phys + a * frame_bytes + o);
+#endif
         a = (a + k) % buf_frames;
         n -= k;
     }
@@ -3372,6 +3397,22 @@ static int sb_init(void) {
     int paras, seg, sel;
     parse_blaster();
     if (!dsp_reset()) return 0;
+#ifdef UT_COMPACT
+    {
+        static int locked;
+        if (!locked) {
+            /* The wrapper locks its own code and stack. The DMA and silence
+             * helpers are inlined into the handler in this build. */
+            if (_go32_dpmi_lock_code(sb_isr, 2048) || LOCK_DATA(sb_base) || LOCK_DATA(sb_irq) ||
+                LOCK_DATA(sb_16bit) || LOCK_DATA(sb_on) || LOCK_DATA(in_submit) || LOCK_DATA(dma_ch) ||
+                LOCK_DATA(buf_frames) || LOCK_DATA(frame_bytes) || LOCK_DATA(dma_phys) || LOCK_DATA(write_pos) ||
+                LOCK_DATA(cur_lead) || LOCK_DATA(needed_calls) || LOCK_DATA(isr_seen_calls) ||
+                LOCK_DATA(sil_start) || LOCK_DATA(sil_dirty) || LOCK_DATA(ring_quiet) || LOCK_DATA(_dos_ds))
+                return 0;
+            locked = 1;
+        }
+    }
+#endif
     dsp_write(0xE1);
     maj = dsp_read();
     min = dsp_read();
@@ -3425,7 +3466,10 @@ static int sb_init(void) {
         _go32_dpmi_get_protected_mode_interrupt_vector(vec, &old_sb);
         new_sb.pm_offset = (unsigned long)sb_isr;
         new_sb.pm_selector = _go32_my_cs();
-        _go32_dpmi_allocate_iret_wrapper(&new_sb);
+        if (_go32_dpmi_allocate_iret_wrapper(&new_sb)) {
+            __dpmi_free_dos_memory(dos_sel);
+            return 0;
+        }
         _go32_dpmi_set_protected_mode_interrupt_vector(vec, &new_sb);
         if (sb_irq < 8) {
             sb_pic_was_masked = (inportb(0x21) >> sb_irq) & 1;

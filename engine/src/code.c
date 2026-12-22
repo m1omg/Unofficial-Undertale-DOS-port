@@ -13,6 +13,10 @@ static uint32_t cnam_off, cnam_size;
 static size_t code_bytes;            /* held by loaded pages */
 static size_t code_budget = 768u * 1024;
 static unsigned long st_loads, st_evicts;
+/* One bit per loaded page. Scan in page order so ties still pick the lowest
+ * page index, without visiting the whole directory for every eviction. */
+static uint32_t *resident;
+static int resident_words;
 
 void code_set_budget(size_t bytes) { code_budget = bytes; }
 /* main.c mem_guard: the budget down by what the guard had the cache give back (not below 128 KB) */
@@ -34,6 +38,8 @@ void code_load_tables(void) {
     if (size != 16 + (uint32_t)G.ncode * sizeof(CodeEnt) + (uint32_t)G.npages * 8) fatal("GAME.DAT: bad CODE section");
     G.code = (CodeEnt *)xmalloc(sizeof(CodeEnt) * (G.ncode + 1));
     game_read_into(G.code, off + 16, (uint32_t)G.ncode * sizeof(CodeEnt));
+    resident_words = (G.npages + 31) / 32;
+    resident = (uint32_t *)xcalloc(resident_words, sizeof *resident);
     G.page = (PageRef *)xmalloc(sizeof(PageRef) * (G.npages + 1));
     {
         uint32_t *dir = (uint32_t *)game_read(off + 16 + (uint32_t)G.ncode * sizeof(CodeEnt), (uint32_t)G.npages * 8);
@@ -61,6 +67,7 @@ static void page_free(CodePage *pg) {
         str_unref(s);
     }
     if (sizeof(GMStr *) != 4) free(pg->strs);
+    resident[pg->id >> 5] &= ~(1u << (pg->id & 31));
     G.page[pg->id].p = NULL;
     code_bytes -= pg->size;
     st_evicts++;
@@ -69,34 +76,28 @@ static void page_free(CodePage *pg) {
 
 /* make room: drop least recently used pages that are not running */
 static CodePage *loading;
-static void code_trim(void) {
-    while (code_bytes > code_budget) {
+static void code_trim(size_t target) {
+    while (code_bytes > target) {
         CodePage *best = NULL;
-        int i;
-        for (i = 0; i < G.npages; i++) {
-            CodePage *pg = G.page[i].p;
-            if (pg && pg != loading && (!best || (int32_t)(pg->stamp - best->stamp) < 0) && !vm_page_in_use(pg))
-                best = pg;
+        int word;
+        for (word = 0; word < resident_words; word++) {
+            uint32_t bits = resident[word];
+            while (bits) {
+                int i = word * 32 + __builtin_ctz(bits);
+                CodePage *pg = G.page[i].p;
+                bits &= bits - 1;
+                if (pg != loading && (!best || (int32_t)(pg->stamp - best->stamp) < 0) && !vm_page_in_use(pg))
+                    best = pg;
+            }
         }
         if (!best) break;
         page_free(best);
     }
 }
 
-/* main.c mem_guard: give back at least `bytes` of pages that are not running; what was freed */
 size_t code_release(size_t bytes) {
-    size_t before = code_bytes, target = code_bytes > bytes ? code_bytes - bytes : 0;
-    while (code_bytes > target) {
-        CodePage *best = NULL;
-        int i;
-        for (i = 0; i < G.npages; i++) {
-            CodePage *pg = G.page[i].p;
-            if (pg && pg != loading && (!best || (int32_t)(pg->stamp - best->stamp) < 0) && !vm_page_in_use(pg))
-                best = pg;
-        }
-        if (!best) break;
-        page_free(best);
-    }
+    size_t before = code_bytes;
+    code_trim(before > bytes ? before - bytes : 0);
     return before - code_bytes;
 }
 
@@ -121,12 +122,13 @@ CodePage *code_page_load(int page) {
         pg->strs = (GMStr **)xmalloc(sizeof(GMStr *) * (hdr[1] + 1));
         for (i = 0; i < hdr[1]; i++) pg->strs[i] = (GMStr *)(uintptr_t)slot[i];
     }
+    resident[page >> 5] |= 1u << (page & 31);
     pr->p = pg;
     code_bytes += pg->size;
     pg->big = pg->size > code_budget / 2;
     st_loads++;
     loading = pg;
-    code_trim();
+    code_trim(code_budget);
     loading = NULL;
     return pg;
 }

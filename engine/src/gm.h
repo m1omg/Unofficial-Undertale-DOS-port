@@ -2,6 +2,14 @@
 #ifndef GM_H
 #define GM_H
 
+/* In the compact build keep the VM and pixel loops fast while compiling
+ * the rest for size. The standard build already uses -O2. */
+#if defined(UT_COMPACT) && defined(__GNUC__) && !defined(__clang__)
+#define UT_HOT __attribute__((optimize("O2")))
+#else
+#define UT_HOT
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -770,7 +778,7 @@ static inline int live_after(const LiveList *l, int o, int pos) {
     return pos;
 }
 static inline int dbl_nonzero(const double *p) { const DBits *b = (const DBits *)p; return (b->w[0] | (b->w[1] << 1)) != 0; }
-static inline int dbl_same(const double *p, const double *q) {
+static inline __attribute__((always_inline)) int dbl_same(const double *p, const double *q) {
     const DBits *a = (const DBits *)p, *b = (const DBits *)q;
     return a->w[0] == b->w[0] && a->w[1] == b->w[1];
 }
